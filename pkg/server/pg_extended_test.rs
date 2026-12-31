@@ -5626,6 +5626,14 @@ fn pg_scalar_22() {
     assert_eq!(created[0].0, b'C');
     query(&mut socket, "DROP TABLE public.pg_scalar_22_one");
     // Construct the maximum value in SQL, within the listener's input limit.
+    // Task 25 enforces PG_FROZEN_OUTPUT_BUDGET_SPEC's 16 MiB default per-field
+    // ceiling; lift only max_output_field_bytes for this single 20 MiB
+    // varchar(10485760) max-character-width probe so its codec assertion stays intact.
+    let pg_service = cleanup.0.postgres_service_for_test();
+    pg_service.set_output_bounds_budget_for_test(Some(crate::pg_result::PgOutputBoundsBudget {
+        max_output_field_bytes: 32 * 1024 * 1024,
+        ..crate::pg_result::PgOutputBoundsBudget::default()
+    }));
     let maximum = "é".repeat(10485760);
     send(
         &mut socket,
@@ -5651,6 +5659,7 @@ fn pg_scalar_22() {
     );
     assert_eq!(read(&mut socket).0, b'C');
     assert_eq!(read(&mut socket), (b'Z', vec![b'I']));
+    pg_service.set_output_bounds_budget_for_test(None);
     let created = query(
         &mut socket,
         "CREATE TABLE public.pg_scalar_22_max (v VARCHAR(10485760))",
@@ -34026,4 +34035,17608 @@ fn cat14_47() {
     }
     disconnect(a);
     disconnect(b);
+}
+
+
+// ============================================================================
+// pg16 wire tests: PostgreSQL 18 query lifecycle, binary framing, metadata,
+// 19 scalar 4-direction codecs, 19 array 4-direction codecs, and cancel/cleanup.
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pg16Field {
+    name: String,
+    table_oid: u32,
+    attnum: i16,
+    type_oid: u32,
+    typlen: i16,
+    typmod: i32,
+    format: i16,
+}
+
+fn pg16_start_service() -> (
+    Arc<PgService>,
+    std::net::SocketAddr,
+    Arc<astersql_domain::Domain>,
+) {
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let service = PgService::start(
+        listener,
+        driver,
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    (service, addr, domain)
+}
+
+fn pg16_connect(addr: std::net::SocketAddr, version: u32) -> (TcpStream, u32, Vec<u8>) {
+    let mut socket = TcpStream::connect(addr).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let body = [version.to_be_bytes().as_slice(), b"user\0root\0\0"].concat();
+    socket
+        .write_all(&((body.len() + 4) as u32).to_be_bytes())
+        .unwrap();
+    socket.write_all(&body).unwrap();
+    let startup = pg16_until_ready(&mut socket);
+    assert!(
+        !startup.iter().any(|m| m.0 == b'E'),
+        "startup failed: {startup:?}"
+    );
+    assert_eq!(startup.last(), Some(&(b'Z', vec![b'I'])));
+    let key = startup
+        .iter()
+        .find(|m| m.0 == b'K')
+        .expect("missing BackendKeyData")
+        .1
+        .clone();
+    let pid = u32::from_be_bytes(key[..4].try_into().unwrap());
+    (socket, pid, key)
+}
+
+fn pg16_terminate(mut socket: TcpStream) {
+    send(&mut socket, b'X', &[]);
+    let mut buf = [0u8; 1];
+    let _ = socket.read(&mut buf);
+}
+
+fn pg16_parse_raw(socket: &mut TcpStream, name: &str, sql: &str, oids: &[u32]) {
+    let mut body = Vec::new();
+    body.extend_from_slice(name.as_bytes());
+    body.push(0);
+    body.extend_from_slice(sql.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&(oids.len() as i16).to_be_bytes());
+    for oid in oids {
+        body.extend_from_slice(&oid.to_be_bytes());
+    }
+    send(socket, b'P', &body);
+}
+
+fn pg16_bind_raw(
+    socket: &mut TcpStream,
+    portal: &str,
+    stmt: &str,
+    param_fmts: &[i16],
+    params: &[Option<&[u8]>],
+    result_fmts: &[i16],
+) {
+    let mut body = Vec::new();
+    body.extend_from_slice(portal.as_bytes());
+    body.push(0);
+    body.extend_from_slice(stmt.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&(param_fmts.len() as i16).to_be_bytes());
+    for fmt in param_fmts {
+        body.extend_from_slice(&fmt.to_be_bytes());
+    }
+    body.extend_from_slice(&(params.len() as i16).to_be_bytes());
+    for value in params {
+        match value {
+            None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(bytes) => {
+                body.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                body.extend_from_slice(bytes);
+            }
+        }
+    }
+    body.extend_from_slice(&(result_fmts.len() as i16).to_be_bytes());
+    for fmt in result_fmts {
+        body.extend_from_slice(&fmt.to_be_bytes());
+    }
+    send(socket, b'B', &body);
+}
+
+fn pg16_describe(socket: &mut TcpStream, kind: u8, name: &str) {
+    let mut body = Vec::with_capacity(name.len() + 2);
+    body.push(kind);
+    body.extend_from_slice(name.as_bytes());
+    body.push(0);
+    send(socket, b'D', &body);
+}
+
+fn pg16_execute(socket: &mut TcpStream, portal: &str, max_rows: u32) {
+    let mut body = Vec::with_capacity(portal.len() + 5);
+    body.extend_from_slice(portal.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&max_rows.to_be_bytes());
+    send(socket, b'E', &body);
+}
+
+fn pg16_close(socket: &mut TcpStream, kind: u8, name: &str) {
+    let mut body = Vec::with_capacity(name.len() + 2);
+    body.push(kind);
+    body.extend_from_slice(name.as_bytes());
+    body.push(0);
+    send(socket, b'C', &body);
+}
+
+fn pg16_flush(socket: &mut TcpStream) {
+    send(socket, b'H', &[]);
+}
+
+fn pg16_until_ready(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+    let mut messages = Vec::new();
+    loop {
+        let message = read(socket);
+        let ready = message.0 == b'Z';
+        messages.push(message);
+        if ready {
+            return messages;
+        }
+    }
+}
+
+fn pg16_sync(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+    send(socket, b'S', &[]);
+    pg16_until_ready(socket)
+}
+
+fn pg16_exec_simple(socket: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+    let messages = query(socket, sql);
+    assert!(
+        !messages.iter().any(|m| m.0 == b'E'),
+        "simple query failed for `{sql}`: {messages:?}"
+    );
+    messages
+}
+
+fn pg16_parse_row_desc(body: &[u8]) -> Vec<Pg16Field> {
+    assert!(body.len() >= 2, "short RowDescription: {body:?}");
+    let count = i16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+    let mut pos = 2;
+    let mut fields = Vec::with_capacity(count);
+    for _ in 0..count {
+        let nul = body[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .expect("missing NUL in RowDescription field name");
+        let name = std::str::from_utf8(&body[pos..pos + nul])
+            .unwrap()
+            .to_owned();
+        pos += nul + 1;
+        let table_oid = u32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+        let attnum = i16::from_be_bytes(body[pos + 4..pos + 6].try_into().unwrap());
+        let type_oid = u32::from_be_bytes(body[pos + 6..pos + 10].try_into().unwrap());
+        let typlen = i16::from_be_bytes(body[pos + 10..pos + 12].try_into().unwrap());
+        let typmod = i32::from_be_bytes(body[pos + 12..pos + 16].try_into().unwrap());
+        let format = i16::from_be_bytes(body[pos + 16..pos + 18].try_into().unwrap());
+        pos += 18;
+        fields.push(Pg16Field {
+            name,
+            table_oid,
+            attnum,
+            type_oid,
+            typlen,
+            typmod,
+            format,
+        });
+    }
+    assert_eq!(pos, body.len(), "trailing bytes in RowDescription");
+    fields
+}
+
+fn pg16_parse_param_desc(body: &[u8]) -> Vec<u32> {
+    assert!(body.len() >= 2, "short ParameterDescription: {body:?}");
+    let count = i16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+    assert_eq!(body.len(), 2 + 4 * count, "bad ParameterDescription len");
+    (0..count)
+        .map(|i| u32::from_be_bytes(body[2 + i * 4..6 + i * 4].try_into().unwrap()))
+        .collect()
+}
+
+fn pg16_parse_data_row(body: &[u8]) -> Vec<Option<Vec<u8>>> {
+    assert!(body.len() >= 2, "short DataRow: {body:?}");
+    let count = i16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+    let mut pos = 2;
+    let mut cols = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        if len == -1 {
+            cols.push(None);
+        } else {
+            let n = usize::try_from(len).unwrap();
+            cols.push(Some(body[pos..pos + n].to_vec()));
+            pos += n;
+        }
+    }
+    assert_eq!(pos, body.len(), "trailing bytes in DataRow");
+    cols
+}
+
+fn pg16_parse_error(body: &[u8]) -> (String, String) {
+    let mut pos = 0;
+    let mut code = String::new();
+    let mut message = String::new();
+    while pos < body.len() && body[pos] != 0 {
+        let field = body[pos];
+        pos += 1;
+        let nul = body[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .expect("unterminated ErrorResponse field");
+        let text = std::str::from_utf8(&body[pos..pos + nul]).unwrap();
+        match field {
+            b'C' => code = text.to_owned(),
+            b'M' => message = text.to_owned(),
+            _ => {}
+        }
+        pos += nul + 1;
+    }
+    (code, message)
+}
+
+fn pg16_i32_words(words: &[i32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        out.extend_from_slice(&w.to_be_bytes());
+    }
+    out
+}
+
+fn pg16_encode_array_binary(
+    elem_oid: u32,
+    dims: &[(i32, i32)],
+    elems: &[Option<&[u8]>],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(dims.len() as i32).to_be_bytes());
+    out.extend_from_slice(&i32::from(elems.iter().any(Option::is_none)).to_be_bytes());
+    out.extend_from_slice(&elem_oid.to_be_bytes());
+    for &(len, lbound) in dims {
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&lbound.to_be_bytes());
+    }
+    for elem in elems {
+        match elem {
+            None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(bytes) => {
+                out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                out.extend_from_slice(bytes);
+            }
+        }
+    }
+    out
+}
+
+fn pg16_cancel_request(addr: std::net::SocketAddr, key: &[u8]) {
+    let mut socket = TcpStream::connect(addr).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket
+        .write_all(&((key.len() + 8) as u32).to_be_bytes())
+        .unwrap();
+    socket.write_all(&80877102u32.to_be_bytes()).unwrap();
+    socket.write_all(key).unwrap();
+    let mut buf = [0u8; 16];
+    while let Ok(n) = socket.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+fn pg16_column_info(name: &str, column_type: u8) -> crate::conn::ColumnInfo {
+    crate::conn::ColumnInfo {
+        schema: String::new(),
+        table: String::new(),
+        org_table: String::new(),
+        name: name.to_owned(),
+        org_name: name.to_owned(),
+        charset: 45,
+        column_length: 0,
+        column_type,
+        flags: 0,
+        decimals: 0,
+        default_value: None,
+    }
+}
+
+fn pg16_native_type(
+    code: u8,
+    flags: usize,
+    postgresql_text_oid: Option<u32>,
+) -> crate::conn::NativeType {
+    crate::conn::NativeType {
+        code,
+        flags,
+        length: -1,
+        decimal: -1,
+        postgresql_text_oid,
+        postgresql_array_element: None,
+        postgresql_record_fields: None,
+    }
+}
+
+fn pg16_numeric_binary(
+    ndigits: i16,
+    weight: i16,
+    sign: u16,
+    dscale: u16,
+    digits: &[u16],
+) -> Vec<u8> {
+    assert_eq!(ndigits as usize, digits.len());
+    let mut out = Vec::with_capacity(8 + digits.len() * 2);
+    out.extend_from_slice(&ndigits.to_be_bytes());
+    out.extend_from_slice(&weight.to_be_bytes());
+    out.extend_from_slice(&sign.to_be_bytes());
+    out.extend_from_slice(&dscale.to_be_bytes());
+    for d in digits {
+        out.extend_from_slice(&d.to_be_bytes());
+    }
+    out
+}
+
+fn pg16_interval_binary(micros: i64, days: i32, months: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.extend_from_slice(&micros.to_be_bytes());
+    out.extend_from_slice(&days.to_be_bytes());
+    out.extend_from_slice(&months.to_be_bytes());
+    out
+}
+
+struct Pg16ScalarSample<'a> {
+    text_in: &'a str,
+    text_out: &'a str,
+    bin_in: &'a [u8],
+    bin_out: &'a [u8],
+}
+
+struct Pg16ScalarSpec<'a> {
+    tag: &'a str,
+    pg_type: &'a str,
+    oid: u32,
+    typlen: i16,
+    table_col: Option<(&'a str, i32)>,
+    samples: &'a [Pg16ScalarSample<'a>],
+    invalid_text: &'a [&'a [u8]],
+    invalid_bin: &'a [&'a [u8]],
+}
+
+fn pg16_assert_scalar_four_directions(spec: &Pg16ScalarSpec<'_>) {
+    let (service, addr, _domain) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+    let (mut b, _, _) = pg16_connect(addr, 196608);
+    pg16_exec_simple(&mut a, "SET TIME ZONE 'UTC'");
+    pg16_exec_simple(&mut b, "SET TIME ZONE 'UTC'");
+
+    let base_tbl = format!("public.pg16_{}_base", spec.tag);
+    pg16_exec_simple(&mut a, &format!("CREATE TABLE {base_tbl} (id INT PRIMARY KEY)"));
+    pg16_exec_simple(&mut a, &format!("INSERT INTO {base_tbl} VALUES (1)"));
+
+    if let Some((ddl_type, col_typmod)) = spec.table_col {
+        let tbl = format!("public.pg16_{}_tbl", spec.tag);
+        pg16_exec_simple(
+            &mut a,
+            &format!("CREATE TABLE {tbl} (id INT PRIMARY KEY, v {ddl_type})"),
+        );
+        let ins_sql = format!("INSERT INTO {tbl} VALUES ($1, $2)");
+        pg16_parse_raw(&mut a, "ins_tbl", &ins_sql, &[23, spec.oid]);
+        assert_eq!(read(&mut a), (b'1', vec![]));
+
+        let s0 = &spec.samples[0];
+        let s1 = if spec.samples.len() > 1 {
+            &spec.samples[1]
+        } else {
+            &spec.samples[0]
+        };
+
+        // Row 1 via text param
+        pg16_bind_raw(
+            &mut a,
+            "",
+            "ins_tbl",
+            &[0, 0],
+            &[Some(b"1".as_slice()), Some(s0.text_in.as_bytes())],
+            &[],
+        );
+        assert_eq!(read(&mut a), (b'2', vec![]));
+        pg16_execute(&mut a, "", 0);
+        assert_eq!(read(&mut a), (b'C', b"INSERT 0 1\0".to_vec()));
+        assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+
+        // Row 2 via binary param
+        let id2 = 2i32.to_be_bytes();
+        pg16_bind_raw(
+            &mut a,
+            "",
+            "ins_tbl",
+            &[1, 1],
+            &[Some(id2.as_slice()), Some(s1.bin_in)],
+            &[],
+        );
+        assert_eq!(read(&mut a), (b'2', vec![]));
+        pg16_execute(&mut a, "", 0);
+        assert_eq!(read(&mut a), (b'C', b"INSERT 0 1\0".to_vec()));
+        assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+
+        // Row 3 via typed NULL
+        let id3 = 3i32.to_be_bytes();
+        pg16_bind_raw(
+            &mut a,
+            "",
+            "ins_tbl",
+            &[1, 1],
+            &[Some(id3.as_slice()), None],
+            &[],
+        );
+        assert_eq!(read(&mut a), (b'2', vec![]));
+        pg16_execute(&mut a, "", 0);
+        assert_eq!(read(&mut a), (b'C', b"INSERT 0 1\0".to_vec()));
+        assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+
+        let sel_sql = format!("SELECT v FROM {tbl} ORDER BY id");
+        pg16_parse_raw(&mut a, "sel_tbl", &sel_sql, &[]);
+        assert_eq!(read(&mut a), (b'1', vec![]));
+        for res_fmt in [0i16, 1i16] {
+            pg16_bind_raw(&mut a, "p_tbl", "sel_tbl", &[], &[], &[res_fmt]);
+            assert_eq!(read(&mut a), (b'2', vec![]));
+            pg16_describe(&mut a, b'P', "p_tbl");
+            let desc = read(&mut a);
+            assert_eq!(desc.0, b'T');
+            let fields = pg16_parse_row_desc(&desc.1);
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0].name, "v");
+            assert!(fields[0].table_oid > 0, "expected physical table OID");
+            assert_eq!(fields[0].attnum, 2);
+            assert_eq!(fields[0].type_oid, spec.oid);
+            assert_eq!(fields[0].typlen, spec.typlen);
+            assert_eq!(fields[0].typmod, col_typmod);
+            assert_eq!(fields[0].format, res_fmt);
+
+            pg16_execute(&mut a, "p_tbl", 0);
+            let r0 = read(&mut a);
+            let r1 = read(&mut a);
+            let r2 = read(&mut a);
+            assert_eq!(r0.0, b'D');
+            assert_eq!(r1.0, b'D');
+            assert_eq!(r2.0, b'D');
+            let exp0 = if res_fmt == 0 {
+                s0.text_out.as_bytes()
+            } else {
+                s0.bin_out
+            };
+            let exp1 = if res_fmt == 0 {
+                s1.text_out.as_bytes()
+            } else {
+                s1.bin_out
+            };
+            assert_eq!(pg16_parse_data_row(&r0.1), vec![Some(exp0.to_vec())]);
+            assert_eq!(pg16_parse_data_row(&r1.1), vec![Some(exp1.to_vec())]);
+            assert_eq!(pg16_parse_data_row(&r2.1), vec![None]);
+            assert_eq!(read(&mut a), (b'C', b"SELECT 3\0".to_vec()));
+            assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+        }
+
+        // Connection B readback of committed table rows
+        let b_res = pg16_exec_simple(&mut b, &sel_sql);
+        let b_rows: Vec<_> = b_res
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| pg16_parse_data_row(&m.1))
+            .collect();
+        assert_eq!(
+            b_rows,
+            vec![
+                vec![Some(s0.text_out.as_bytes().to_vec())],
+                vec![Some(s1.text_out.as_bytes().to_vec())],
+                vec![None],
+            ]
+        );
+    }
+
+    let declared_sql = "SELECT $1 AS v".to_owned();
+    let inferred_sql = format!("SELECT $1::{} AS v", spec.pg_type);
+    let empty_sql = format!("SELECT $1::{} AS v FROM {base_tbl} WHERE false", spec.pg_type);
+    let first_null_sql = format!(
+        "SELECT NULL::{} AS v UNION ALL SELECT $1::{} AS v",
+        spec.pg_type, spec.pg_type
+    );
+
+    let stmts: [(&str, &str, &[u32]); 4] = [
+        ("declared", &declared_sql, &[spec.oid]),
+        ("inferred", &inferred_sql, &[]),
+        ("empty", &empty_sql, &[]),
+        ("first_null", &first_null_sql, &[spec.oid]),
+    ];
+
+    for (name, sql, oids) in stmts {
+        pg16_parse_raw(&mut a, name, sql, oids);
+        assert_eq!(read(&mut a), (b'1', vec![]), "{}: parse {name}", spec.tag);
+        pg16_describe(&mut a, b'S', name);
+        let pdesc = read(&mut a);
+        assert_eq!(pdesc.0, b't');
+        assert_eq!(pg16_parse_param_desc(&pdesc.1), vec![spec.oid]);
+        let rdesc = read(&mut a);
+        assert_eq!(rdesc.0, b'T');
+        let fields = pg16_parse_row_desc(&rdesc.1);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].name, "v");
+        assert_eq!(fields[0].type_oid, spec.oid);
+        assert_eq!(fields[0].typlen, spec.typlen);
+        assert_eq!(fields[0].typmod, -1);
+        assert_eq!(fields[0].format, 0);
+
+        for sample_opt in spec.samples.iter().map(Some).chain(std::iter::once(None)) {
+            for param_fmt in [0i16, 1i16] {
+                for res_fmt in [0i16, 1i16] {
+                    let payload = sample_opt.map(|s| {
+                        if param_fmt == 0 {
+                            s.text_in.as_bytes()
+                        } else {
+                            s.bin_in
+                        }
+                    });
+                    pg16_bind_raw(&mut a, "", name, &[param_fmt], &[payload], &[res_fmt]);
+                    assert_eq!(
+                        read(&mut a),
+                        (b'2', vec![]),
+                        "{}: bind {name} p={param_fmt} r={res_fmt}",
+                        spec.tag
+                    );
+                    pg16_describe(&mut a, b'P', "");
+                    let p_desc = read(&mut a);
+                    assert_eq!(p_desc.0, b'T');
+                    let p_fields = pg16_parse_row_desc(&p_desc.1);
+                    assert_eq!(p_fields[0].type_oid, spec.oid);
+                    assert_eq!(p_fields[0].typlen, spec.typlen);
+                    assert_eq!(p_fields[0].typmod, -1);
+                    assert_eq!(p_fields[0].format, res_fmt);
+
+                    pg16_execute(&mut a, "", 0);
+                    if name == "empty" {
+                        assert_eq!(read(&mut a), (b'C', b"SELECT 0\0".to_vec()));
+                    } else {
+                        if name == "first_null" {
+                            let null_row = read(&mut a);
+                            assert_eq!(null_row.0, b'D');
+                            assert_eq!(pg16_parse_data_row(&null_row.1), vec![None]);
+                        }
+                        let data_row = read(&mut a);
+                        assert_eq!(data_row.0, b'D');
+                        let expected = sample_opt.map(|s| {
+                            if res_fmt == 0 {
+                                s.text_out.as_bytes().to_vec()
+                            } else {
+                                s.bin_out.to_vec()
+                            }
+                        });
+                        assert_eq!(
+                            pg16_parse_data_row(&data_row.1),
+                            vec![expected],
+                            "{}: value mismatch {name} p={param_fmt} r={res_fmt}",
+                            spec.tag
+                        );
+                        let expected_cmd = if name == "first_null" {
+                            b"SELECT 2\0".to_vec()
+                        } else {
+                            b"SELECT 1\0".to_vec()
+                        };
+                        assert_eq!(read(&mut a), (b'C', expected_cmd));
+                    }
+                    assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+                }
+            }
+        }
+    }
+
+    // All-NULL multi-column check in both text and binary formats
+    let all_null_sql = format!("SELECT NULL::{} AS a, NULL::{} AS b", spec.pg_type, spec.pg_type);
+    pg16_parse_raw(&mut a, "all_null", &all_null_sql, &[]);
+    assert_eq!(read(&mut a), (b'1', vec![]));
+    for res_fmt in [0i16, 1i16] {
+        pg16_bind_raw(&mut a, "", "all_null", &[], &[], &[res_fmt]);
+        assert_eq!(read(&mut a), (b'2', vec![]));
+        pg16_execute(&mut a, "", 0);
+        let dr = read(&mut a);
+        assert_eq!(dr.0, b'D');
+        assert_eq!(pg16_parse_data_row(&dr.1), vec![None, None]);
+        assert_eq!(read(&mut a), (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+    }
+
+    // Two portals on the same statement with mixed formats inside explicit transaction
+    let s_first = &spec.samples[0];
+    let s_last = spec.samples.last().unwrap();
+    pg16_exec_simple(&mut a, "BEGIN");
+    pg16_bind_raw(
+        &mut a,
+        "p_txt",
+        "declared",
+        &[0],
+        &[Some(s_first.text_in.as_bytes())],
+        &[0],
+    );
+    assert_eq!(read(&mut a), (b'2', vec![]));
+    pg16_bind_raw(
+        &mut a,
+        "p_bin",
+        "declared",
+        &[1],
+        &[Some(s_last.bin_in)],
+        &[1],
+    );
+    assert_eq!(read(&mut a), (b'2', vec![]));
+    pg16_describe(&mut a, b'P', "p_txt");
+    assert_eq!(pg16_parse_row_desc(&read(&mut a).1)[0].format, 0);
+    pg16_describe(&mut a, b'P', "p_bin");
+    assert_eq!(pg16_parse_row_desc(&read(&mut a).1)[0].format, 1);
+
+    pg16_execute(&mut a, "p_bin", 0);
+    assert_eq!(
+        pg16_parse_data_row(&read(&mut a).1),
+        vec![Some(s_last.bin_out.to_vec())]
+    );
+    assert_eq!(read(&mut a), (b'C', b"SELECT 1\0".to_vec()));
+
+    pg16_execute(&mut a, "p_txt", 0);
+    assert_eq!(
+        pg16_parse_data_row(&read(&mut a).1),
+        vec![Some(s_first.text_out.as_bytes().to_vec())]
+    );
+    assert_eq!(read(&mut a), (b'C', b"SELECT 1\0".to_vec()));
+    assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'T'])]);
+    pg16_exec_simple(&mut a, "ROLLBACK");
+
+    // Invalid text & binary payloads in idle (I) and explicit txn (T -> E -> ROLLBACK -> I)
+    let bad_cases: Vec<(i16, &[u8])> = spec
+        .invalid_text
+        .iter()
+        .map(|b| (0i16, *b))
+        .chain(spec.invalid_bin.iter().map(|b| (1i16, *b)))
+        .collect();
+    for (fmt, bad_bytes) in bad_cases {
+        for in_txn in [false, true] {
+            if in_txn {
+                pg16_exec_simple(&mut a, "BEGIN");
+            }
+            pg16_bind_raw(&mut a, "bad_p", "declared", &[fmt], &[Some(bad_bytes)], &[0]);
+            let resp = pg16_sync(&mut a);
+            assert_eq!(resp.len(), 2, "{}: expected E+Z, got {resp:?}", spec.tag);
+            assert_eq!(resp[0].0, b'E');
+            let (state, _) = pg16_parse_error(&resp[0].1);
+            assert_eq!(state.len(), 5, "{}: invalid sqlstate {state}", spec.tag);
+            assert_eq!(resp[1], (b'Z', vec![if in_txn { b'E' } else { b'I' }]));
+            if in_txn {
+                pg16_exec_simple(&mut a, "ROLLBACK");
+            }
+            // Portal must not have been registered
+            pg16_describe(&mut a, b'P', "bad_p");
+            let missing = pg16_sync(&mut a);
+            assert_eq!(missing[0].0, b'E');
+            assert_eq!(pg16_parse_error(&missing[0].1).0, "34000");
+            assert_eq!(missing[1], (b'Z', vec![b'I']));
+        }
+    }
+
+    // Recovery check: valid binary->binary execution after errors
+    pg16_bind_raw(&mut a, "", "declared", &[1], &[Some(s_first.bin_in)], &[1]);
+    assert_eq!(read(&mut a), (b'2', vec![]));
+    pg16_execute(&mut a, "", 0);
+    assert_eq!(
+        pg16_parse_data_row(&read(&mut a).1),
+        vec![Some(s_first.bin_out.to_vec())]
+    );
+    assert_eq!(read(&mut a), (b'C', b"SELECT 1\0".to_vec()));
+    assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+
+    pg16_terminate(a);
+    pg16_terminate(b);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+struct Pg16ArraySample {
+    text_in: String,
+    text_out: String,
+    bin_in: Vec<u8>,
+    bin_out: Vec<u8>,
+}
+
+struct Pg16ArraySpec<'a> {
+    tag: &'a str,
+    pg_type: &'a str,
+    array_oid: u32,
+    elem_oid: u32,
+    wrong_elem_oid: u32,
+    samples: Vec<Pg16ArraySample>,
+    bad_elem_bin: Option<Vec<u8>>,
+}
+
+fn pg16_assert_array_four_directions(spec: &Pg16ArraySpec<'_>) {
+    let (service, addr, _domain) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+    let (mut b, _, _) = pg16_connect(addr, 196608);
+    pg16_exec_simple(&mut a, "SET TIME ZONE 'UTC'");
+    pg16_exec_simple(&mut b, "SET TIME ZONE 'UTC'");
+
+    let declared_sql = "SELECT $1 AS v".to_owned();
+    let inferred_sql = format!("SELECT $1::{} AS v", spec.pg_type);
+    let empty_sql = format!("SELECT $1::{} AS v WHERE false", spec.pg_type);
+    let first_null_sql = format!(
+        "SELECT NULL::{} AS v UNION ALL SELECT $1::{} AS v",
+        spec.pg_type, spec.pg_type
+    );
+
+    let stmts: [(&str, &str, &[u32]); 4] = [
+        ("declared", &declared_sql, &[spec.array_oid]),
+        ("inferred", &inferred_sql, &[]),
+        ("empty", &empty_sql, &[]),
+        ("first_null", &first_null_sql, &[spec.array_oid]),
+    ];
+
+    let empty_arr = Pg16ArraySample {
+        text_in: "{}".to_owned(),
+        text_out: "{}".to_owned(),
+        bin_in: pg16_encode_array_binary(spec.elem_oid, &[], &[]),
+        bin_out: pg16_encode_array_binary(spec.elem_oid, &[], &[]),
+    };
+    let all_null_arr = Pg16ArraySample {
+        text_in: "{NULL,NULL}".to_owned(),
+        text_out: "{NULL,NULL}".to_owned(),
+        bin_in: pg16_encode_array_binary(spec.elem_oid, &[(2, 1)], &[None, None]),
+        bin_out: pg16_encode_array_binary(spec.elem_oid, &[(2, 1)], &[None, None]),
+    };
+
+    let mut all_samples: Vec<Option<&Pg16ArraySample>> =
+        spec.samples.iter().map(Some).collect();
+    all_samples.push(Some(&empty_arr));
+    all_samples.push(Some(&all_null_arr));
+    all_samples.push(None);
+
+    for (name, sql, oids) in stmts {
+        pg16_parse_raw(&mut a, name, sql, oids);
+        assert_eq!(read(&mut a), (b'1', vec![]), "{}: parse {name}", spec.tag);
+        pg16_describe(&mut a, b'S', name);
+        let pdesc = read(&mut a);
+        assert_eq!(pdesc.0, b't');
+        assert_eq!(pg16_parse_param_desc(&pdesc.1), vec![spec.array_oid]);
+        let rdesc = read(&mut a);
+        assert_eq!(rdesc.0, b'T');
+        let fields = pg16_parse_row_desc(&rdesc.1);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].name, "v");
+        assert_eq!(fields[0].type_oid, spec.array_oid);
+        assert_eq!(fields[0].typlen, -1);
+        assert_eq!(fields[0].typmod, -1);
+        assert_eq!(fields[0].format, 0);
+
+        for sample_opt in &all_samples {
+            for param_fmt in [0i16, 1i16] {
+                for res_fmt in [0i16, 1i16] {
+                    let payload = sample_opt.map(|s| {
+                        if param_fmt == 0 {
+                            s.text_in.as_bytes()
+                        } else {
+                            s.bin_in.as_slice()
+                        }
+                    });
+                    pg16_bind_raw(&mut a, "", name, &[param_fmt], &[payload], &[res_fmt]);
+                    assert_eq!(
+                        read(&mut a),
+                        (b'2', vec![]),
+                        "{}: bind {name} p={param_fmt} r={res_fmt}",
+                        spec.tag
+                    );
+                    pg16_describe(&mut a, b'P', "");
+                    let p_desc = read(&mut a);
+                    assert_eq!(p_desc.0, b'T');
+                    let p_fields = pg16_parse_row_desc(&p_desc.1);
+                    assert_eq!(p_fields[0].type_oid, spec.array_oid);
+                    assert_eq!(p_fields[0].typlen, -1);
+                    assert_eq!(p_fields[0].typmod, -1);
+                    assert_eq!(p_fields[0].format, res_fmt);
+
+                    pg16_execute(&mut a, "", 0);
+                    if name == "empty" {
+                        assert_eq!(read(&mut a), (b'C', b"SELECT 0\0".to_vec()));
+                    } else {
+                        if name == "first_null" {
+                            let null_row = read(&mut a);
+                            assert_eq!(null_row.0, b'D');
+                            assert_eq!(pg16_parse_data_row(&null_row.1), vec![None]);
+                        }
+                        let dr = read(&mut a);
+                        assert_eq!(dr.0, b'D');
+                        let expected = sample_opt.map(|s| {
+                            if res_fmt == 0 {
+                                s.text_out.as_bytes().to_vec()
+                            } else {
+                                s.bin_out.clone()
+                            }
+                        });
+                        assert_eq!(
+                            pg16_parse_data_row(&dr.1),
+                            vec![expected],
+                            "{}: array mismatch {name} p={param_fmt} r={res_fmt}",
+                            spec.tag
+                        );
+                        let expected_cmd = if name == "first_null" {
+                            b"SELECT 2\0".to_vec()
+                        } else {
+                            b"SELECT 1\0".to_vec()
+                        };
+                        assert_eq!(read(&mut a), (b'C', expected_cmd));
+                    }
+                    assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+                }
+            }
+        }
+    }
+
+    // Two portals on same statement with mixed formats inside explicit txn
+    let s0 = &spec.samples[0];
+    let s1 = spec.samples.last().unwrap();
+    pg16_exec_simple(&mut a, "BEGIN");
+    pg16_bind_raw(
+        &mut a,
+        "p_arr_txt",
+        "declared",
+        &[0],
+        &[Some(s0.text_in.as_bytes())],
+        &[0],
+    );
+    assert_eq!(read(&mut a), (b'2', vec![]));
+    pg16_bind_raw(
+        &mut a,
+        "p_arr_bin",
+        "declared",
+        &[1],
+        &[Some(s1.bin_in.as_slice())],
+        &[1],
+    );
+    assert_eq!(read(&mut a), (b'2', vec![]));
+    pg16_execute(&mut a, "p_arr_bin", 0);
+    assert_eq!(
+        pg16_parse_data_row(&read(&mut a).1),
+        vec![Some(s1.bin_out.clone())]
+    );
+    assert_eq!(read(&mut a), (b'C', b"SELECT 1\0".to_vec()));
+    pg16_execute(&mut a, "p_arr_txt", 0);
+    assert_eq!(
+        pg16_parse_data_row(&read(&mut a).1),
+        vec![Some(s0.text_out.as_bytes().to_vec())]
+    );
+    assert_eq!(read(&mut a), (b'C', b"SELECT 1\0".to_vec()));
+    assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'T'])]);
+    pg16_exec_simple(&mut a, "ROLLBACK");
+
+    // Invalid binary & text array frames rejected without registering portal, I & T recovery
+    let mut bad_frames: Vec<(i16, Vec<u8>, Option<&str>)> = vec![
+        (1, pg16_i32_words(&[-1, 0, spec.elem_oid as i32]), Some("22P03")),
+        (1, pg16_i32_words(&[0, 0, spec.wrong_elem_oid as i32]), Some("42804")),
+        (
+            1,
+            pg16_i32_words(&[1, 0, spec.elem_oid as i32, 1, 1, -2]),
+            Some("22P03"),
+        ),
+        (0, b"{{1,2},{3}}".to_vec(), Some("22P02")),
+    ];
+    if let Some(bad_elem) = &spec.bad_elem_bin {
+        bad_frames.push((
+            1,
+            pg16_encode_array_binary(spec.elem_oid, &[(1, 1)], &[Some(bad_elem.as_slice())]),
+            None,
+        ));
+    }
+    for (fmt, payload, expected_state) in bad_frames {
+        for in_txn in [false, true] {
+            if in_txn {
+                pg16_exec_simple(&mut a, "BEGIN");
+            }
+            pg16_bind_raw(
+                &mut a,
+                "bad_arr_p",
+                "declared",
+                &[fmt],
+                &[Some(payload.as_slice())],
+                &[1],
+            );
+            let resp = pg16_sync(&mut a);
+            assert_eq!(resp.len(), 2, "{}: expected E+Z, got {resp:?}", spec.tag);
+            assert_eq!(resp[0].0, b'E');
+            let (state, _) = pg16_parse_error(&resp[0].1);
+            if let Some(exp) = expected_state {
+                assert_eq!(state, exp, "{}: unexpected sqlstate", spec.tag);
+            } else {
+                assert_eq!(state.len(), 5, "{}: invalid sqlstate {state}", spec.tag);
+            }
+            assert_eq!(resp[1], (b'Z', vec![if in_txn { b'E' } else { b'I' }]));
+            if in_txn {
+                pg16_exec_simple(&mut a, "ROLLBACK");
+            }
+            pg16_describe(&mut a, b'P', "bad_arr_p");
+            let missing = pg16_sync(&mut a);
+            assert_eq!(missing[0].0, b'E');
+            assert_eq!(pg16_parse_error(&missing[0].1).0, "34000");
+            assert_eq!(missing[1], (b'Z', vec![b'I']));
+        }
+    }
+
+    // Connection B unaffected and A recovers cleanly
+    let b_ok = pg16_exec_simple(&mut b, "SELECT 1::int4 AS ok");
+    assert_eq!(
+        pg16_parse_data_row(&b_ok.iter().find(|m| m.0 == b'D').unwrap().1),
+        vec![Some(b"1".to_vec())]
+    );
+    pg16_bind_raw(&mut a, "", "declared", &[1], &[Some(s0.bin_in.as_slice())], &[1]);
+    assert_eq!(read(&mut a), (b'2', vec![]));
+    pg16_execute(&mut a, "", 0);
+    assert_eq!(
+        pg16_parse_data_row(&read(&mut a).1),
+        vec![Some(s0.bin_out.clone())]
+    );
+    assert_eq!(read(&mut a), (b'C', b"SELECT 1\0".to_vec()));
+    assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+
+    pg16_terminate(a);
+    pg16_terminate(b);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_014_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+    let (mut b, _, _) = pg16_connect(addr, 196608);
+
+    pg16_exec_simple(
+        &mut a,
+        "CREATE TABLE public.wire_query_probe (id INT PRIMARY KEY, v INT)",
+    );
+    let ins = pg16_exec_simple(
+        &mut a,
+        "INSERT INTO public.wire_query_probe VALUES (1, 10), (2, 20)",
+    );
+    assert_eq!(ins, vec![(b'C', b"INSERT 0 2\0".to_vec()), (b'Z', vec![b'I'])]);
+
+    // SELECT all rows
+    let sel_all = pg16_exec_simple(
+        &mut a,
+        "SELECT id, v FROM public.wire_query_probe ORDER BY id",
+    );
+    assert_eq!(
+        sel_all.iter().map(|m| m.0).collect::<Vec<_>>(),
+        b"TDDCZ"
+    );
+    assert_eq!(
+        pg16_parse_data_row(&sel_all[1].1),
+        vec![Some(b"1".to_vec()), Some(b"10".to_vec())]
+    );
+    assert_eq!(
+        pg16_parse_data_row(&sel_all[2].1),
+        vec![Some(b"2".to_vec()), Some(b"20".to_vec())]
+    );
+    assert_eq!(sel_all[3], (b'C', b"SELECT 2\0".to_vec()));
+    assert_eq!(sel_all[4], (b'Z', vec![b'I']));
+
+    // SELECT 0-row
+    let sel_zero = pg16_exec_simple(
+        &mut a,
+        "SELECT id, v FROM public.wire_query_probe WHERE id = 999",
+    );
+    assert_eq!(sel_zero.iter().map(|m| m.0).collect::<Vec<_>>(), b"TCZ");
+    assert_eq!(sel_zero[1], (b'C', b"SELECT 0\0".to_vec()));
+    assert_eq!(sel_zero[2], (b'Z', vec![b'I']));
+
+    // UPDATE 1
+    let upd = pg16_exec_simple(
+        &mut a,
+        "UPDATE public.wire_query_probe SET v = 11 WHERE id = 1",
+    );
+    assert_eq!(upd, vec![(b'C', b"UPDATE 1\0".to_vec()), (b'Z', vec![b'I'])]);
+
+    // Empty / whitespace / comment-only Q -> I + single Z(I)
+    for empty_sql in ["", "   \t\n ", "/* empty */"] {
+        let resp = query(&mut a, empty_sql);
+        assert_eq!(
+            resp,
+            vec![(b'I', vec![]), (b'Z', vec![b'I'])],
+            "empty simple query `{empty_sql:?}`"
+        );
+        assert_eq!(resp.iter().filter(|m| m.0 == b'Z').count(), 1);
+    }
+
+    // Syntax error & exec error from idle (I -> I) and recovery
+    let syn_err = query(&mut a, "SELECT FROM");
+    assert_eq!(syn_err.len(), 2);
+    assert_eq!(syn_err[0].0, b'E');
+    assert_eq!(pg16_parse_error(&syn_err[0].1).0, "42601");
+    assert_eq!(syn_err[1], (b'Z', vec![b'I']));
+
+    let dup_err = query(&mut a, "INSERT INTO public.wire_query_probe VALUES (1, 99)");
+    assert_eq!(dup_err.len(), 2);
+    assert_eq!(dup_err[0].0, b'E');
+    assert_eq!(pg16_parse_error(&dup_err[0].1).0, "23505");
+    assert_eq!(dup_err[1], (b'Z', vec![b'I']));
+
+    // Explicit txn syntax error (T -> E) and recovery via ROLLBACK
+    assert_eq!(
+        pg16_exec_simple(&mut a, "BEGIN").last(),
+        Some(&(b'Z', vec![b'T']))
+    );
+    let tx_syn = query(&mut a, "SELECT FROM");
+    assert_eq!(tx_syn[0].0, b'E');
+    assert_eq!(pg16_parse_error(&tx_syn[0].1).0, "42601");
+    assert_eq!(tx_syn[1], (b'Z', vec![b'E']));
+    let in_failed = query(&mut a, "SELECT 1");
+    assert_eq!(in_failed[0].0, b'E');
+    assert_eq!(pg16_parse_error(&in_failed[0].1).0, "25P02");
+    assert_eq!(in_failed[1], (b'Z', vec![b'E']));
+    assert_eq!(
+        pg16_exec_simple(&mut a, "ROLLBACK"),
+        vec![(b'C', b"ROLLBACK\0".to_vec()), (b'Z', vec![b'I'])]
+    );
+
+    // Explicit txn exec error (T -> E) rolls back uncommitted UPDATE
+    pg16_exec_simple(&mut a, "BEGIN");
+    pg16_exec_simple(
+        &mut a,
+        "UPDATE public.wire_query_probe SET v = 99 WHERE id = 2",
+    );
+    let tx_dup = query(&mut a, "INSERT INTO public.wire_query_probe VALUES (1, 88)");
+    assert_eq!(tx_dup[0].0, b'E');
+    assert_eq!(pg16_parse_error(&tx_dup[0].1).0, "23505");
+    assert_eq!(tx_dup[1], (b'Z', vec![b'E']));
+    pg16_exec_simple(&mut a, "ROLLBACK");
+
+    // Connection B readback
+    let b_read = pg16_exec_simple(
+        &mut b,
+        "SELECT id, v FROM public.wire_query_probe ORDER BY id",
+    );
+    let b_rows: Vec<_> = b_read
+        .iter()
+        .filter(|m| m.0 == b'D')
+        .map(|m| pg16_parse_data_row(&m.1))
+        .collect();
+    assert_eq!(
+        b_rows,
+        vec![
+            vec![Some(b"1".to_vec()), Some(b"11".to_vec())],
+            vec![Some(b"2".to_vec()), Some(b"20".to_vec())],
+        ]
+    );
+
+    pg16_terminate(a);
+    pg16_terminate(b);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_015_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+    pg16_exec_simple(
+        &mut a,
+        "CREATE TABLE public.ext_seq_probe (id INT PRIMARY KEY, v INT)",
+    );
+
+    // Full P / D(S) / B / D(P) / E / H readable BEFORE Sync
+    pg16_parse_raw(&mut a, "s1", "SELECT $1::int4 AS x", &[]);
+    pg16_describe(&mut a, b'S', "s1");
+    pg16_bind_raw(&mut a, "p1", "s1", &[0], &[Some(b"42".as_slice())], &[0]);
+    pg16_describe(&mut a, b'P', "p1");
+    pg16_execute(&mut a, "p1", 0);
+    pg16_flush(&mut a);
+
+    assert_eq!(read(&mut a), (b'1', vec![]));
+    let st_t = read(&mut a);
+    assert_eq!(st_t.0, b't');
+    assert_eq!(pg16_parse_param_desc(&st_t.1), vec![23]);
+    let st_desc = read(&mut a);
+    assert_eq!(st_desc.0, b'T');
+    assert_eq!(read(&mut a), (b'2', vec![]));
+    let pt_desc = read(&mut a);
+    // Portal Describe must NOT emit ParameterDescription ('t')
+    assert_eq!(pt_desc.0, b'T');
+    assert_eq!(pt_desc.1, st_desc.1);
+    // Execute emits D and C, NO T and NO Z before Sync
+    let dr = read(&mut a);
+    assert_eq!(dr.0, b'D');
+    assert_eq!(pg16_parse_data_row(&dr.1), vec![Some(b"42".to_vec())]);
+    assert_eq!(read(&mut a), (b'C', b"SELECT 1\0".to_vec()));
+    assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+
+    // DML statement: D(S) -> t + n, D(P) -> n (no t), E -> C (no T/Z)
+    pg16_parse_raw(
+        &mut a,
+        "ins1",
+        "INSERT INTO public.ext_seq_probe VALUES ($1, $2)",
+        &[23, 23],
+    );
+    pg16_describe(&mut a, b'S', "ins1");
+    pg16_bind_raw(
+        &mut a,
+        "pins1",
+        "ins1",
+        &[0, 0],
+        &[Some(b"1".as_slice()), Some(b"10".as_slice())],
+        &[],
+    );
+    pg16_describe(&mut a, b'P', "pins1");
+    pg16_execute(&mut a, "pins1", 0);
+    pg16_flush(&mut a);
+    assert_eq!(read(&mut a), (b'1', vec![]));
+    let ins_t = read(&mut a);
+    assert_eq!(ins_t.0, b't');
+    assert_eq!(pg16_parse_param_desc(&ins_t.1), vec![23, 23]);
+    assert_eq!(read(&mut a), (b'n', vec![]));
+    assert_eq!(read(&mut a), (b'2', vec![]));
+    assert_eq!(read(&mut a), (b'n', vec![]));
+    assert_eq!(read(&mut a), (b'C', b"INSERT 0 1\0".to_vec()));
+    assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+
+    // Empty Parse -> Describe(S) -> Bind -> Describe(P) -> Execute -> I -> Sync -> Z
+    for (idx, empty_sql) in ["", "   \n ", "/* empty */"].iter().enumerate() {
+        let sname = format!("empty_s{idx}");
+        let pname = format!("empty_p{idx}");
+        pg16_parse_raw(&mut a, &sname, empty_sql, &[]);
+        pg16_describe(&mut a, b'S', &sname);
+        pg16_bind_raw(&mut a, &pname, &sname, &[], &[], &[]);
+        pg16_describe(&mut a, b'P', &pname);
+        pg16_execute(&mut a, &pname, 0);
+        let resp = pg16_sync(&mut a);
+        assert_eq!(
+            resp,
+            vec![
+                (b'1', vec![]),
+                (b't', 0i16.to_be_bytes().to_vec()),
+                (b'n', vec![]),
+                (b'2', vec![]),
+                (b'n', vec![]),
+                (b'I', vec![]),
+                (b'Z', vec![b'I']),
+            ],
+            "empty Parse sequence `{empty_sql:?}`"
+        );
+    }
+
+    // Multi-statement Parse rejected
+    pg16_parse_raw(&mut a, "multi_bad", "SELECT 1; SELECT 2", &[]);
+    let multi = pg16_sync(&mut a);
+    assert_eq!(multi.len(), 2);
+    assert_eq!(multi[0].0, b'E');
+    let state = pg16_parse_error(&multi[0].1).0;
+    assert!(
+        matches!(state.as_str(), "42601" | "0A000"),
+        "unexpected multi-stmt Parse sqlstate: {state}"
+    );
+    assert_eq!(multi[1], (b'Z', vec![b'I']));
+
+    pg16_terminate(a);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_016_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+    let (mut b, _, _) = pg16_connect(addr, 196608);
+
+    pg16_exec_simple(
+        &mut a,
+        "CREATE TABLE public.phase_probe (id INT PRIMARY KEY, v INT)",
+    );
+    pg16_exec_simple(&mut a, "INSERT INTO public.phase_probe VALUES (1, 10)");
+
+    // Pre-prepare helper statements for Bind & Execute rounds
+    pg16_parse_raw(&mut a, "s_int", "SELECT $1::int4 AS x", &[]);
+    assert_eq!(read(&mut a), (b'1', vec![]));
+    pg16_parse_raw(
+        &mut a,
+        "s_dup",
+        "INSERT INTO public.phase_probe VALUES (1, 99)",
+        &[],
+    );
+    assert_eq!(read(&mut a), (b'1', vec![]));
+    assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+
+    for in_txn in [false, true] {
+        for round in 0..4 {
+            if in_txn {
+                pg16_exec_simple(&mut a, "BEGIN");
+            }
+            match round {
+                0 => {
+                    // Round 1: Parse syntax error
+                    pg16_parse_raw(&mut a, "bad_syn", "SELECT FROM", &[]);
+                }
+                1 => {
+                    // Round 2: Parse unsupported/missing parameter type OID
+                    pg16_parse_raw(&mut a, "bad_oid", "SELECT $1", &[999999]);
+                }
+                2 => {
+                    // Round 3: Bind invalid int4
+                    pg16_bind_raw(
+                        &mut a,
+                        "bad_b",
+                        "s_int",
+                        &[0],
+                        &[Some(b"not_int".as_slice())],
+                        &[0],
+                    );
+                }
+                3 => {
+                    // Round 4: Execute duplicate key
+                    pg16_bind_raw(&mut a, "dup_p", "s_dup", &[], &[], &[]);
+                    pg16_execute(&mut a, "dup_p", 0);
+                }
+                _ => unreachable!(),
+            }
+            // Trailing messages after error MUST all be skipped until Sync
+            pg16_parse_raw(
+                &mut a,
+                "skip_ins",
+                "INSERT INTO public.phase_probe VALUES (2, 20)",
+                &[],
+            );
+            pg16_bind_raw(&mut a, "skip_p", "skip_ins", &[], &[], &[]);
+            pg16_execute(&mut a, "skip_p", 0);
+            send(
+                &mut a,
+                b'Q',
+                b"INSERT INTO public.phase_probe VALUES (3, 30)\0",
+            );
+            pg16_close(&mut a, b'S', "s_int");
+            pg16_flush(&mut a);
+
+            let resp = pg16_sync(&mut a);
+            if round == 3 {
+                // BindComplete for dup_p came before Execute error
+                assert_eq!(resp.len(), 3, "round={round} in_txn={in_txn}: {resp:?}");
+                assert_eq!(resp[0], (b'2', vec![]));
+                assert_eq!(resp[1].0, b'E');
+                assert_eq!(pg16_parse_error(&resp[1].1).0, "23505");
+                assert_eq!(resp[2], (b'Z', vec![if in_txn { b'E' } else { b'I' }]));
+            } else {
+                assert_eq!(resp.len(), 2, "round={round} in_txn={in_txn}: {resp:?}");
+                assert_eq!(resp[0].0, b'E');
+                let state = pg16_parse_error(&resp[0].1).0;
+                match round {
+                    0 => assert_eq!(state, "42601"),
+                    1 => assert!(matches!(state.as_str(), "0A000" | "42704")),
+                    2 => assert_eq!(state, "22P02"),
+                    _ => unreachable!(),
+                }
+                assert_eq!(resp[1], (b'Z', vec![if in_txn { b'E' } else { b'I' }]));
+            }
+
+            if in_txn {
+                // Explicit txn MUST stay E until ROLLBACK
+                let blocked = query(&mut a, "SELECT 1");
+                assert_eq!(blocked[0].0, b'E');
+                assert_eq!(pg16_parse_error(&blocked[0].1).0, "25P02");
+                assert_eq!(blocked[1], (b'Z', vec![b'E']));
+                pg16_exec_simple(&mut a, "ROLLBACK");
+            }
+
+            // s_int was NOT closed because trailing Close was skipped
+            pg16_describe(&mut a, b'S', "s_int");
+            let d = pg16_sync(&mut a);
+            assert_eq!(d[0].0, b't');
+            assert_eq!(d[1].0, b'T');
+            assert_eq!(d[2], (b'Z', vec![b'I']));
+
+            // Connection B always observes initial snapshot S0 = [(1, 10)]
+            let b_res = pg16_exec_simple(
+                &mut b,
+                "SELECT id, v FROM public.phase_probe ORDER BY id",
+            );
+            let b_rows: Vec<_> = b_res
+                .iter()
+                .filter(|m| m.0 == b'D')
+                .map(|m| pg16_parse_data_row(&m.1))
+                .collect();
+            assert_eq!(
+                b_rows,
+                vec![vec![Some(b"1".to_vec()), Some(b"10".to_vec())]]
+            );
+        }
+    }
+
+    pg16_terminate(a);
+    pg16_terminate(b);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_017_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+    let (mut b, _, _) = pg16_connect(addr, 196608);
+
+    pg16_exec_simple(
+        &mut a,
+        "CREATE TABLE public.pipe_probe (id INT PRIMARY KEY, v INT)",
+    );
+    pg16_exec_simple(&mut a, "INSERT INTO public.pipe_probe VALUES (1, 10)");
+
+    // No-BEGIN segment 1 prefix: uncommitted UPDATE + Flush (NOT Sync)
+    pg16_parse_raw(
+        &mut a,
+        "u1",
+        "UPDATE public.pipe_probe SET v = 20 WHERE id = 1",
+        &[],
+    );
+    pg16_bind_raw(&mut a, "", "u1", &[], &[], &[]);
+    pg16_execute(&mut a, "", 0);
+    pg16_flush(&mut a);
+    assert_eq!(read(&mut a), (b'1', vec![]));
+    assert_eq!(read(&mut a), (b'2', vec![]));
+    assert_eq!(read(&mut a), (b'C', b"UPDATE 1\0".to_vec()));
+
+    // Connection B MUST NOT see uncommitted UPDATE before Sync
+    let b_mid = pg16_exec_simple(&mut b, "SELECT v FROM public.pipe_probe WHERE id = 1");
+    assert_eq!(
+        pg16_parse_data_row(&b_mid.iter().find(|m| m.0 == b'D').unwrap().1),
+        vec![Some(b"10".to_vec())]
+    );
+
+    // Finish Segment 1 (dup key fails, skips later INSERT) + Sync 1,
+    // immediately pipelined with Segment 2 (succeeds) + Sync 2
+    pg16_parse_raw(
+        &mut a,
+        "fail1",
+        "INSERT INTO public.pipe_probe VALUES (1, 99)",
+        &[],
+    );
+    pg16_bind_raw(&mut a, "", "fail1", &[], &[], &[]);
+    pg16_execute(&mut a, "", 0);
+    pg16_parse_raw(
+        &mut a,
+        "skip1",
+        "INSERT INTO public.pipe_probe VALUES (2, 30)",
+        &[],
+    );
+    pg16_bind_raw(&mut a, "", "skip1", &[], &[], &[]);
+    pg16_execute(&mut a, "", 0);
+    send(&mut a, b'S', &[]); // Sync 1
+
+    pg16_parse_raw(
+        &mut a,
+        "ok2",
+        "INSERT INTO public.pipe_probe VALUES (3, 40)",
+        &[],
+    );
+    pg16_bind_raw(&mut a, "", "ok2", &[], &[], &[]);
+    pg16_execute(&mut a, "", 0);
+    send(&mut a, b'S', &[]); // Sync 2
+
+    let seg1 = pg16_until_ready(&mut a);
+    assert_eq!(seg1.len(), 4, "seg1: {seg1:?}");
+    assert_eq!(seg1[0], (b'1', vec![]));
+    assert_eq!(seg1[1], (b'2', vec![]));
+    assert_eq!(seg1[2].0, b'E');
+    assert_eq!(pg16_parse_error(&seg1[2].1).0, "23505");
+    assert_eq!(seg1[3], (b'Z', vec![b'I']));
+
+    let seg2 = pg16_until_ready(&mut a);
+    assert_eq!(
+        seg2,
+        vec![
+            (b'1', vec![]),
+            (b'2', vec![]),
+            (b'C', b"INSERT 0 1\0".to_vec()),
+            (b'Z', vec![b'I']),
+        ]
+    );
+
+    // B sees prefix rolled back, row 2 skipped, row 3 committed
+    let b_after = pg16_exec_simple(
+        &mut b,
+        "SELECT id, v FROM public.pipe_probe ORDER BY id",
+    );
+    let b_rows: Vec<_> = b_after
+        .iter()
+        .filter(|m| m.0 == b'D')
+        .map(|m| pg16_parse_data_row(&m.1))
+        .collect();
+    assert_eq!(
+        b_rows,
+        vec![
+            vec![Some(b"1".to_vec()), Some(b"10".to_vec())],
+            vec![Some(b"3".to_vec()), Some(b"40".to_vec())],
+        ]
+    );
+
+    // Clean implicit segment commits on Sync
+    pg16_parse_raw(
+        &mut a,
+        "u2",
+        "UPDATE public.pipe_probe SET v = 50 WHERE id = 1",
+        &[],
+    );
+    pg16_bind_raw(&mut a, "", "u2", &[], &[], &[]);
+    pg16_execute(&mut a, "", 0);
+    pg16_flush(&mut a);
+    assert_eq!(read(&mut a), (b'1', vec![]));
+    assert_eq!(read(&mut a), (b'2', vec![]));
+    assert_eq!(read(&mut a), (b'C', b"UPDATE 1\0".to_vec()));
+    let b_pre = pg16_exec_simple(&mut b, "SELECT v FROM public.pipe_probe WHERE id = 1");
+    assert_eq!(
+        pg16_parse_data_row(&b_pre.iter().find(|m| m.0 == b'D').unwrap().1),
+        vec![Some(b"10".to_vec())]
+    );
+    assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+    let b_post = pg16_exec_simple(&mut b, "SELECT v FROM public.pipe_probe WHERE id = 1");
+    assert_eq!(
+        pg16_parse_data_row(&b_post.iter().find(|m| m.0 == b'D').unwrap().1),
+        vec![Some(b"50".to_vec())]
+    );
+
+    pg16_terminate(a);
+    pg16_terminate(b);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_018_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+    let (mut b, _, _) = pg16_connect(addr, 196608);
+
+    pg16_exec_simple(
+        &mut a,
+        "CREATE TABLE public.old_iso (id INT PRIMARY KEY, v INT)",
+    );
+    pg16_exec_simple(&mut a, "INSERT INTO public.old_iso VALUES (1, 10)");
+
+    // Both connections prepare and bind identical statement/portal names
+    for conn in [&mut a, &mut b] {
+        pg16_exec_simple(conn, "BEGIN");
+        pg16_parse_raw(
+            conn,
+            "s_read",
+            "SELECT v FROM public.old_iso WHERE id = 1",
+            &[],
+        );
+        pg16_bind_raw(conn, "p_read", "s_read", &[], &[], &[0]);
+        pg16_parse_raw(
+            conn,
+            "s_write",
+            "UPDATE public.old_iso SET v = 99 WHERE id = 1",
+            &[],
+        );
+        pg16_bind_raw(conn, "p_write", "s_write", &[], &[], &[]);
+        let setup = pg16_sync(conn);
+        assert_eq!(
+            setup,
+            vec![
+                (b'1', vec![]),
+                (b'2', vec![]),
+                (b'1', vec![]),
+                (b'2', vec![]),
+                (b'Z', vec![b'T']),
+            ]
+        );
+    }
+
+    // Connection A fails its explicit transaction
+    let fail = query(&mut a, "INSERT INTO public.old_iso VALUES (1, 777)");
+    assert_eq!(fail[0].0, b'E');
+    assert_eq!(pg16_parse_error(&fail[0].1).0, "23505");
+    assert_eq!(fail[1], (b'Z', vec![b'E']));
+
+    // Pre-bound read & write portals on A are rejected with 25P02
+    for portal in ["p_read", "p_write"] {
+        pg16_execute(&mut a, portal, 0);
+        let resp = pg16_sync(&mut a);
+        assert_eq!(resp.len(), 2);
+        assert_eq!(resp[0].0, b'E');
+        assert_eq!(pg16_parse_error(&resp[0].1).0, "25P02");
+        assert_eq!(resp[1], (b'Z', vec![b'E']));
+    }
+
+    // Connection B with identical statement/portal names is completely unaffected
+    pg16_execute(&mut b, "p_read", 0);
+    let b_resp = pg16_sync(&mut b);
+    assert_eq!(b_resp[0].0, b'D');
+    assert_eq!(pg16_parse_data_row(&b_resp[0].1), vec![Some(b"10".to_vec())]);
+    assert_eq!(b_resp[1], (b'C', b"SELECT 1\0".to_vec()));
+    assert_eq!(b_resp[2], (b'Z', vec![b'T']));
+    pg16_exec_simple(&mut b, "ROLLBACK");
+
+    // Terminate (X) directly in failed state E closes cleanly without Sync/ROLLBACK
+    send(&mut a, b'X', &[]);
+    let mut eof = [0u8; 1];
+    assert_eq!(a.read(&mut eof).unwrap(), 0);
+    drop(a);
+
+    // B still sees clean table state
+    let b_check = pg16_exec_simple(&mut b, "SELECT v FROM public.old_iso WHERE id = 1");
+    assert_eq!(
+        pg16_parse_data_row(&b_check.iter().find(|m| m.0 == b'D').unwrap().1),
+        vec![Some(b"10".to_vec())]
+    );
+
+    pg16_terminate(b);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_019_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+
+    // Duplicate named Parse -> 42P05
+    pg16_parse_raw(&mut a, "s1", "SELECT 1::int4 AS x", &[]);
+    assert_eq!(pg16_sync(&mut a), vec![(b'1', vec![]), (b'Z', vec![b'I'])]);
+    pg16_parse_raw(&mut a, "s1", "SELECT 2::int4 AS x", &[]);
+    let dup_s = pg16_sync(&mut a);
+    assert_eq!(dup_s[0].0, b'E');
+    assert_eq!(pg16_parse_error(&dup_s[0].1).0, "42P05");
+    assert_eq!(dup_s[1], (b'Z', vec![b'I']));
+
+    // Duplicate named Bind -> 42P03
+    pg16_exec_simple(&mut a, "BEGIN");
+    pg16_bind_raw(&mut a, "p1", "s1", &[], &[], &[0]);
+    assert_eq!(pg16_sync(&mut a), vec![(b'2', vec![]), (b'Z', vec![b'T'])]);
+    pg16_bind_raw(&mut a, "p1", "s1", &[], &[], &[0]);
+    let dup_p = pg16_sync(&mut a);
+    assert_eq!(dup_p[0].0, b'E');
+    assert_eq!(pg16_parse_error(&dup_p[0].1).0, "42P03");
+    assert_eq!(dup_p[1], (b'Z', vec![b'E']));
+    pg16_exec_simple(&mut a, "ROLLBACK");
+
+    // Unknown Bind / Describe / Execute & invalid D/C targets
+    pg16_bind_raw(&mut a, "px", "no_stmt", &[], &[], &[]);
+    let e = pg16_sync(&mut a);
+    assert_eq!(pg16_parse_error(&e[0].1).0, "26000");
+
+    pg16_describe(&mut a, b'S', "no_stmt");
+    let e = pg16_sync(&mut a);
+    assert_eq!(pg16_parse_error(&e[0].1).0, "26000");
+
+    pg16_describe(&mut a, b'P', "no_portal");
+    let e = pg16_sync(&mut a);
+    assert_eq!(pg16_parse_error(&e[0].1).0, "34000");
+
+    pg16_execute(&mut a, "no_portal", 0);
+    let e = pg16_sync(&mut a);
+    assert_eq!(pg16_parse_error(&e[0].1).0, "34000");
+
+    pg16_describe(&mut a, b'X', "s1");
+    let e = pg16_sync(&mut a);
+    assert_eq!(pg16_parse_error(&e[0].1).0, "08P01");
+
+    pg16_close(&mut a, b'X', "s1");
+    let e = pg16_sync(&mut a);
+    assert_eq!(pg16_parse_error(&e[0].1).0, "08P01");
+
+    // Close portal keeps statement; Close statement cascades to portals
+    pg16_exec_simple(&mut a, "BEGIN");
+    pg16_bind_raw(&mut a, "pa", "s1", &[], &[], &[0]);
+    pg16_bind_raw(&mut a, "pb", "s1", &[], &[], &[0]);
+    assert_eq!(
+        pg16_sync(&mut a),
+        vec![(b'2', vec![]), (b'2', vec![]), (b'Z', vec![b'T'])]
+    );
+    pg16_close(&mut a, b'P', "pa");
+    assert_eq!(pg16_sync(&mut a), vec![(b'3', vec![]), (b'Z', vec![b'T'])]);
+    // pa gone, s1 and pb still alive
+    pg16_describe(&mut a, b'S', "s1");
+    let d_s1 = pg16_sync(&mut a);
+    assert_eq!(d_s1[0].0, b't');
+    assert_eq!(d_s1[1].0, b'T');
+    pg16_describe(&mut a, b'P', "pb");
+    assert_eq!(pg16_sync(&mut a)[0].0, b'T');
+    // Close statement cascades to pb
+    pg16_close(&mut a, b'S', "s1");
+    assert_eq!(pg16_sync(&mut a), vec![(b'3', vec![]), (b'Z', vec![b'T'])]);
+    pg16_describe(&mut a, b'P', "pb");
+    let gone_pb = pg16_sync(&mut a);
+    assert_eq!(pg16_parse_error(&gone_pb[0].1).0, "34000");
+    pg16_exec_simple(&mut a, "ROLLBACK");
+
+    // Missing Close returns '3' WITHOUT eating trailing pipeline
+    pg16_close(&mut a, b'S', "does_not_exist");
+    pg16_close(&mut a, b'P', "also_missing");
+    pg16_parse_raw(&mut a, "after_close", "SELECT 7::int4 AS v", &[]);
+    pg16_bind_raw(&mut a, "", "after_close", &[], &[], &[0]);
+    pg16_execute(&mut a, "", 0);
+    let pipe = pg16_sync(&mut a);
+    assert_eq!(
+        pipe.iter().map(|m| m.0).collect::<Vec<_>>(),
+        b"3312DCZ"
+    );
+    assert_eq!(pg16_parse_data_row(&pipe[4].1), vec![Some(b"7".to_vec())]);
+
+    pg16_terminate(a);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_020_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+
+    // Unnamed Parse replaces previous unnamed statement
+    pg16_parse_raw(&mut a, "", "SELECT 1::int4 AS a", &[]);
+    pg16_bind_raw(&mut a, "", "", &[], &[], &[0]);
+    pg16_execute(&mut a, "", 0);
+    let r1 = pg16_sync(&mut a);
+    assert_eq!(pg16_parse_data_row(&r1[2].1), vec![Some(b"1".to_vec())]);
+
+    pg16_parse_raw(&mut a, "", "SELECT 2::int4 AS b", &[]);
+    pg16_bind_raw(&mut a, "", "", &[], &[], &[0]);
+    pg16_execute(&mut a, "", 0);
+    let r2 = pg16_sync(&mut a);
+    assert_eq!(pg16_parse_data_row(&r2[2].1), vec![Some(b"2".to_vec())]);
+
+    // Unnamed Bind replaces previous unnamed portal
+    pg16_parse_raw(&mut a, "named_s", "SELECT $1::int4 AS v", &[]);
+    assert_eq!(pg16_sync(&mut a), vec![(b'1', vec![]), (b'Z', vec![b'I'])]);
+    pg16_exec_simple(&mut a, "BEGIN");
+    pg16_bind_raw(&mut a, "", "named_s", &[0], &[Some(b"10".as_slice())], &[0]);
+    pg16_bind_raw(&mut a, "", "named_s", &[0], &[Some(b"20".as_slice())], &[0]);
+    pg16_execute(&mut a, "", 0);
+    let repl = pg16_sync(&mut a);
+    assert_eq!(repl[0], (b'2', vec![]));
+    assert_eq!(repl[1], (b'2', vec![]));
+    assert_eq!(pg16_parse_data_row(&repl[2].1), vec![Some(b"20".to_vec())]);
+
+    // Also create named portal in explicit txn and unnamed statement/portal
+    pg16_parse_raw(&mut a, "", "SELECT 3::int4 AS c", &[]);
+    pg16_bind_raw(&mut a, "", "", &[], &[], &[0]);
+    pg16_bind_raw(&mut a, "named_p", "named_s", &[0], &[Some(b"30".as_slice())], &[0]);
+    assert_eq!(
+        pg16_sync(&mut a),
+        vec![(b'1', vec![]), (b'2', vec![]), (b'2', vec![]), (b'Z', vec![b'T'])]
+    );
+
+    // Simple Q destroys unnamed statement & portal, keeps named_s and named_p
+    pg16_exec_simple(&mut a, "SELECT 99::int4 AS q");
+
+    // Named portal still executes inside explicit txn
+    pg16_execute(&mut a, "named_p", 0);
+    let kept = pg16_sync(&mut a);
+    assert_eq!(pg16_parse_data_row(&kept[0].1), vec![Some(b"30".to_vec())]);
+    assert_eq!(kept[2], (b'Z', vec![b'T']));
+
+    // Named statement still describable
+    pg16_describe(&mut a, b'S', "named_s");
+    assert_eq!(pg16_sync(&mut a)[0].0, b't');
+
+    // Unnamed statement and unnamed portal were destroyed by simple Q
+    pg16_describe(&mut a, b'S', "");
+    let gone_s = pg16_sync(&mut a);
+    assert_eq!(pg16_parse_error(&gone_s[0].1).0, "26000");
+    assert_eq!(gone_s[1], (b'Z', vec![b'E']));
+    pg16_exec_simple(&mut a, "ROLLBACK");
+
+    pg16_describe(&mut a, b'P', "");
+    let gone_p = pg16_sync(&mut a);
+    assert_eq!(pg16_parse_error(&gone_p[0].1).0, "34000");
+
+    pg16_terminate(a);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_021_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+
+    pg16_parse_raw(
+        &mut a,
+        "s_keep",
+        "SELECT 1::int4 AS v UNION ALL SELECT 2::int4 AS v",
+        &[],
+    );
+    pg16_parse_raw(&mut a, "s_commit", "COMMIT", &[]);
+    pg16_parse_raw(&mut a, "s_rollback", "ROLLBACK", &[]);
+    assert_eq!(
+        pg16_sync(&mut a),
+        vec![(b'1', vec![]), (b'1', vec![]), (b'1', vec![]), (b'Z', vec![b'I'])]
+    );
+
+    // Explicit T Sync preserves portals; simple Q COMMIT/ROLLBACK releases portals immediately
+    for end_cmd in ["COMMIT", "ROLLBACK"] {
+        pg16_exec_simple(&mut a, "BEGIN");
+        pg16_bind_raw(&mut a, "p_keep", "s_keep", &[], &[], &[0]);
+        assert_eq!(pg16_sync(&mut a), vec![(b'2', vec![]), (b'Z', vec![b'T'])]);
+        // Portal survived Sync in T
+        pg16_execute(&mut a, "p_keep", 1);
+        let page = pg16_sync(&mut a);
+        assert_eq!(page[0].0, b'D');
+        assert_eq!(page[1], (b's', vec![]));
+        assert_eq!(page[2], (b'Z', vec![b'T']));
+
+        pg16_exec_simple(&mut a, end_cmd);
+        // Portal immediately gone
+        pg16_describe(&mut a, b'P', "p_keep");
+        let gone = pg16_sync(&mut a);
+        assert_eq!(pg16_parse_error(&gone[0].1).0, "34000");
+        // Statement remains re-bindable
+        pg16_bind_raw(&mut a, "p_rebind", "s_keep", &[], &[], &[0]);
+        pg16_execute(&mut a, "p_rebind", 0);
+        let re = pg16_sync(&mut a);
+        assert_eq!(re[0], (b'2', vec![]));
+        assert_eq!(re.last(), Some(&(b'Z', vec![b'I'])));
+    }
+
+    // Extended COMMIT / ROLLBACK immediately releases portals BEFORE Sync
+    for end_stmt in ["s_commit", "s_rollback"] {
+        pg16_exec_simple(&mut a, "BEGIN");
+        pg16_bind_raw(&mut a, "p_ext", "s_keep", &[], &[], &[0]);
+        assert_eq!(pg16_sync(&mut a), vec![(b'2', vec![]), (b'Z', vec![b'T'])]);
+
+        pg16_bind_raw(&mut a, "p_end", end_stmt, &[], &[], &[]);
+        pg16_execute(&mut a, "p_end", 0);
+        pg16_flush(&mut a);
+        assert_eq!(read(&mut a), (b'2', vec![]));
+        assert_eq!(read(&mut a).0, b'C');
+
+        // Portal must ALREADY be released even before Sync
+        pg16_describe(&mut a, b'P', "p_ext");
+        let gone = pg16_sync(&mut a);
+        assert_eq!(pg16_parse_error(&gone[0].1).0, "34000");
+        assert_eq!(gone[1], (b'Z', vec![b'I']));
+    }
+
+    // Implicit suspended portal released on Sync
+    pg16_bind_raw(&mut a, "p_imp", "s_keep", &[], &[], &[0]);
+    pg16_execute(&mut a, "p_imp", 1);
+    let imp = pg16_sync(&mut a);
+    assert_eq!(imp[0], (b'2', vec![]));
+    assert_eq!(imp[1].0, b'D');
+    assert_eq!(imp[2], (b's', vec![]));
+    assert_eq!(imp[3], (b'Z', vec![b'I']));
+    pg16_describe(&mut a, b'P', "p_imp");
+    let gone_imp = pg16_sync(&mut a);
+    assert_eq!(pg16_parse_error(&gone_imp[0].1).0, "34000");
+
+    pg16_terminate(a);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_022_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+
+    pg16_exec_simple(
+        &mut a,
+        "CREATE TABLE public.page_probe (id INT PRIMARY KEY, v INT)",
+    );
+    pg16_exec_simple(
+        &mut a,
+        "INSERT INTO public.page_probe VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+    );
+
+    pg16_parse_raw(
+        &mut a,
+        "s_page",
+        "SELECT id, v FROM public.page_probe ORDER BY id",
+        &[],
+    );
+    pg16_parse_raw(
+        &mut a,
+        "s_upd",
+        "UPDATE public.page_probe SET v = v + 1 WHERE id = 1",
+        &[],
+    );
+    assert_eq!(
+        pg16_sync(&mut a),
+        vec![(b'1', vec![]), (b'1', vec![]), (b'Z', vec![b'I'])]
+    );
+
+    pg16_exec_simple(&mut a, "BEGIN");
+
+    // Paging with maxRows = 1, 2, 0
+    pg16_bind_raw(&mut a, "p_main", "s_page", &[], &[], &[0]);
+    assert_eq!(pg16_sync(&mut a), vec![(b'2', vec![]), (b'Z', vec![b'T'])]);
+
+    pg16_execute(&mut a, "p_main", 1);
+    let p1 = pg16_sync(&mut a);
+    assert_eq!(p1.iter().map(|m| m.0).collect::<Vec<_>>(), b"DsZ");
+    assert_eq!(
+        pg16_parse_data_row(&p1[0].1),
+        vec![Some(b"1".to_vec()), Some(b"10".to_vec())]
+    );
+
+    pg16_execute(&mut a, "p_main", 2);
+    let p2 = pg16_sync(&mut a);
+    assert_eq!(p2.iter().map(|m| m.0).collect::<Vec<_>>(), b"DDsZ");
+    assert_eq!(
+        pg16_parse_data_row(&p2[0].1),
+        vec![Some(b"2".to_vec()), Some(b"20".to_vec())]
+    );
+    assert_eq!(
+        pg16_parse_data_row(&p2[1].1),
+        vec![Some(b"3".to_vec()), Some(b"30".to_vec())]
+    );
+
+    pg16_execute(&mut a, "p_main", 0);
+    let p3 = pg16_sync(&mut a);
+    assert_eq!(p3.iter().map(|m| m.0).collect::<Vec<_>>(), b"DCZ");
+    assert_eq!(
+        pg16_parse_data_row(&p3[0].1),
+        vec![Some(b"4".to_vec()), Some(b"40".to_vec())]
+    );
+    assert!(p3[1].1.starts_with(b"SELECT "));
+
+    // Exhausted portal retry returns SELECT 0 with 0 rows
+    pg16_execute(&mut a, "p_main", 0);
+    let retry = pg16_sync(&mut a);
+    assert_eq!(
+        retry,
+        vec![(b'C', b"SELECT 0\0".to_vec()), (b'Z', vec![b'T'])]
+    );
+
+    // Two isolated portals on same statement
+    pg16_bind_raw(&mut a, "p_a", "s_page", &[], &[], &[0]);
+    pg16_bind_raw(&mut a, "p_b", "s_page", &[], &[], &[0]);
+    assert_eq!(
+        pg16_sync(&mut a),
+        vec![(b'2', vec![]), (b'2', vec![]), (b'Z', vec![b'T'])]
+    );
+    pg16_execute(&mut a, "p_a", 1);
+    let pa1 = pg16_sync(&mut a);
+    assert_eq!(
+        pg16_parse_data_row(&pa1[0].1)[0],
+        Some(b"1".to_vec())
+    );
+    pg16_execute(&mut a, "p_b", 2);
+    let pb1 = pg16_sync(&mut a);
+    assert_eq!(pg16_parse_data_row(&pb1[0].1)[0], Some(b"1".to_vec()));
+    assert_eq!(pg16_parse_data_row(&pb1[1].1)[0], Some(b"2".to_vec()));
+    pg16_execute(&mut a, "p_a", 1);
+    let pa2 = pg16_sync(&mut a);
+    assert_eq!(pg16_parse_data_row(&pa2[0].1)[0], Some(b"2".to_vec()));
+
+    // UPDATE v = v + 1 repeated Execute executes ONLY once (v = 11, not 12)
+    pg16_bind_raw(&mut a, "p_upd", "s_upd", &[], &[], &[]);
+    pg16_execute(&mut a, "p_upd", 0);
+    pg16_execute(&mut a, "p_upd", 0);
+    let upd = pg16_sync(&mut a);
+    assert_eq!(
+        upd,
+        vec![
+            (b'2', vec![]),
+            (b'C', b"UPDATE 1\0".to_vec()),
+            (b'C', b"UPDATE 1\0".to_vec()),
+            (b'Z', vec![b'T']),
+        ]
+    );
+    let after_upd = pg16_exec_simple(&mut a, "SELECT v FROM public.page_probe WHERE id = 1");
+    assert_eq!(
+        pg16_parse_data_row(&after_upd.iter().find(|m| m.0 == b'D').unwrap().1),
+        vec![Some(b"11".to_vec())]
+    );
+
+    // ROLLBACK restores v = 10
+    pg16_exec_simple(&mut a, "ROLLBACK");
+    let restored = pg16_exec_simple(&mut a, "SELECT v FROM public.page_probe WHERE id = 1");
+    assert_eq!(
+        pg16_parse_data_row(&restored.iter().find(|m| m.0 == b'D').unwrap().1),
+        vec![Some(b"10".to_vec())]
+    );
+
+    pg16_terminate(a);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_023_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+    let (mut b, _, _) = pg16_connect(addr, 196608);
+
+    pg16_exec_simple(
+        &mut a,
+        "CREATE TABLE public.multi_probe (id INT PRIMARY KEY, v INT)",
+    );
+    pg16_exec_simple(&mut a, "INSERT INTO public.multi_probe VALUES (1, 10)");
+
+    // Multi-statement UPDATE; SELECT -> two result sets + single Z(I)
+    let ok = pg16_exec_simple(
+        &mut a,
+        "UPDATE public.multi_probe SET v = 15 WHERE id = 1; SELECT id, v FROM public.multi_probe ORDER BY id",
+    );
+    assert_eq!(ok.iter().map(|m| m.0).collect::<Vec<_>>(), b"CTDCZ");
+    assert_eq!(ok[0], (b'C', b"UPDATE 1\0".to_vec()));
+    assert_eq!(
+        pg16_parse_data_row(&ok[2].1),
+        vec![Some(b"1".to_vec()), Some(b"15".to_vec())]
+    );
+    assert_eq!(ok[3], (b'C', b"SELECT 1\0".to_vec()));
+    assert_eq!(ok[4], (b'Z', vec![b'I']));
+
+    // 2nd-stmt dup key stops 3rd stmt & rolls back implicit prefix
+    let dup = query(
+        &mut a,
+        "UPDATE public.multi_probe SET v = 99 WHERE id = 1; INSERT INTO public.multi_probe VALUES (1, 100); INSERT INTO public.multi_probe VALUES (2, 200)",
+    );
+    assert_eq!(dup.iter().filter(|m| m.0 == b'Z').count(), 1);
+    assert_eq!(dup.last(), Some(&(b'Z', vec![b'I'])));
+    let err_msg = dup.iter().find(|m| m.0 == b'E').expect("expected E");
+    assert_eq!(pg16_parse_error(&err_msg.1).0, "23505");
+
+    let check1 = pg16_exec_simple(
+        &mut b,
+        "SELECT id, v FROM public.multi_probe ORDER BY id",
+    );
+    let rows1: Vec<_> = check1
+        .iter()
+        .filter(|m| m.0 == b'D')
+        .map(|m| pg16_parse_data_row(&m.1))
+        .collect();
+    assert_eq!(
+        rows1,
+        vec![vec![Some(b"1".to_vec()), Some(b"15".to_vec())]]
+    );
+
+    // 2nd-stmt syntax error executes NOTHING (prefix UPDATE not executed)
+    let syn = query(
+        &mut a,
+        "UPDATE public.multi_probe SET v = 77 WHERE id = 1; SELECT FROM",
+    );
+    assert_eq!(syn.len(), 2);
+    assert_eq!(syn[0].0, b'E');
+    assert_eq!(pg16_parse_error(&syn[0].1).0, "42601");
+    assert_eq!(syn[1], (b'Z', vec![b'I']));
+
+    let check2 = pg16_exec_simple(&mut b, "SELECT v FROM public.multi_probe WHERE id = 1");
+    assert_eq!(
+        pg16_parse_data_row(&check2.iter().find(|m| m.0 == b'D').unwrap().1),
+        vec![Some(b"15".to_vec())]
+    );
+
+    pg16_terminate(a);
+    pg16_terminate(b);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_024_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+
+    // Non-empty Flush rejected 08P01; Flush does NOT clear failed state
+    send(&mut a, b'H', b"x");
+    pg16_flush(&mut a); // skipped while failed
+    pg16_parse_raw(&mut a, "skipped", "SELECT 1", &[]); // skipped while failed
+    let resp1 = pg16_sync(&mut a);
+    assert_eq!(resp1.len(), 2);
+    assert_eq!(resp1[0].0, b'E');
+    assert_eq!(pg16_parse_error(&resp1[0].1).0, "08P01");
+    assert_eq!(resp1[1], (b'Z', vec![b'I']));
+
+    // Non-empty Sync rejected 08P01 without emitting Z; valid Sync recovers with 1:1 Z
+    send(&mut a, b'S', b"bad");
+    pg16_flush(&mut a); // still failed, must not clear failed state
+    let resp2 = pg16_sync(&mut a);
+    assert_eq!(resp2.len(), 2);
+    assert_eq!(resp2[0].0, b'E');
+    assert_eq!(pg16_parse_error(&resp2[0].1).0, "08P01");
+    assert_eq!(resp2[1], (b'Z', vec![b'I']));
+
+    // Explicit transaction: non-empty Flush enters E on Sync recovery
+    pg16_exec_simple(&mut a, "BEGIN");
+    send(&mut a, b'H', b"y");
+    pg16_flush(&mut a);
+    let resp3 = pg16_sync(&mut a);
+    assert_eq!(resp3.len(), 2);
+    assert_eq!(pg16_parse_error(&resp3[0].1).0, "08P01");
+    assert_eq!(resp3[1], (b'Z', vec![b'E']));
+    pg16_exec_simple(&mut a, "ROLLBACK");
+
+    // 1:1 Sync/Z count verification with 3 consecutive valid Syncs
+    send(&mut a, b'S', &[]);
+    send(&mut a, b'S', &[]);
+    send(&mut a, b'S', &[]);
+    for _ in 0..3 {
+        assert_eq!(read(&mut a), (b'Z', vec![b'I']));
+    }
+
+    pg16_terminate(a);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_025_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+
+    pg16_exec_simple(
+        &mut a,
+        "CREATE TABLE public.fmt_probe (id INT PRIMARY KEY)",
+    );
+    pg16_parse_raw(
+        &mut a,
+        "s_pair",
+        "SELECT $1::int4 AS a, $2::text AS b",
+        &[],
+    );
+    pg16_parse_raw(&mut a, "s_zero_p", "SELECT 7::int4 AS x", &[]);
+    pg16_parse_raw(
+        &mut a,
+        "s_zero_r",
+        "INSERT INTO public.fmt_probe VALUES ($1)",
+        &[23],
+    );
+    assert_eq!(
+        pg16_sync(&mut a),
+        vec![(b'1', vec![]), (b'1', vec![]), (b'1', vec![]), (b'Z', vec![b'I'])]
+    );
+
+    let bin42 = 42i32.to_be_bytes();
+    let param_configs: [(&[i16], [Option<&[u8]>; 2]); 5] = [
+        (&[], [Some(b"42".as_slice()), Some(b"hi".as_slice())]),
+        (&[0], [Some(b"42".as_slice()), Some(b"hi".as_slice())]),
+        (&[1], [Some(bin42.as_slice()), Some(b"hi".as_slice())]),
+        (&[0, 1], [Some(b"42".as_slice()), Some(b"hi".as_slice())]),
+        (&[1, 0], [Some(bin42.as_slice()), Some(b"hi".as_slice())]),
+    ];
+    let result_configs: [(&[i16], [i16; 2]); 5] = [
+        (&[], [0, 0]),
+        (&[0], [0, 0]),
+        (&[1], [1, 1]),
+        (&[0, 1], [0, 1]),
+        (&[1, 0], [1, 0]),
+    ];
+
+    for (pfmts, pvals) in &param_configs {
+        for (rfmts, exp_rfmts) in &result_configs {
+            pg16_bind_raw(&mut a, "", "s_pair", pfmts, pvals, rfmts);
+            assert_eq!(read(&mut a), (b'2', vec![]));
+            pg16_describe(&mut a, b'P', "");
+            let fields = pg16_parse_row_desc(&read(&mut a).1);
+            assert_eq!([fields[0].format, fields[1].format], *exp_rfmts);
+            pg16_execute(&mut a, "", 0);
+            let row = pg16_parse_data_row(&read(&mut a).1);
+            let exp_a = if exp_rfmts[0] == 0 {
+                b"42".to_vec()
+            } else {
+                bin42.to_vec()
+            };
+            assert_eq!(row, vec![Some(exp_a), Some(b"hi".to_vec())]);
+            assert_eq!(read(&mut a), (b'C', b"SELECT 1\0".to_vec()));
+            assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+        }
+    }
+
+    // Zero-param SELECT with R in {0, 1}
+    for rfmt in [&[][..], &[0][..], &[1][..]] {
+        pg16_bind_raw(&mut a, "", "s_zero_p", &[], &[], rfmt);
+        assert_eq!(read(&mut a), (b'2', vec![]));
+        pg16_execute(&mut a, "", 0);
+        let row = pg16_parse_data_row(&read(&mut a).1);
+        let exp = if rfmt == [1i16].as_slice() {
+            7i32.to_be_bytes().to_vec()
+        } else {
+            b"7".to_vec()
+        };
+        assert_eq!(row, vec![Some(exp)]);
+        assert_eq!(read(&mut a), (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+    }
+
+    // Zero-result DML with C in {0, 1}
+    let id2 = 2i32.to_be_bytes();
+    for (pfmts, val) in [(&[][..], b"1".as_slice()), (&[1][..], id2.as_slice())] {
+        pg16_bind_raw(&mut a, "", "s_zero_r", pfmts, &[Some(val)], &[]);
+        assert_eq!(read(&mut a), (b'2', vec![]));
+        pg16_execute(&mut a, "", 0);
+        assert_eq!(read(&mut a), (b'C', b"INSERT 0 1\0".to_vec()));
+        assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+    }
+
+    // Two portals with mixed formats interleaved
+    pg16_exec_simple(&mut a, "BEGIN");
+    pg16_bind_raw(
+        &mut a,
+        "pm1",
+        "s_pair",
+        &[0, 0],
+        &[Some(b"10".as_slice()), Some(b"aa".as_slice())],
+        &[0, 1],
+    );
+    pg16_bind_raw(
+        &mut a,
+        "pm2",
+        "s_pair",
+        &[1, 1],
+        &[Some(bin42.as_slice()), Some(b"bb".as_slice())],
+        &[1, 0],
+    );
+    assert_eq!(
+        pg16_sync(&mut a),
+        vec![(b'2', vec![]), (b'2', vec![]), (b'Z', vec![b'T'])]
+    );
+    pg16_execute(&mut a, "pm2", 0);
+    let r_pm2 = pg16_sync(&mut a);
+    assert_eq!(
+        pg16_parse_data_row(&r_pm2[0].1),
+        vec![Some(bin42.to_vec()), Some(b"bb".to_vec())]
+    );
+    pg16_execute(&mut a, "pm1", 0);
+    let r_pm1 = pg16_sync(&mut a);
+    assert_eq!(
+        pg16_parse_data_row(&r_pm1[0].1),
+        vec![Some(b"10".to_vec()), Some(b"aa".to_vec())]
+    );
+    pg16_exec_simple(&mut a, "ROLLBACK");
+
+    // Invalid format code 2 & count mismatches rejected 08P01 without BindComplete
+    let invalid_binds: Vec<(&[i16], Vec<Option<&[u8]>>, &[i16])> = vec![
+        (&[2], vec![Some(b"1".as_slice()), Some(b"x".as_slice())], &[]),
+        (&[0, 0], vec![Some(b"1".as_slice()), Some(b"x".as_slice())], &[2]),
+        (&[0, 0, 0], vec![Some(b"1".as_slice()), Some(b"x".as_slice())], &[]),
+        (&[0], vec![Some(b"1".as_slice())], &[]),
+        (&[0, 0], vec![Some(b"1".as_slice()), Some(b"x".as_slice())], &[0, 0, 0]),
+    ];
+    for (pf, pv, rf) in invalid_binds {
+        pg16_bind_raw(&mut a, "bad_fmt", "s_pair", pf, &pv, rf);
+        let resp = pg16_sync(&mut a);
+        assert_eq!(resp.len(), 2, "expected E+Z without BindComplete: {resp:?}");
+        assert_eq!(resp[0].0, b'E');
+        assert_eq!(pg16_parse_error(&resp[0].1).0, "08P01");
+        assert_eq!(resp[1], (b'Z', vec![b'I']));
+    }
+
+    pg16_terminate(a);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_026_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+
+    pg16_exec_simple(
+        &mut a,
+        "CREATE TABLE public.frame_probe (id INT PRIMARY KEY)",
+    );
+    pg16_parse_raw(&mut a, "s1", "SELECT $1::int4 AS x", &[]);
+    assert_eq!(pg16_sync(&mut a), vec![(b'1', vec![]), (b'Z', vec![b'I'])]);
+
+    // 1) Missing NUL in Bind
+    let bad_no_nul = b"no_nul_at_all".to_vec();
+    // 2) Parameter length -2
+    let mut bad_len_neg2 = Vec::new();
+    bad_len_neg2.extend_from_slice(b"bp2\0s1\0");
+    bad_len_neg2.extend_from_slice(&0i16.to_be_bytes());
+    bad_len_neg2.extend_from_slice(&1i16.to_be_bytes());
+    bad_len_neg2.extend_from_slice(&(-2i32).to_be_bytes());
+    bad_len_neg2.extend_from_slice(&0i16.to_be_bytes());
+    // 3) Declared param len > remaining bytes
+    let mut bad_trunc_val = Vec::new();
+    bad_trunc_val.extend_from_slice(b"bp3\0s1\0");
+    bad_trunc_val.extend_from_slice(&0i16.to_be_bytes());
+    bad_trunc_val.extend_from_slice(&1i16.to_be_bytes());
+    bad_trunc_val.extend_from_slice(&100i32.to_be_bytes());
+    bad_trunc_val.extend_from_slice(b"ab");
+    // 4) Trailing extra bytes after complete Bind
+    let mut bad_trailing = Vec::new();
+    bad_trailing.extend_from_slice(b"bp4\0s1\0");
+    bad_trailing.extend_from_slice(&0i16.to_be_bytes());
+    bad_trailing.extend_from_slice(&1i16.to_be_bytes());
+    bad_trailing.extend_from_slice(&1i32.to_be_bytes());
+    bad_trailing.push(b'1');
+    bad_trailing.extend_from_slice(&0i16.to_be_bytes());
+    bad_trailing.push(0xff);
+    // 5) Negative parameter format count (-1)
+    let mut bad_neg_cnt = Vec::new();
+    bad_neg_cnt.extend_from_slice(b"bp5\0s1\0");
+    bad_neg_cnt.extend_from_slice(&(-1i16).to_be_bytes());
+
+    for (idx, payload) in [
+        bad_no_nul,
+        bad_len_neg2,
+        bad_trunc_val,
+        bad_trailing,
+        bad_neg_cnt,
+    ]
+    .iter()
+    .enumerate()
+    {
+        send(&mut a, b'B', payload);
+        // Pipelined write MUST be skipped until Sync
+        pg16_parse_raw(
+            &mut a,
+            "skip_w",
+            "INSERT INTO public.frame_probe VALUES (99)",
+            &[],
+        );
+        pg16_bind_raw(&mut a, "", "skip_w", &[], &[], &[]);
+        pg16_execute(&mut a, "", 0);
+        let resp = pg16_sync(&mut a);
+        assert_eq!(resp.len(), 2, "frame case {idx}: {resp:?}");
+        assert_eq!(resp[0].0, b'E');
+        assert_eq!(pg16_parse_error(&resp[0].1).0, "08P01");
+        assert_eq!(resp[1], (b'Z', vec![b'I']));
+    }
+    // Verify no partial portal was registered and no skipped write ran
+    for pname in ["bp2", "bp3", "bp4", "bp5"] {
+        pg16_describe(&mut a, b'P', pname);
+        let e = pg16_sync(&mut a);
+        assert_eq!(pg16_parse_error(&e[0].1).0, "34000");
+    }
+    let count_rows = pg16_exec_simple(&mut a, "SELECT id FROM public.frame_probe");
+    assert!(!count_rows.iter().any(|m| m.0 == b'D'));
+    pg16_terminate(a);
+
+    // L < 4 transport error closes cleanly
+    let (mut bad1, _, _) = pg16_connect(addr, 196610);
+    bad1.write_all(&[b'B', 0, 0, 0, 3]).unwrap();
+    let mut drain = [0u8; 64];
+    while let Ok(n) = bad1.read(&mut drain) {
+        if n == 0 {
+            break;
+        }
+    }
+    drop(bad1);
+
+    // Half-frame EOF closes cleanly
+    let (mut bad2, _, _) = pg16_connect(addr, 196608);
+    bad2.write_all(&[b'B', 0, 0, 0, 20, b'p', 0, b's']).unwrap();
+    let _ = bad2.shutdown(std::net::Shutdown::Write);
+    while let Ok(n) = bad2.read(&mut drain) {
+        if n == 0 {
+            break;
+        }
+    }
+    drop(bad2);
+
+    // New connection healthy
+    let (mut ok_conn, _, _) = pg16_connect(addr, 196610);
+    let ok = pg16_exec_simple(&mut ok_conn, "SELECT 1::int4 AS ok");
+    assert_eq!(
+        pg16_parse_data_row(&ok.iter().find(|m| m.0 == b'D').unwrap().1),
+        vec![Some(b"1".to_vec())]
+    );
+    pg16_terminate(ok_conn);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_027_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+
+    pg16_exec_simple(
+        &mut a,
+        "CREATE TABLE public.param_probe (id INT PRIMARY KEY, s TEXT)",
+    );
+
+    // Parameters referenced out-of-order and repeated: $2, $1, $1 -> OIDs ordered by index [$1=23, $2=25]
+    pg16_parse_raw(
+        &mut a,
+        "s_ord",
+        "SELECT $2::text AS s, $1::int4 AS n1, $1::int4 AS n2",
+        &[],
+    );
+    pg16_describe(&mut a, b'S', "s_ord");
+    let resp = pg16_sync(&mut a);
+    assert_eq!(resp[0], (b'1', vec![]));
+    assert_eq!(resp[1].0, b't');
+    // Exact frame length L = 6 + 4 * N => body len = 2 + 4 * N
+    assert_eq!(resp[1].1.len(), 2 + 4 * 2);
+    assert_eq!(pg16_parse_param_desc(&resp[1].1), vec![23, 25]);
+    assert_eq!(resp[2].0, b'T');
+    assert_eq!(resp[3], (b'Z', vec![b'I']));
+
+    // Zero params: body len = 2 (wire L = 6)
+    pg16_parse_raw(&mut a, "s_zero", "SELECT 1::int4 AS a", &[]);
+    pg16_describe(&mut a, b'S', "s_zero");
+    let z = pg16_sync(&mut a);
+    assert_eq!(z[1].0, b't');
+    assert_eq!(z[1].1.len(), 2);
+    assert_eq!(pg16_parse_param_desc(&z[1].1), Vec::<u32>::new());
+    assert_eq!(z[2].0, b'T');
+
+    // DML statement: t then n
+    pg16_parse_raw(
+        &mut a,
+        "s_dml",
+        "INSERT INTO public.param_probe VALUES ($1, $2)",
+        &[23, 25],
+    );
+    pg16_describe(&mut a, b'S', "s_dml");
+    let dml = pg16_sync(&mut a);
+    assert_eq!(dml[1].0, b't');
+    assert_eq!(pg16_parse_param_desc(&dml[1].1), vec![23, 25]);
+    assert_eq!(dml[2], (b'n', vec![]));
+
+    // Portal Describe omits 't', and Bind does not alter statement parameter types
+    let n1 = 7i32.to_be_bytes();
+    pg16_bind_raw(
+        &mut a,
+        "p_ord",
+        "s_ord",
+        &[1, 1],
+        &[Some(n1.as_slice()), Some(b"ok".as_slice())],
+        &[1, 1, 1],
+    );
+    pg16_describe(&mut a, b'P', "p_ord");
+    pg16_describe(&mut a, b'S', "s_ord");
+    let after = pg16_sync(&mut a);
+    assert_eq!(after[0], (b'2', vec![]));
+    assert_eq!(after[1].0, b'T'); // Portal omits 't'
+    assert_eq!(after[2].0, b't'); // Statement still emits 't'
+    assert_eq!(pg16_parse_param_desc(&after[2].1), vec![23, 25]);
+    assert_eq!(after[3].0, b'T');
+
+    pg16_terminate(a);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_028_wire() {
+    let (service, addr, domain) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+
+    pg16_exec_simple(
+        &mut a,
+        "CREATE TABLE public.rowdesc_probe (id INT PRIMARY KEY, label VARCHAR(12), fixed CHAR(5), amt NUMERIC(10, 2), active BOOLEAN)",
+    );
+    let table = domain
+        .info_schema()
+        .TableByName(
+            &astersql_infoschema::CiString::new("test"),
+            &astersql_infoschema::CiString::new("rowdesc_probe"),
+        )
+        .unwrap();
+    let oid = crate::pg_oid::table_oid(table.Meta().id).unwrap();
+
+    pg16_parse_raw(
+        &mut a,
+        "s_rd",
+        "SELECT id, label, fixed, amt, active, (id + 1)::int4 AS expr_col FROM public.rowdesc_probe",
+        &[],
+    );
+    pg16_describe(&mut a, b'S', "s_rd");
+    let st = pg16_sync(&mut a);
+    assert_eq!(st[0], (b'1', vec![]));
+    assert_eq!(st[1].0, b't');
+    assert_eq!(st[2].0, b'T');
+    let st_fields = pg16_parse_row_desc(&st[2].1);
+
+    let expected_numeric_typmod = ((10i32 << 16) | 2i32) + 4;
+    let expected = vec![
+        Pg16Field {
+            name: "id".into(),
+            table_oid: oid,
+            attnum: 1,
+            type_oid: 23,
+            typlen: 4,
+            typmod: -1,
+            format: 0,
+        },
+        Pg16Field {
+            name: "label".into(),
+            table_oid: oid,
+            attnum: 2,
+            type_oid: 1043,
+            typlen: -1,
+            typmod: 16,
+            format: 0,
+        },
+        Pg16Field {
+            name: "fixed".into(),
+            table_oid: oid,
+            attnum: 3,
+            type_oid: 1042,
+            typlen: -1,
+            typmod: 9,
+            format: 0,
+        },
+        Pg16Field {
+            name: "amt".into(),
+            table_oid: oid,
+            attnum: 4,
+            type_oid: 1700,
+            typlen: -1,
+            typmod: expected_numeric_typmod,
+            format: 0,
+        },
+        Pg16Field {
+            name: "active".into(),
+            table_oid: oid,
+            attnum: 5,
+            type_oid: 16,
+            typlen: 1,
+            typmod: -1,
+            format: 0,
+        },
+        Pg16Field {
+            name: "expr_col".into(),
+            table_oid: 0,
+            attnum: 0,
+            type_oid: 23,
+            typlen: 4,
+            typmod: -1,
+            format: 0,
+        },
+    ];
+    assert_eq!(st_fields, expected);
+
+    // Portal Describe follows Bind formats; typlen/typmod independent of format
+    let fmts = [1i16, 0, 1, 0, 1, 0];
+    pg16_bind_raw(&mut a, "p_rd", "s_rd", &[], &[], &fmts);
+    pg16_describe(&mut a, b'P', "p_rd");
+    let pt = pg16_sync(&mut a);
+    assert_eq!(pt[0], (b'2', vec![]));
+    assert_eq!(pt[1].0, b'T');
+    let pt_fields = pg16_parse_row_desc(&pt[1].1);
+    for (idx, (sf, pf)) in st_fields.iter().zip(pt_fields.iter()).enumerate() {
+        assert_eq!(pf.name, sf.name);
+        assert_eq!(pf.table_oid, sf.table_oid);
+        assert_eq!(pf.attnum, sf.attnum);
+        assert_eq!(pf.type_oid, sf.type_oid);
+        assert_eq!(pf.typlen, sf.typlen);
+        assert_eq!(pf.typmod, sf.typmod);
+        assert_eq!(pf.format, fmts[idx]);
+    }
+
+    pg16_terminate(a);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_029_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+
+    pg16_exec_simple(
+        &mut a,
+        "CREATE TABLE public.null_probe (id INT PRIMARY KEY, v TEXT)",
+    );
+
+    // NULL=-1, empty text=0, empty bytea=0 (binary) / \x (text)
+    pg16_parse_raw(
+        &mut a,
+        "s_ne",
+        "SELECT NULL::text AS n, ''::text AS e_txt, ''::bytea AS e_bin, 'x'::text AS v",
+        &[],
+    );
+    pg16_parse_raw(
+        &mut a,
+        "s_all_null",
+        "SELECT NULL::int4 AS a, NULL::text AS b",
+        &[],
+    );
+    pg16_parse_raw(
+        &mut a,
+        "s_zero",
+        "SELECT id, v FROM public.null_probe WHERE false",
+        &[],
+    );
+    pg16_parse_raw(
+        &mut a,
+        "s_dml",
+        "INSERT INTO public.null_probe VALUES (1, 'a')",
+        &[],
+    );
+    assert_eq!(pg16_sync(&mut a).last(), Some(&(b'Z', vec![b'I'])));
+
+    for res_fmt in [0i16, 1i16] {
+        pg16_bind_raw(&mut a, "", "s_ne", &[], &[], &[res_fmt]);
+        pg16_execute(&mut a, "", 0);
+        let resp = pg16_sync(&mut a);
+        assert_eq!(resp[0], (b'2', vec![]));
+        assert_eq!(resp[1].0, b'D');
+        let cols = pg16_parse_data_row(&resp[1].1);
+        assert_eq!(cols.len(), 4);
+        assert_eq!(cols[0], None);
+        assert_eq!(cols[1], Some(vec![]));
+        assert_eq!(
+            cols[2],
+            Some(if res_fmt == 0 {
+                b"\\x".to_vec()
+            } else {
+                vec![]
+            })
+        );
+        assert_eq!(cols[3], Some(b"x".to_vec()));
+
+        // All-NULL
+        pg16_bind_raw(&mut a, "", "s_all_null", &[], &[], &[res_fmt]);
+        pg16_execute(&mut a, "", 0);
+        let an = pg16_sync(&mut a);
+        assert_eq!(pg16_parse_data_row(&an[1].1), vec![None, None]);
+
+        // Zero-row SELECT: stable T, no D, C("SELECT 0")
+        pg16_bind_raw(&mut a, "", "s_zero", &[], &[], &[res_fmt]);
+        pg16_describe(&mut a, b'P', "");
+        pg16_execute(&mut a, "", 0);
+        let zr = pg16_sync(&mut a);
+        assert_eq!(zr.iter().map(|m| m.0).collect::<Vec<_>>(), b"2TCZ");
+        assert_eq!(pg16_parse_row_desc(&zr[1].1).len(), 2);
+        assert_eq!(zr[2], (b'C', b"SELECT 0\0".to_vec()));
+    }
+
+    // DML -> NoData
+    pg16_bind_raw(&mut a, "", "s_dml", &[], &[], &[]);
+    pg16_describe(&mut a, b'P', "");
+    pg16_execute(&mut a, "", 0);
+    let dml = pg16_sync(&mut a);
+    assert_eq!(
+        dml,
+        vec![
+            (b'2', vec![]),
+            (b'n', vec![]),
+            (b'C', b"INSERT 0 1\0".to_vec()),
+            (b'Z', vec![b'I']),
+        ]
+    );
+
+    // Unit check: encode_formats rejects unsupported binary OID even on 0-row & all-NULL results
+    let unsupported_zero = crate::conn::QueryResult {
+        columns: vec![pg16_column_info("bad", 253)],
+        native_types: vec![pg16_native_type(253, 0, Some(999999))],
+        rows: vec![],
+        ..crate::conn::QueryResult::default()
+    };
+    assert!(
+        crate::pg_result::encode_formats(&unsupported_zero, "SELECT", &[1]).is_err(),
+        "0-row binary result with unsupported OID must be rejected"
+    );
+    let unsupported_null = crate::conn::QueryResult {
+        columns: vec![pg16_column_info("bad", 253)],
+        native_types: vec![pg16_native_type(253, 0, Some(999999))],
+        rows: vec![vec![crate::conn::Value::Null]],
+        ..crate::conn::QueryResult::default()
+    };
+    assert!(
+        crate::pg_result::encode_formats(&unsupported_null, "SELECT", &[1]).is_err(),
+        "all-NULL binary result with unsupported OID must be rejected"
+    );
+
+    pg16_terminate(a);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_030_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+    let (mut b, _, _) = pg16_connect(addr, 196608);
+
+    pg16_exec_simple(
+        &mut a,
+        "CREATE TABLE public.meta_probe (id INT PRIMARY KEY, v INT)",
+    );
+    pg16_exec_simple(&mut a, "INSERT INTO public.meta_probe VALUES (1, 10)");
+
+    pg16_parse_raw(&mut a, "s_star", "SELECT * FROM public.meta_probe", &[]);
+    pg16_describe(&mut a, b'S', "s_star");
+    let init = pg16_sync(&mut a);
+    let orig_desc = init[2].1.clone();
+    assert_eq!(pg16_parse_row_desc(&orig_desc).len(), 2);
+
+    // Two portals & repeated Bind keep fixed description
+    pg16_exec_simple(&mut a, "BEGIN");
+    pg16_bind_raw(&mut a, "mp1", "s_star", &[], &[], &[0, 0]);
+    pg16_describe(&mut a, b'P', "mp1");
+    pg16_bind_raw(&mut a, "mp2", "s_star", &[], &[], &[1, 1]);
+    pg16_describe(&mut a, b'P', "mp2");
+    let two = pg16_sync(&mut a);
+    assert_eq!(two[1].1, orig_desc);
+    let mp2_fields = pg16_parse_row_desc(&two[3].1);
+    assert_eq!(mp2_fields.len(), 2);
+    assert_eq!([mp2_fields[0].format, mp2_fields[1].format], [1, 1]);
+    pg16_exec_simple(&mut a, "ROLLBACK");
+
+    // External DDL changes result shape -> Bind rejects stale plan with 0A000 instead of mutating
+    pg16_exec_simple(
+        &mut b,
+        "ALTER TABLE public.meta_probe ADD COLUMN extra INT",
+    );
+    pg16_bind_raw(&mut a, "mp_stale", "s_star", &[], &[], &[0]);
+    pg16_describe(&mut a, b'P', "mp_stale");
+    pg16_execute(&mut a, "mp_stale", 0);
+    let stale = pg16_sync(&mut a);
+    assert_eq!(stale.len(), 2, "stale plan must reject without 2/T/D: {stale:?}");
+    assert_eq!(stale[0].0, b'E');
+    assert_eq!(pg16_parse_error(&stale[0].1).0, "0A000");
+    assert_eq!(stale[1], (b'Z', vec![b'I']));
+
+    // Unit checks: invalid metadata/width rejected before T/D/C
+    let bad_meta = crate::conn::QueryResult {
+        columns: vec![pg16_column_info("a", 3), pg16_column_info("b", 3)],
+        native_types: vec![pg16_native_type(3, 0, None)],
+        rows: vec![],
+        ..crate::conn::QueryResult::default()
+    };
+    assert!(crate::pg_result::encode_formats(&bad_meta, "SELECT", &[]).is_err());
+
+    let bad_width = crate::conn::QueryResult {
+        columns: vec![pg16_column_info("a", 3)],
+        native_types: vec![pg16_native_type(3, 0, None)],
+        rows: vec![vec![
+            crate::conn::Value::Signed(1),
+            crate::conn::Value::Signed(2),
+        ]],
+        ..crate::conn::QueryResult::default()
+    };
+    assert!(crate::pg_result::encode_formats(&bad_width, "SELECT", &[1]).is_err());
+
+    let bad_nul_name = crate::conn::QueryResult {
+        columns: vec![pg16_column_info("a\0b", 3)],
+        native_types: vec![pg16_native_type(3, 0, None)],
+        rows: vec![],
+        ..crate::conn::QueryResult::default()
+    };
+    assert!(crate::pg_result::encode_formats(&bad_nul_name, "SELECT", &[0]).is_err());
+
+    pg16_terminate(a);
+    pg16_terminate(b);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_031_wire() {
+    // Controlled invalid internal values fail encode_formats before emitting T/D/C
+    let bad_int_bin = crate::conn::QueryResult {
+        columns: vec![pg16_column_info("v", 3)],
+        native_types: vec![pg16_native_type(3, 0, None)],
+        rows: vec![vec![crate::conn::Value::Text("not_an_int".into())]],
+        ..crate::conn::QueryResult::default()
+    };
+    assert!(crate::pg_result::encode_formats(&bad_int_bin, "SELECT", &[1]).is_err());
+
+    let bad_bool = crate::conn::QueryResult {
+        columns: vec![pg16_column_info("b", 1)],
+        native_types: vec![pg16_native_type(
+            1,
+            astersql_parser_mysql::r#type::IsBooleanFlag,
+            None,
+        )],
+        rows: vec![vec![crate::conn::Value::Text("bogus".into())]],
+        ..crate::conn::QueryResult::default()
+    };
+    assert!(crate::pg_result::encode_formats(&bad_bool, "SELECT", &[1]).is_err());
+    assert!(crate::pg_result::encode_formats(&bad_bool, "SELECT", &[0]).is_err());
+
+    let bad_nul_text = crate::conn::QueryResult {
+        columns: vec![pg16_column_info("t", 253)],
+        native_types: vec![pg16_native_type(253, 0, Some(25))],
+        rows: vec![vec![crate::conn::Value::Text("a\0b".into())]],
+        ..crate::conn::QueryResult::default()
+    };
+    assert!(crate::pg_result::encode_formats(&bad_nul_text, "SELECT", &[0]).is_err());
+
+    // Wire explicit-txn write-with-error / RETURNING verifying real transaction side-effect until ROLLBACK
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+    let (mut b, _, _) = pg16_connect(addr, 196608);
+
+    pg16_exec_simple(
+        &mut a,
+        "CREATE TABLE public.enc_probe (id INT PRIMARY KEY, v INT)",
+    );
+    pg16_exec_simple(&mut a, "INSERT INTO public.enc_probe VALUES (1, 10)");
+
+    pg16_exec_simple(&mut a, "BEGIN");
+    pg16_parse_raw(
+        &mut a,
+        "upd_ret",
+        "UPDATE public.enc_probe SET v = $1 WHERE id = 1 RETURNING id, v",
+        &[23],
+    );
+    let v20 = 20i32.to_be_bytes();
+    pg16_bind_raw(&mut a, "", "upd_ret", &[1], &[Some(v20.as_slice())], &[1, 1]);
+    pg16_execute(&mut a, "", 0);
+    let ret = pg16_sync(&mut a);
+    assert_eq!(ret[0], (b'1', vec![]));
+    assert_eq!(ret[1], (b'2', vec![]));
+    assert_eq!(ret[2].0, b'D');
+    assert_eq!(
+        pg16_parse_data_row(&ret[2].1),
+        vec![Some(1i32.to_be_bytes().to_vec()), Some(v20.to_vec())]
+    );
+    assert_eq!(ret[3], (b'C', b"UPDATE 1\0".to_vec()));
+    assert_eq!(ret[4], (b'Z', vec![b'T']));
+
+    // B still sees uncommitted old value (10)
+    let b_mid = pg16_exec_simple(&mut b, "SELECT v FROM public.enc_probe WHERE id = 1");
+    assert_eq!(
+        pg16_parse_data_row(&b_mid.iter().find(|m| m.0 == b'D').unwrap().1),
+        vec![Some(b"10".to_vec())]
+    );
+
+    // Failing RETURNING write in explicit txn puts connection in E without emitting D/C
+    pg16_parse_raw(
+        &mut a,
+        "dup_ret",
+        "INSERT INTO public.enc_probe VALUES (1, 99) RETURNING id, v",
+        &[],
+    );
+    pg16_bind_raw(&mut a, "", "dup_ret", &[], &[], &[1, 1]);
+    pg16_execute(&mut a, "", 0);
+    let fail = pg16_sync(&mut a);
+    assert!(!fail.iter().any(|m| m.0 == b'D' || m.0 == b'C'));
+    let err = fail.iter().find(|m| m.0 == b'E').unwrap();
+    assert_eq!(pg16_parse_error(&err.1).0, "23505");
+    assert_eq!(fail.last(), Some(&(b'Z', vec![b'E'])));
+
+    pg16_exec_simple(&mut a, "ROLLBACK");
+    let b_rolled = pg16_exec_simple(&mut b, "SELECT v FROM public.enc_probe WHERE id = 1");
+    assert_eq!(
+        pg16_parse_data_row(&b_rolled.iter().find(|m| m.0 == b'D').unwrap().1),
+        vec![Some(b"10".to_vec())]
+    );
+
+    // Explicit COMMIT publishes RETURNING update
+    pg16_exec_simple(&mut a, "BEGIN");
+    let v25 = 25i32.to_be_bytes();
+    pg16_bind_raw(&mut a, "", "upd_ret", &[1], &[Some(v25.as_slice())], &[1, 1]);
+    pg16_execute(&mut a, "", 0);
+    let ret2 = pg16_sync(&mut a);
+    assert_eq!(
+        pg16_parse_data_row(&ret2[1].1),
+        vec![Some(1i32.to_be_bytes().to_vec()), Some(v25.to_vec())]
+    );
+    pg16_exec_simple(&mut a, "COMMIT");
+    let b_committed = pg16_exec_simple(&mut b, "SELECT v FROM public.enc_probe WHERE id = 1");
+    assert_eq!(
+        pg16_parse_data_row(&b_committed.iter().find(|m| m.0 == b'D').unwrap().1),
+        vec![Some(b"25".to_vec())]
+    );
+
+    pg16_terminate(a);
+    pg16_terminate(b);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_032_wire() {
+    let b_true = [1u8];
+    let b_false = [0u8];
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "bool",
+        pg_type: "bool",
+        oid: 16,
+        typlen: 1,
+        table_col: Some(("BOOLEAN", -1)),
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "true",
+                text_out: "t",
+                bin_in: &b_true,
+                bin_out: &b_true,
+            },
+            Pg16ScalarSample {
+                text_in: "false",
+                text_out: "f",
+                bin_in: &b_false,
+                bin_out: &b_false,
+            },
+        ],
+        invalid_text: &[b"maybe".as_slice()],
+        invalid_bin: &[b"".as_slice(), [0u8, 1].as_slice()],
+    });
+}
+
+#[test]
+fn pg16_033_wire() {
+    let min_b = i16::MIN.to_be_bytes();
+    let zero_b = 0i16.to_be_bytes();
+    let max_b = i16::MAX.to_be_bytes();
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "int2",
+        pg_type: "int2",
+        oid: 21,
+        typlen: 2,
+        table_col: Some(("SMALLINT", -1)),
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "-32768",
+                text_out: "-32768",
+                bin_in: &min_b,
+                bin_out: &min_b,
+            },
+            Pg16ScalarSample {
+                text_in: "0",
+                text_out: "0",
+                bin_in: &zero_b,
+                bin_out: &zero_b,
+            },
+            Pg16ScalarSample {
+                text_in: "32767",
+                text_out: "32767",
+                bin_in: &max_b,
+                bin_out: &max_b,
+            },
+        ],
+        invalid_text: &[b"32768".as_slice(), b"abc".as_slice()],
+        invalid_bin: &[[0u8].as_slice(), [0u8, 0, 1].as_slice()],
+    });
+}
+
+#[test]
+fn pg16_034_wire() {
+    let min_b = i32::MIN.to_be_bytes();
+    let v42_b = 42i32.to_be_bytes();
+    let max_b = i32::MAX.to_be_bytes();
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "int4",
+        pg_type: "int4",
+        oid: 23,
+        typlen: 4,
+        table_col: Some(("INTEGER", -1)),
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "-2147483648",
+                text_out: "-2147483648",
+                bin_in: &min_b,
+                bin_out: &min_b,
+            },
+            Pg16ScalarSample {
+                text_in: "42",
+                text_out: "42",
+                bin_in: &v42_b,
+                bin_out: &v42_b,
+            },
+            Pg16ScalarSample {
+                text_in: "2147483647",
+                text_out: "2147483647",
+                bin_in: &max_b,
+                bin_out: &max_b,
+            },
+        ],
+        invalid_text: &[b"2147483648".as_slice(), b"xyz".as_slice()],
+        invalid_bin: &[[0u8, 1].as_slice(), [0u8, 0, 0, 1, 2].as_slice()],
+    });
+}
+
+#[test]
+fn pg16_035_wire() {
+    let min_b = i64::MIN.to_be_bytes();
+    let mid_b = 9_007_199_254_740_993i64.to_be_bytes();
+    let max_b = i64::MAX.to_be_bytes();
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "int8",
+        pg_type: "int8",
+        oid: 20,
+        typlen: 8,
+        table_col: Some(("BIGINT", -1)),
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "-9223372036854775808",
+                text_out: "-9223372036854775808",
+                bin_in: &min_b,
+                bin_out: &min_b,
+            },
+            Pg16ScalarSample {
+                text_in: "9007199254740993",
+                text_out: "9007199254740993",
+                bin_in: &mid_b,
+                bin_out: &mid_b,
+            },
+            Pg16ScalarSample {
+                text_in: "9223372036854775807",
+                text_out: "9223372036854775807",
+                bin_in: &max_b,
+                bin_out: &max_b,
+            },
+        ],
+        invalid_text: &[b"9223372036854775808".as_slice(), b"not8".as_slice()],
+        invalid_bin: &[[0u8, 1, 2, 3].as_slice(), [0u8; 9].as_slice()],
+    });
+}
+
+#[test]
+fn pg16_036_wire() {
+    let zero_b = pg16_numeric_binary(0, 0, 0x0000, 0, &[]);
+    let pos_b = pg16_numeric_binary(2, 0, 0x0000, 2, &[123, 4500]);
+    let neg_b = pg16_numeric_binary(3, 1, 0x4000, 4, &[1, 2345, 6789]);
+    let bad_sign = pg16_numeric_binary(1, 0, 0x1234, 0, &[1]);
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "numeric",
+        pg_type: "numeric",
+        oid: 1700,
+        typlen: -1,
+        table_col: Some(("NUMERIC", -1)),
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "123.45",
+                text_out: "123.45",
+                bin_in: &pos_b,
+                bin_out: &pos_b,
+            },
+            Pg16ScalarSample {
+                text_in: "-12345.6789",
+                text_out: "-12345.6789",
+                bin_in: &neg_b,
+                bin_out: &neg_b,
+            },
+            Pg16ScalarSample {
+                text_in: "0",
+                text_out: "0",
+                bin_in: &zero_b,
+                bin_out: &zero_b,
+            },
+        ],
+        invalid_text: &[b"12.34.56".as_slice()],
+        invalid_bin: &[[0u8, 1, 0, 0].as_slice(), bad_sign.as_slice()],
+    });
+}
+
+#[test]
+fn pg16_037_wire() {
+    let v1_b = 1.5f32.to_be_bytes();
+    let v2_b = (-0.25f32).to_be_bytes();
+    let v0_b = 0.0f32.to_be_bytes();
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "float4",
+        pg_type: "float4",
+        oid: 700,
+        typlen: 4,
+        table_col: Some(("FLOAT4", -1)),
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "1.5",
+                text_out: "1.5",
+                bin_in: &v1_b,
+                bin_out: &v1_b,
+            },
+            Pg16ScalarSample {
+                text_in: "-0.25",
+                text_out: "-0.25",
+                bin_in: &v2_b,
+                bin_out: &v2_b,
+            },
+            Pg16ScalarSample {
+                text_in: "0",
+                text_out: "0",
+                bin_in: &v0_b,
+                bin_out: &v0_b,
+            },
+        ],
+        invalid_text: &[b"notfloat".as_slice()],
+        invalid_bin: &[[0u8, 1].as_slice(), [0u8; 5].as_slice()],
+    });
+}
+
+#[test]
+fn pg16_038_wire() {
+    let v1_b = 1.5f64.to_be_bytes();
+    let v2_b = (-0.25f64).to_be_bytes();
+    let v0_b = 0.0f64.to_be_bytes();
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "float8",
+        pg_type: "float8",
+        oid: 701,
+        typlen: 8,
+        table_col: Some(("FLOAT8", -1)),
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "1.5",
+                text_out: "1.5",
+                bin_in: &v1_b,
+                bin_out: &v1_b,
+            },
+            Pg16ScalarSample {
+                text_in: "-0.25",
+                text_out: "-0.25",
+                bin_in: &v2_b,
+                bin_out: &v2_b,
+            },
+            Pg16ScalarSample {
+                text_in: "0",
+                text_out: "0",
+                bin_in: &v0_b,
+                bin_out: &v0_b,
+            },
+        ],
+        invalid_text: &[b"notdouble".as_slice()],
+        invalid_bin: &[[0u8; 4].as_slice(), [0u8; 9].as_slice()],
+    });
+}
+
+#[test]
+fn pg16_039_wire() {
+    let utf8 = "café";
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "text",
+        pg_type: "text",
+        oid: 25,
+        typlen: -1,
+        table_col: Some(("TEXT", -1)),
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "hello",
+                text_out: "hello",
+                bin_in: b"hello",
+                bin_out: b"hello",
+            },
+            Pg16ScalarSample {
+                text_in: "",
+                text_out: "",
+                bin_in: b"",
+                bin_out: b"",
+            },
+            Pg16ScalarSample {
+                text_in: utf8,
+                text_out: utf8,
+                bin_in: utf8.as_bytes(),
+                bin_out: utf8.as_bytes(),
+            },
+        ],
+        invalid_text: &[b"\xff\xfe".as_slice(), b"a\0b".as_slice()],
+        invalid_bin: &[b"\xff\xfe".as_slice(), b"a\0b".as_slice()],
+    });
+}
+
+#[test]
+fn pg16_040_wire() {
+    let utf8 = "é😀";
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "varchar",
+        pg_type: "varchar",
+        oid: 1043,
+        typlen: -1,
+        table_col: Some(("VARCHAR(20)", 24)),
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "alpha",
+                text_out: "alpha",
+                bin_in: b"alpha",
+                bin_out: b"alpha",
+            },
+            Pg16ScalarSample {
+                text_in: "",
+                text_out: "",
+                bin_in: b"",
+                bin_out: b"",
+            },
+            Pg16ScalarSample {
+                text_in: utf8,
+                text_out: utf8,
+                bin_in: utf8.as_bytes(),
+                bin_out: utf8.as_bytes(),
+            },
+        ],
+        invalid_text: &[b"\xff".as_slice(), b"x\0y".as_slice()],
+        invalid_bin: &[b"\xff".as_slice(), b"x\0y".as_slice()],
+    });
+}
+
+#[test]
+fn pg16_041_wire() {
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "bpchar",
+        pg_type: "bpchar",
+        oid: 1042,
+        typlen: -1,
+        table_col: Some(("CHAR(4)", 8)),
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "abcd",
+                text_out: "abcd",
+                bin_in: b"abcd",
+                bin_out: b"abcd",
+            },
+            Pg16ScalarSample {
+                text_in: "1234",
+                text_out: "1234",
+                bin_in: b"1234",
+                bin_out: b"1234",
+            },
+        ],
+        invalid_text: &[b"\xff".as_slice(), b"a\0".as_slice()],
+        invalid_bin: &[b"\xff".as_slice(), b"a\0".as_slice()],
+    });
+}
+
+#[test]
+fn pg16_042_wire() {
+    let raw = [0x00u8, 0xff, 0x0a];
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "bytea",
+        pg_type: "bytea",
+        oid: 17,
+        typlen: -1,
+        table_col: Some(("BYTEA", -1)),
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "\\x00ff0a",
+                text_out: "\\x00ff0a",
+                bin_in: &raw,
+                bin_out: &raw,
+            },
+            Pg16ScalarSample {
+                text_in: "\\x",
+                text_out: "\\x",
+                bin_in: &[],
+                bin_out: &[],
+            },
+            Pg16ScalarSample {
+                text_in: "\\x616263",
+                text_out: "\\x616263",
+                bin_in: b"abc",
+                bin_out: b"abc",
+            },
+        ],
+        invalid_text: &[b"\\xzz".as_slice(), b"\\x1".as_slice()],
+        invalid_bin: &[],
+    });
+}
+
+#[test]
+fn pg16_043_wire() {
+    let d0 = 0i32.to_be_bytes();
+    let d1 = 1i32.to_be_bytes();
+    let dm1 = (-1i32).to_be_bytes();
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "date",
+        pg_type: "date",
+        oid: 1082,
+        typlen: 4,
+        table_col: Some(("DATE", -1)),
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "2000-01-01",
+                text_out: "2000-01-01",
+                bin_in: &d0,
+                bin_out: &d0,
+            },
+            Pg16ScalarSample {
+                text_in: "2000-01-02",
+                text_out: "2000-01-02",
+                bin_in: &d1,
+                bin_out: &d1,
+            },
+            Pg16ScalarSample {
+                text_in: "1999-12-31",
+                text_out: "1999-12-31",
+                bin_in: &dm1,
+                bin_out: &dm1,
+            },
+        ],
+        invalid_text: &[b"2026-02-30".as_slice(), b"bad-date".as_slice()],
+        invalid_bin: &[[0u8, 1].as_slice(), [0u8; 5].as_slice()],
+    });
+}
+
+#[test]
+fn pg16_044_wire() {
+    let t0 = 0i64.to_be_bytes();
+    let t1 = 1_000_000i64.to_be_bytes();
+    let t_noon = ((12 * 3600 + 34 * 60 + 56) * 1_000_000i64).to_be_bytes();
+    let t_neg = (-1i64).to_be_bytes();
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "time",
+        pg_type: "time",
+        oid: 1083,
+        typlen: 8,
+        table_col: Some(("TIME(0)", 0)),
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "00:00:00",
+                text_out: "00:00:00",
+                bin_in: &t0,
+                bin_out: &t0,
+            },
+            Pg16ScalarSample {
+                text_in: "00:00:01",
+                text_out: "00:00:01",
+                bin_in: &t1,
+                bin_out: &t1,
+            },
+            Pg16ScalarSample {
+                text_in: "12:34:56",
+                text_out: "12:34:56",
+                bin_in: &t_noon,
+                bin_out: &t_noon,
+            },
+        ],
+        invalid_text: &[b"25:00:00".as_slice(), b"bad-time".as_slice()],
+        invalid_bin: &[[0u8; 4].as_slice(), t_neg.as_slice()],
+    });
+}
+
+#[test]
+fn pg16_045_wire() {
+    let ts0 = 0i64.to_be_bytes();
+    let ts_m1 = (-1i64).to_be_bytes();
+    let ts_inf = i64::MAX.to_be_bytes();
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "timestamp",
+        pg_type: "timestamp",
+        oid: 1114,
+        typlen: 8,
+        table_col: None,
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "2000-01-01 00:00:00",
+                text_out: "2000-01-01 00:00:00",
+                bin_in: &ts0,
+                bin_out: &ts0,
+            },
+            Pg16ScalarSample {
+                text_in: "1999-12-31 23:59:59.999999",
+                text_out: "1999-12-31 23:59:59.999999",
+                bin_in: &ts_m1,
+                bin_out: &ts_m1,
+            },
+            Pg16ScalarSample {
+                text_in: "infinity",
+                text_out: "infinity",
+                bin_in: &ts_inf,
+                bin_out: &ts_inf,
+            },
+        ],
+        invalid_text: &[b"2026-02-30 00:00:00".as_slice(), b"not-ts".as_slice()],
+        invalid_bin: &[[0u8; 4].as_slice(), [0u8; 9].as_slice()],
+    });
+}
+
+#[test]
+fn pg16_046_wire() {
+    let ts0 = 0i64.to_be_bytes();
+    let ts_m1 = (-1i64).to_be_bytes();
+    let ts_inf = i64::MAX.to_be_bytes();
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "timestamptz",
+        pg_type: "timestamptz",
+        oid: 1184,
+        typlen: 8,
+        table_col: None,
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "2000-01-01 00:00:00+00",
+                text_out: "2000-01-01 00:00:00+00",
+                bin_in: &ts0,
+                bin_out: &ts0,
+            },
+            Pg16ScalarSample {
+                text_in: "1999-12-31 23:59:59.999999+00",
+                text_out: "1999-12-31 23:59:59.999999+00",
+                bin_in: &ts_m1,
+                bin_out: &ts_m1,
+            },
+            Pg16ScalarSample {
+                text_in: "infinity",
+                text_out: "infinity",
+                bin_in: &ts_inf,
+                bin_out: &ts_inf,
+            },
+        ],
+        invalid_text: &[b"not-tstz".as_slice()],
+        invalid_bin: &[[0u8; 4].as_slice(), [0u8; 9].as_slice()],
+    });
+}
+
+#[test]
+fn pg16_047_wire() {
+    let iv_mon = pg16_interval_binary(0, 0, 1);
+    let iv_days = pg16_interval_binary(1_000_000, 3, 0);
+    let iv_zero = pg16_interval_binary(0, 0, 0);
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "interval",
+        pg_type: "interval",
+        oid: 1186,
+        typlen: 16,
+        table_col: None,
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "1 mon",
+                text_out: "1 mon",
+                bin_in: &iv_mon,
+                bin_out: &iv_mon,
+            },
+            Pg16ScalarSample {
+                text_in: "3 days 00:00:01",
+                text_out: "3 days 00:00:01",
+                bin_in: &iv_days,
+                bin_out: &iv_days,
+            },
+            Pg16ScalarSample {
+                text_in: "00:00:00",
+                text_out: "00:00:00",
+                bin_in: &iv_zero,
+                bin_out: &iv_zero,
+            },
+        ],
+        invalid_text: &[b"not-interval".as_slice()],
+        invalid_bin: &[[0u8; 8].as_slice(), [0u8; 17].as_slice()],
+    });
+}
+
+#[test]
+fn pg16_048_wire() {
+    let u1 = [
+        0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+        0xee, 0xff,
+    ];
+    let u0 = [0u8; 16];
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "uuid",
+        pg_type: "uuid",
+        oid: 2950,
+        typlen: 16,
+        table_col: None,
+        samples: &[
+            Pg16ScalarSample {
+                text_in: "{00112233445566778899AABBCCDDEEFF}",
+                text_out: "00112233-4455-6677-8899-aabbccddeeff",
+                bin_in: &u1,
+                bin_out: &u1,
+            },
+            Pg16ScalarSample {
+                text_in: "00000000-0000-0000-0000-000000000000",
+                text_out: "00000000-0000-0000-0000-000000000000",
+                bin_in: &u0,
+                bin_out: &u0,
+            },
+        ],
+        invalid_text: &[b"not-a-uuid".as_slice()],
+        invalid_bin: &[[0u8; 15].as_slice(), [0u8; 17].as_slice()],
+    });
+}
+
+#[test]
+fn pg16_049_wire() {
+    let raw = r#" { "k":1, "k":2 } "#;
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "json",
+        pg_type: "json",
+        oid: 114,
+        typlen: -1,
+        table_col: None,
+        samples: &[
+            Pg16ScalarSample {
+                text_in: raw,
+                text_out: raw,
+                bin_in: raw.as_bytes(),
+                bin_out: raw.as_bytes(),
+            },
+            Pg16ScalarSample {
+                text_in: "null",
+                text_out: "null",
+                bin_in: b"null",
+                bin_out: b"null",
+            },
+        ],
+        invalid_text: &[b"{bad".as_slice()],
+        invalid_bin: &[b"{bad".as_slice(), b"\x01{}".as_slice()],
+    });
+}
+
+#[test]
+fn pg16_050_wire() {
+    let bin_obj_in = b"\x01 { \"b\":1, \"a\":2, \"b\":3 } ";
+    let bin_obj_out = b"\x01{\"a\": 2, \"b\": 3}";
+    let bin_null = b"\x01null";
+    pg16_assert_scalar_four_directions(&Pg16ScalarSpec {
+        tag: "jsonb",
+        pg_type: "jsonb",
+        oid: 3802,
+        typlen: -1,
+        table_col: None,
+        samples: &[
+            Pg16ScalarSample {
+                text_in: r#" { "b":1, "a":2, "b":3 } "#,
+                text_out: r#"{"a": 2, "b": 3}"#,
+                bin_in: bin_obj_in,
+                bin_out: bin_obj_out,
+            },
+            Pg16ScalarSample {
+                text_in: "null",
+                text_out: "null",
+                bin_in: bin_null,
+                bin_out: bin_null,
+            },
+        ],
+        invalid_text: &[b"{bad".as_slice()],
+        invalid_bin: &[b"".as_slice(), b"\x02{}".as_slice(), b"\x01{bad".as_slice()],
+    });
+}
+
+#[test]
+fn pg16_051_wire() {
+    let t = [1u8];
+    let f = [0u8];
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "bool_arr",
+        pg_type: "bool[]",
+        array_oid: 1000,
+        elem_oid: 16,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: "{t,NULL,f}".into(),
+                text_out: "{t,NULL,f}".into(),
+                bin_in: pg16_encode_array_binary(
+                    16,
+                    &[(3, 1)],
+                    &[Some(t.as_slice()), None, Some(f.as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    16,
+                    &[(3, 1)],
+                    &[Some(t.as_slice()), None, Some(f.as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: "{{t,f},{f,t}}".into(),
+                text_out: "{{t,f},{f,t}}".into(),
+                bin_in: pg16_encode_array_binary(
+                    16,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(t.as_slice()),
+                        Some(f.as_slice()),
+                        Some(f.as_slice()),
+                        Some(t.as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    16,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(t.as_slice()),
+                        Some(f.as_slice()),
+                        Some(f.as_slice()),
+                        Some(t.as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(vec![0, 1]),
+    });
+}
+
+#[test]
+fn pg16_052_wire() {
+    let lo = i16::MIN.to_be_bytes();
+    let hi = i16::MAX.to_be_bytes();
+    let e1 = 1i16.to_be_bytes();
+    let e2 = 2i16.to_be_bytes();
+    let e3 = 3i16.to_be_bytes();
+    let e4 = 4i16.to_be_bytes();
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "int2_arr",
+        pg_type: "int2[]",
+        array_oid: 1005,
+        elem_oid: 21,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: "{-32768,NULL,32767}".into(),
+                text_out: "{-32768,NULL,32767}".into(),
+                bin_in: pg16_encode_array_binary(
+                    21,
+                    &[(3, 1)],
+                    &[Some(lo.as_slice()), None, Some(hi.as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    21,
+                    &[(3, 1)],
+                    &[Some(lo.as_slice()), None, Some(hi.as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: "{{1,2},{3,4}}".into(),
+                text_out: "{{1,2},{3,4}}".into(),
+                bin_in: pg16_encode_array_binary(
+                    21,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(e1.as_slice()),
+                        Some(e2.as_slice()),
+                        Some(e3.as_slice()),
+                        Some(e4.as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    21,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(e1.as_slice()),
+                        Some(e2.as_slice()),
+                        Some(e3.as_slice()),
+                        Some(e4.as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(vec![0]),
+    });
+}
+
+#[test]
+fn pg16_053_wire() {
+    let m1 = (-1i32).to_be_bytes();
+    let v42 = 42i32.to_be_bytes();
+    let e1 = 1i32.to_be_bytes();
+    let e2 = 2i32.to_be_bytes();
+    let e3 = 3i32.to_be_bytes();
+    let e4 = 4i32.to_be_bytes();
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "int4_arr",
+        pg_type: "int4[]",
+        array_oid: 1007,
+        elem_oid: 23,
+        wrong_elem_oid: 21,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: "{-1,NULL,42}".into(),
+                text_out: "{-1,NULL,42}".into(),
+                bin_in: pg16_encode_array_binary(
+                    23,
+                    &[(3, 1)],
+                    &[Some(m1.as_slice()), None, Some(v42.as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    23,
+                    &[(3, 1)],
+                    &[Some(m1.as_slice()), None, Some(v42.as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: "{{1,2},{3,4}}".into(),
+                text_out: "{{1,2},{3,4}}".into(),
+                bin_in: pg16_encode_array_binary(
+                    23,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(e1.as_slice()),
+                        Some(e2.as_slice()),
+                        Some(e3.as_slice()),
+                        Some(e4.as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    23,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(e1.as_slice()),
+                        Some(e2.as_slice()),
+                        Some(e3.as_slice()),
+                        Some(e4.as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(vec![0, 1]),
+    });
+}
+
+#[test]
+fn pg16_054_wire() {
+    let m1 = (-1i64).to_be_bytes();
+    let big = 9_007_199_254_740_993i64.to_be_bytes();
+    let e1 = 1i64.to_be_bytes();
+    let e2 = 2i64.to_be_bytes();
+    let e3 = 3i64.to_be_bytes();
+    let e4 = 4i64.to_be_bytes();
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "int8_arr",
+        pg_type: "int8[]",
+        array_oid: 1016,
+        elem_oid: 20,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: "{-1,NULL,9007199254740993}".into(),
+                text_out: "{-1,NULL,9007199254740993}".into(),
+                bin_in: pg16_encode_array_binary(
+                    20,
+                    &[(3, 1)],
+                    &[Some(m1.as_slice()), None, Some(big.as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    20,
+                    &[(3, 1)],
+                    &[Some(m1.as_slice()), None, Some(big.as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: "{{1,2},{3,4}}".into(),
+                text_out: "{{1,2},{3,4}}".into(),
+                bin_in: pg16_encode_array_binary(
+                    20,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(e1.as_slice()),
+                        Some(e2.as_slice()),
+                        Some(e3.as_slice()),
+                        Some(e4.as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    20,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(e1.as_slice()),
+                        Some(e2.as_slice()),
+                        Some(e3.as_slice()),
+                        Some(e4.as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(vec![0, 1, 2, 3]),
+    });
+}
+
+#[test]
+fn pg16_055_wire() {
+    let n1 = pg16_numeric_binary(2, 0, 0x0000, 2, &[123, 4500]);
+    let n0 = pg16_numeric_binary(0, 0, 0x0000, 0, &[]);
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "numeric_arr",
+        pg_type: "numeric[]",
+        array_oid: 1231,
+        elem_oid: 1700,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: "{123.45,NULL,0}".into(),
+                text_out: "{123.45,NULL,0}".into(),
+                bin_in: pg16_encode_array_binary(
+                    1700,
+                    &[(3, 1)],
+                    &[Some(n1.as_slice()), None, Some(n0.as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    1700,
+                    &[(3, 1)],
+                    &[Some(n1.as_slice()), None, Some(n0.as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: "{{123.45,0},{0,123.45}}".into(),
+                text_out: "{{123.45,0},{0,123.45}}".into(),
+                bin_in: pg16_encode_array_binary(
+                    1700,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(n1.as_slice()),
+                        Some(n0.as_slice()),
+                        Some(n0.as_slice()),
+                        Some(n1.as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    1700,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(n1.as_slice()),
+                        Some(n0.as_slice()),
+                        Some(n0.as_slice()),
+                        Some(n1.as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(vec![0, 1, 0, 0]),
+    });
+}
+
+#[test]
+fn pg16_056_wire() {
+    let f1 = 1.5f32.to_be_bytes();
+    let f2 = (-0.25f32).to_be_bytes();
+    let f0 = 0.0f32.to_be_bytes();
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "float4_arr",
+        pg_type: "float4[]",
+        array_oid: 1021,
+        elem_oid: 700,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: "{1.5,NULL,-0.25}".into(),
+                text_out: "{1.5,NULL,-0.25}".into(),
+                bin_in: pg16_encode_array_binary(
+                    700,
+                    &[(3, 1)],
+                    &[Some(f1.as_slice()), None, Some(f2.as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    700,
+                    &[(3, 1)],
+                    &[Some(f1.as_slice()), None, Some(f2.as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: "{{1.5,-0.25},{0,1.5}}".into(),
+                text_out: "{{1.5,-0.25},{0,1.5}}".into(),
+                bin_in: pg16_encode_array_binary(
+                    700,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(f1.as_slice()),
+                        Some(f2.as_slice()),
+                        Some(f0.as_slice()),
+                        Some(f1.as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    700,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(f1.as_slice()),
+                        Some(f2.as_slice()),
+                        Some(f0.as_slice()),
+                        Some(f1.as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(vec![0, 1]),
+    });
+}
+
+#[test]
+fn pg16_057_wire() {
+    let f1 = 1.5f64.to_be_bytes();
+    let f2 = (-0.25f64).to_be_bytes();
+    let f0 = 0.0f64.to_be_bytes();
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "float8_arr",
+        pg_type: "float8[]",
+        array_oid: 1022,
+        elem_oid: 701,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: "{1.5,NULL,-0.25}".into(),
+                text_out: "{1.5,NULL,-0.25}".into(),
+                bin_in: pg16_encode_array_binary(
+                    701,
+                    &[(3, 1)],
+                    &[Some(f1.as_slice()), None, Some(f2.as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    701,
+                    &[(3, 1)],
+                    &[Some(f1.as_slice()), None, Some(f2.as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: "{{1.5,-0.25},{0,1.5}}".into(),
+                text_out: "{{1.5,-0.25},{0,1.5}}".into(),
+                bin_in: pg16_encode_array_binary(
+                    701,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(f1.as_slice()),
+                        Some(f2.as_slice()),
+                        Some(f0.as_slice()),
+                        Some(f1.as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    701,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(f1.as_slice()),
+                        Some(f2.as_slice()),
+                        Some(f0.as_slice()),
+                        Some(f1.as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(vec![0; 4]),
+    });
+}
+
+#[test]
+fn pg16_058_wire() {
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "text_arr",
+        pg_type: "text[]",
+        array_oid: 1009,
+        elem_oid: 25,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: "{a,NULL,bc}".into(),
+                text_out: "{a,NULL,bc}".into(),
+                bin_in: pg16_encode_array_binary(
+                    25,
+                    &[(3, 1)],
+                    &[Some(b"a".as_slice()), None, Some(b"bc".as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    25,
+                    &[(3, 1)],
+                    &[Some(b"a".as_slice()), None, Some(b"bc".as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: "{{a,b},{c,d}}".into(),
+                text_out: "{{a,b},{c,d}}".into(),
+                bin_in: pg16_encode_array_binary(
+                    25,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(b"a".as_slice()),
+                        Some(b"b".as_slice()),
+                        Some(b"c".as_slice()),
+                        Some(b"d".as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    25,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(b"a".as_slice()),
+                        Some(b"b".as_slice()),
+                        Some(b"c".as_slice()),
+                        Some(b"d".as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(b"\xff\xfe".to_vec()),
+    });
+}
+
+#[test]
+fn pg16_059_wire() {
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "varchar_arr",
+        pg_type: "varchar[]",
+        array_oid: 1015,
+        elem_oid: 1043,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: "{a,NULL,bc}".into(),
+                text_out: "{a,NULL,bc}".into(),
+                bin_in: pg16_encode_array_binary(
+                    1043,
+                    &[(3, 1)],
+                    &[Some(b"a".as_slice()), None, Some(b"bc".as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    1043,
+                    &[(3, 1)],
+                    &[Some(b"a".as_slice()), None, Some(b"bc".as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: "{{a,b},{c,d}}".into(),
+                text_out: "{{a,b},{c,d}}".into(),
+                bin_in: pg16_encode_array_binary(
+                    1043,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(b"a".as_slice()),
+                        Some(b"b".as_slice()),
+                        Some(b"c".as_slice()),
+                        Some(b"d".as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    1043,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(b"a".as_slice()),
+                        Some(b"b".as_slice()),
+                        Some(b"c".as_slice()),
+                        Some(b"d".as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(b"\xff".to_vec()),
+    });
+}
+
+#[test]
+fn pg16_060_wire() {
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "bpchar_arr",
+        pg_type: "bpchar[]",
+        array_oid: 1014,
+        elem_oid: 1042,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: "{a,NULL,bc}".into(),
+                text_out: "{a,NULL,bc}".into(),
+                bin_in: pg16_encode_array_binary(
+                    1042,
+                    &[(3, 1)],
+                    &[Some(b"a".as_slice()), None, Some(b"bc".as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    1042,
+                    &[(3, 1)],
+                    &[Some(b"a".as_slice()), None, Some(b"bc".as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: "{{a,b},{c,d}}".into(),
+                text_out: "{{a,b},{c,d}}".into(),
+                bin_in: pg16_encode_array_binary(
+                    1042,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(b"a".as_slice()),
+                        Some(b"b".as_slice()),
+                        Some(b"c".as_slice()),
+                        Some(b"d".as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    1042,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(b"a".as_slice()),
+                        Some(b"b".as_slice()),
+                        Some(b"c".as_slice()),
+                        Some(b"d".as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(b"\xff".to_vec()),
+    });
+}
+
+#[test]
+fn pg16_061_wire() {
+    let raw = [0x00u8, 0xff];
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "bytea_arr",
+        pg_type: "bytea[]",
+        array_oid: 1001,
+        elem_oid: 17,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: r#"{"\\x00ff",NULL,"\\x"}"#.into(),
+                text_out: r#"{"\\x00ff",NULL,"\\x"}"#.into(),
+                bin_in: pg16_encode_array_binary(
+                    17,
+                    &[(3, 1)],
+                    &[Some(raw.as_slice()), None, Some(b"".as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    17,
+                    &[(3, 1)],
+                    &[Some(raw.as_slice()), None, Some(b"".as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: r#"{{"\\x00ff","\\x61"},{"\\x","\\x62"}}"#.into(),
+                text_out: r#"{{"\\x00ff","\\x61"},{"\\x","\\x62"}}"#.into(),
+                bin_in: pg16_encode_array_binary(
+                    17,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(raw.as_slice()),
+                        Some(b"a".as_slice()),
+                        Some(b"".as_slice()),
+                        Some(b"b".as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    17,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(raw.as_slice()),
+                        Some(b"a".as_slice()),
+                        Some(b"".as_slice()),
+                        Some(b"b".as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: None,
+    });
+}
+
+#[test]
+fn pg16_062_wire() {
+    let d0 = 0i32.to_be_bytes();
+    let d1 = 1i32.to_be_bytes();
+    let dm1 = (-1i32).to_be_bytes();
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "date_arr",
+        pg_type: "date[]",
+        array_oid: 1182,
+        elem_oid: 1082,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: "{2000-01-01,NULL,2000-01-02}".into(),
+                text_out: "{2000-01-01,NULL,2000-01-02}".into(),
+                bin_in: pg16_encode_array_binary(
+                    1082,
+                    &[(3, 1)],
+                    &[Some(d0.as_slice()), None, Some(d1.as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    1082,
+                    &[(3, 1)],
+                    &[Some(d0.as_slice()), None, Some(d1.as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: "{{2000-01-01,2000-01-02},{1999-12-31,2000-01-01}}".into(),
+                text_out: "{{2000-01-01,2000-01-02},{1999-12-31,2000-01-01}}".into(),
+                bin_in: pg16_encode_array_binary(
+                    1082,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(d0.as_slice()),
+                        Some(d1.as_slice()),
+                        Some(dm1.as_slice()),
+                        Some(d0.as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    1082,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(d0.as_slice()),
+                        Some(d1.as_slice()),
+                        Some(dm1.as_slice()),
+                        Some(d0.as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(vec![0, 1]),
+    });
+}
+
+#[test]
+fn pg16_063_wire() {
+    let t0 = 0i64.to_be_bytes();
+    let t1 = 1_000_000i64.to_be_bytes();
+    let t2 = 2_000_000i64.to_be_bytes();
+    let t3 = 3_000_000i64.to_be_bytes();
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "time_arr",
+        pg_type: "time[]",
+        array_oid: 1183,
+        elem_oid: 1083,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: "{00:00:00,NULL,00:00:01}".into(),
+                text_out: "{00:00:00,NULL,00:00:01}".into(),
+                bin_in: pg16_encode_array_binary(
+                    1083,
+                    &[(3, 1)],
+                    &[Some(t0.as_slice()), None, Some(t1.as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    1083,
+                    &[(3, 1)],
+                    &[Some(t0.as_slice()), None, Some(t1.as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: "{{00:00:00,00:00:01},{00:00:02,00:00:03}}".into(),
+                text_out: "{{00:00:00,00:00:01},{00:00:02,00:00:03}}".into(),
+                bin_in: pg16_encode_array_binary(
+                    1083,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(t0.as_slice()),
+                        Some(t1.as_slice()),
+                        Some(t2.as_slice()),
+                        Some(t3.as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    1083,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(t0.as_slice()),
+                        Some(t1.as_slice()),
+                        Some(t2.as_slice()),
+                        Some(t3.as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(vec![0; 4]),
+    });
+}
+
+#[test]
+fn pg16_064_wire() {
+    let ts0 = 0i64.to_be_bytes();
+    let ts_m1 = (-1i64).to_be_bytes();
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "timestamp_arr",
+        pg_type: "timestamp[]",
+        array_oid: 1115,
+        elem_oid: 1114,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: r#"{"2000-01-01 00:00:00",NULL,"1999-12-31 23:59:59.999999"}"#.into(),
+                text_out: r#"{"2000-01-01 00:00:00",NULL,"1999-12-31 23:59:59.999999"}"#.into(),
+                bin_in: pg16_encode_array_binary(
+                    1114,
+                    &[(3, 1)],
+                    &[Some(ts0.as_slice()), None, Some(ts_m1.as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    1114,
+                    &[(3, 1)],
+                    &[Some(ts0.as_slice()), None, Some(ts_m1.as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: r#"{{"2000-01-01 00:00:00","1999-12-31 23:59:59.999999"},{"2000-01-01 00:00:00","2000-01-01 00:00:00"}}"#.into(),
+                text_out: r#"{{"2000-01-01 00:00:00","1999-12-31 23:59:59.999999"},{"2000-01-01 00:00:00","2000-01-01 00:00:00"}}"#.into(),
+                bin_in: pg16_encode_array_binary(
+                    1114,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(ts0.as_slice()),
+                        Some(ts_m1.as_slice()),
+                        Some(ts0.as_slice()),
+                        Some(ts0.as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    1114,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(ts0.as_slice()),
+                        Some(ts_m1.as_slice()),
+                        Some(ts0.as_slice()),
+                        Some(ts0.as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(vec![0; 4]),
+    });
+}
+
+#[test]
+fn pg16_065_wire() {
+    let ts0 = 0i64.to_be_bytes();
+    let ts_m1 = (-1i64).to_be_bytes();
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "timestamptz_arr",
+        pg_type: "timestamptz[]",
+        array_oid: 1185,
+        elem_oid: 1184,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: r#"{"2000-01-01 00:00:00+00",NULL,"1999-12-31 23:59:59.999999+00"}"#.into(),
+                text_out: r#"{"2000-01-01 00:00:00+00",NULL,"1999-12-31 23:59:59.999999+00"}"#.into(),
+                bin_in: pg16_encode_array_binary(
+                    1184,
+                    &[(3, 1)],
+                    &[Some(ts0.as_slice()), None, Some(ts_m1.as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    1184,
+                    &[(3, 1)],
+                    &[Some(ts0.as_slice()), None, Some(ts_m1.as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: r#"{{"2000-01-01 00:00:00+00","1999-12-31 23:59:59.999999+00"},{"2000-01-01 00:00:00+00","2000-01-01 00:00:00+00"}}"#.into(),
+                text_out: r#"{{"2000-01-01 00:00:00+00","1999-12-31 23:59:59.999999+00"},{"2000-01-01 00:00:00+00","2000-01-01 00:00:00+00"}}"#.into(),
+                bin_in: pg16_encode_array_binary(
+                    1184,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(ts0.as_slice()),
+                        Some(ts_m1.as_slice()),
+                        Some(ts0.as_slice()),
+                        Some(ts0.as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    1184,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(ts0.as_slice()),
+                        Some(ts_m1.as_slice()),
+                        Some(ts0.as_slice()),
+                        Some(ts0.as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(vec![0; 4]),
+    });
+}
+
+#[test]
+fn pg16_066_wire() {
+    let iv_mon = pg16_interval_binary(0, 0, 1);
+    let iv_days = pg16_interval_binary(0, 3, 0);
+    let iv_zero = pg16_interval_binary(0, 0, 0);
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "interval_arr",
+        pg_type: "interval[]",
+        array_oid: 1187,
+        elem_oid: 1186,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: r#"{"1 mon",NULL,"3 days"}"#.into(),
+                text_out: r#"{"1 mon",NULL,"3 days"}"#.into(),
+                bin_in: pg16_encode_array_binary(
+                    1186,
+                    &[(3, 1)],
+                    &[Some(iv_mon.as_slice()), None, Some(iv_days.as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    1186,
+                    &[(3, 1)],
+                    &[Some(iv_mon.as_slice()), None, Some(iv_days.as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: r#"{{"1 mon","3 days"},{00:00:00,"1 mon"}}"#.into(),
+                text_out: r#"{{"1 mon","3 days"},{00:00:00,"1 mon"}}"#.into(),
+                bin_in: pg16_encode_array_binary(
+                    1186,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(iv_mon.as_slice()),
+                        Some(iv_days.as_slice()),
+                        Some(iv_zero.as_slice()),
+                        Some(iv_mon.as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    1186,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(iv_mon.as_slice()),
+                        Some(iv_days.as_slice()),
+                        Some(iv_zero.as_slice()),
+                        Some(iv_mon.as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(vec![0; 8]),
+    });
+}
+
+#[test]
+fn pg16_067_wire() {
+    let u0 = [0u8; 16];
+    let u1 = [
+        0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+        0xee, 0xff,
+    ];
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "uuid_arr",
+        pg_type: "uuid[]",
+        array_oid: 2951,
+        elem_oid: 2950,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: "{00000000-0000-0000-0000-000000000000,NULL,00112233-4455-6677-8899-aabbccddeeff}".into(),
+                text_out: "{00000000-0000-0000-0000-000000000000,NULL,00112233-4455-6677-8899-aabbccddeeff}".into(),
+                bin_in: pg16_encode_array_binary(
+                    2950,
+                    &[(3, 1)],
+                    &[Some(u0.as_slice()), None, Some(u1.as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    2950,
+                    &[(3, 1)],
+                    &[Some(u0.as_slice()), None, Some(u1.as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: "{{00000000-0000-0000-0000-000000000000,00112233-4455-6677-8899-aabbccddeeff},{00112233-4455-6677-8899-aabbccddeeff,00000000-0000-0000-0000-000000000000}}".into(),
+                text_out: "{{00000000-0000-0000-0000-000000000000,00112233-4455-6677-8899-aabbccddeeff},{00112233-4455-6677-8899-aabbccddeeff,00000000-0000-0000-0000-000000000000}}".into(),
+                bin_in: pg16_encode_array_binary(
+                    2950,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(u0.as_slice()),
+                        Some(u1.as_slice()),
+                        Some(u1.as_slice()),
+                        Some(u0.as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    2950,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(u0.as_slice()),
+                        Some(u1.as_slice()),
+                        Some(u1.as_slice()),
+                        Some(u0.as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(vec![0; 15]),
+    });
+}
+
+#[test]
+fn pg16_068_wire() {
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "json_arr",
+        pg_type: "json[]",
+        array_oid: 199,
+        elem_oid: 114,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: r#"{"{\"a\":1}",NULL,2}"#.into(),
+                text_out: r#"{"{\"a\":1}",NULL,2}"#.into(),
+                bin_in: pg16_encode_array_binary(
+                    114,
+                    &[(3, 1)],
+                    &[Some(b"{\"a\":1}".as_slice()), None, Some(b"2".as_slice())],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    114,
+                    &[(3, 1)],
+                    &[Some(b"{\"a\":1}".as_slice()), None, Some(b"2".as_slice())],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: "{{1,2},{3,4}}".into(),
+                text_out: "{{1,2},{3,4}}".into(),
+                bin_in: pg16_encode_array_binary(
+                    114,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(b"1".as_slice()),
+                        Some(b"2".as_slice()),
+                        Some(b"3".as_slice()),
+                        Some(b"4".as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    114,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(b"1".as_slice()),
+                        Some(b"2".as_slice()),
+                        Some(b"3".as_slice()),
+                        Some(b"4".as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(b"{bad".to_vec()),
+    });
+}
+
+#[test]
+fn pg16_069_wire() {
+    pg16_assert_array_four_directions(&Pg16ArraySpec {
+        tag: "jsonb_arr",
+        pg_type: "jsonb[]",
+        array_oid: 3807,
+        elem_oid: 3802,
+        wrong_elem_oid: 23,
+        samples: vec![
+            Pg16ArraySample {
+                text_in: r#"{"{\"a\": 1}",NULL,2}"#.into(),
+                text_out: r#"{"{\"a\": 1}",NULL,2}"#.into(),
+                bin_in: pg16_encode_array_binary(
+                    3802,
+                    &[(3, 1)],
+                    &[
+                        Some(b"\x01{\"a\": 1}".as_slice()),
+                        None,
+                        Some(b"\x012".as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    3802,
+                    &[(3, 1)],
+                    &[
+                        Some(b"\x01{\"a\": 1}".as_slice()),
+                        None,
+                        Some(b"\x012".as_slice()),
+                    ],
+                ),
+            },
+            Pg16ArraySample {
+                text_in: "{{1,2},{3,4}}".into(),
+                text_out: "{{1,2},{3,4}}".into(),
+                bin_in: pg16_encode_array_binary(
+                    3802,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(b"\x011".as_slice()),
+                        Some(b"\x012".as_slice()),
+                        Some(b"\x013".as_slice()),
+                        Some(b"\x014".as_slice()),
+                    ],
+                ),
+                bin_out: pg16_encode_array_binary(
+                    3802,
+                    &[(2, 1), (2, 1)],
+                    &[
+                        Some(b"\x011".as_slice()),
+                        Some(b"\x012".as_slice()),
+                        Some(b"\x013".as_slice()),
+                        Some(b"\x014".as_slice()),
+                    ],
+                ),
+            },
+        ],
+        bad_elem_bin: Some(b"\x02{}".to_vec()),
+    });
+}
+
+#[test]
+fn pg16_070_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, _, _) = pg16_connect(addr, 196610);
+    let (mut b, _, _) = pg16_connect(addr, 196608);
+
+    pg16_exec_simple(
+        &mut a,
+        "CREATE TABLE public.tx_bin_probe (id INT PRIMARY KEY, v INT)",
+    );
+    pg16_exec_simple(
+        &mut a,
+        "INSERT INTO public.tx_bin_probe VALUES (1, 10), (2, 20)",
+    );
+
+    // Case 1: suspended binary portal + uncommitted UPDATE -> Close releases portal without committing,
+    // then Terminate rolls back uncommitted write
+    pg16_exec_simple(&mut a, "BEGIN");
+    pg16_exec_simple(
+        &mut a,
+        "UPDATE public.tx_bin_probe SET v = 11 WHERE id = 1",
+    );
+    pg16_parse_raw(
+        &mut a,
+        "s_rows",
+        "SELECT id, v FROM public.tx_bin_probe ORDER BY id",
+        &[],
+    );
+    pg16_bind_raw(&mut a, "p_susp", "s_rows", &[], &[], &[1]);
+    pg16_execute(&mut a, "p_susp", 1);
+    pg16_flush(&mut a);
+    assert_eq!(read(&mut a), (b'1', vec![]));
+    assert_eq!(read(&mut a), (b'2', vec![]));
+    let row1 = read(&mut a);
+    assert_eq!(row1.0, b'D');
+    assert_eq!(
+        pg16_parse_data_row(&row1.1),
+        vec![
+            Some(1i32.to_be_bytes().to_vec()),
+            Some(11i32.to_be_bytes().to_vec()),
+        ]
+    );
+    assert_eq!(read(&mut a), (b's', vec![]));
+
+    // Close portal releases it without committing
+    pg16_close(&mut a, b'P', "p_susp");
+    pg16_flush(&mut a);
+    assert_eq!(read(&mut a), (b'3', vec![]));
+
+    let b_mid = pg16_exec_simple(&mut b, "SELECT v FROM public.tx_bin_probe WHERE id = 1");
+    assert_eq!(
+        pg16_parse_data_row(&b_mid.iter().find(|m| m.0 == b'D').unwrap().1),
+        vec![Some(b"10".to_vec())]
+    );
+
+    // Terminate without COMMIT rolls back uncommitted write
+    pg16_terminate(a);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while service.resource_counts().0 != 1 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let b_after_term = pg16_exec_simple(&mut b, "SELECT v FROM public.tx_bin_probe WHERE id = 1");
+    assert_eq!(
+        pg16_parse_data_row(&b_after_term.iter().find(|m| m.0 == b'D').unwrap().1),
+        vec![Some(b"10".to_vec())]
+    );
+
+    // Case 2: abrupt socket drop / EOF during suspended binary portal with uncommitted UPDATE
+    let (mut a2, _, _) = pg16_connect(addr, 196608);
+    pg16_exec_simple(&mut a2, "BEGIN");
+    pg16_exec_simple(
+        &mut a2,
+        "UPDATE public.tx_bin_probe SET v = 99 WHERE id = 1",
+    );
+    pg16_parse_raw(
+        &mut a2,
+        "s_drop",
+        "SELECT id, v FROM public.tx_bin_probe ORDER BY id",
+        &[],
+    );
+    pg16_bind_raw(&mut a2, "p_drop", "s_drop", &[], &[], &[1]);
+    pg16_execute(&mut a2, "p_drop", 1);
+    pg16_flush(&mut a2);
+    assert_eq!(read(&mut a2), (b'1', vec![]));
+    assert_eq!(read(&mut a2), (b'2', vec![]));
+    assert_eq!(
+        pg16_parse_data_row(&read(&mut a2).1),
+        vec![
+            Some(1i32.to_be_bytes().to_vec()),
+            Some(99i32.to_be_bytes().to_vec()),
+        ]
+    );
+    assert_eq!(read(&mut a2), (b's', vec![]));
+    drop(a2); // abrupt EOF without Terminate/Sync/ROLLBACK
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while service.resource_counts().0 != 1 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let b_after_drop = pg16_exec_simple(&mut b, "SELECT v FROM public.tx_bin_probe WHERE id = 1");
+    assert_eq!(
+        pg16_parse_data_row(&b_after_drop.iter().find(|m| m.0 == b'D').unwrap().1),
+        vec![Some(b"10".to_vec())]
+    );
+
+    // Case 3: new connection A3 executes binary & text cleanly
+    let (mut a3, _, _) = pg16_connect(addr, 196610);
+    pg16_parse_raw(&mut a3, "s_ok", "SELECT $1::int4 AS v", &[]);
+    let v7 = 7i32.to_be_bytes();
+    pg16_bind_raw(&mut a3, "", "s_ok", &[1], &[Some(v7.as_slice())], &[1]);
+    pg16_execute(&mut a3, "", 0);
+    let r_bin = pg16_sync(&mut a3);
+    assert_eq!(
+        pg16_parse_data_row(&r_bin[2].1),
+        vec![Some(v7.to_vec())]
+    );
+    let r_txt = pg16_exec_simple(&mut a3, "SELECT id, v FROM public.tx_bin_probe ORDER BY id");
+    assert_eq!(r_txt.iter().filter(|m| m.0 == b'D').count(), 2);
+
+    pg16_terminate(a3);
+    pg16_terminate(b);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg16_071_wire() {
+    let (service, addr, _) = pg16_start_service();
+    let (mut a, pid, key) = pg16_connect(addr, 196610);
+    let (mut b, _, _) = pg16_connect(addr, 196608);
+
+    pg16_exec_simple(
+        &mut a,
+        "CREATE TABLE public.cancel_probe (id INT PRIMARY KEY, v INT)",
+    );
+    pg16_exec_simple(&mut a, "INSERT INTO public.cancel_probe VALUES (1, 10)");
+
+    // Active cancellation during binary Execute (idle mode)
+    pg16_parse_raw(
+        &mut a,
+        "c_bin",
+        "SELECT g.v AS v FROM generate_series(1::int4, 2147483647::int4) g(v) WHERE g.v = 1 OR g.v < 0",
+        &[],
+    );
+    pg16_bind_raw(&mut a, "p_bin", "c_bin", &[], &[], &[1]);
+    pg16_execute(&mut a, "p_bin", 1);
+    pg16_flush(&mut a);
+    assert_eq!(read(&mut a), (b'1', vec![]));
+    assert_eq!(read(&mut a), (b'2', vec![]));
+    let first = read(&mut a);
+    assert_eq!(first.0, b'D');
+    assert_eq!(
+        pg16_parse_data_row(&first.1),
+        vec![Some(1i32.to_be_bytes().to_vec())]
+    );
+    assert_eq!(read(&mut a), (b's', vec![]));
+
+    let closes_before = service
+        .result_events_for_test(pid)
+        .iter()
+        .filter(|e| e.as_str() == "Close")
+        .count();
+
+    pg16_execute(&mut a, "p_bin", 2);
+    pg16_flush(&mut a);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !service.executing_for_test(pid) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    pg16_cancel_request(addr, &key);
+    let canceled = read(&mut a);
+    assert_eq!(canceled.0, b'E');
+    assert_eq!(pg16_parse_error(&canceled.1).0, "57014");
+    assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'I'])]);
+    assert_eq!(
+        service
+            .result_events_for_test(pid)
+            .iter()
+            .filter(|e| e.as_str() == "Close")
+            .count(),
+        closes_before + 1
+    );
+
+    // Active cancellation during binary Execute inside explicit txn (T -> E -> ROLLBACK -> I)
+    pg16_exec_simple(&mut a, "BEGIN");
+    pg16_exec_simple(
+        &mut a,
+        "UPDATE public.cancel_probe SET v = 77 WHERE id = 1",
+    );
+    pg16_bind_raw(&mut a, "p_tx", "c_bin", &[], &[], &[1]);
+    pg16_execute(&mut a, "p_tx", 1);
+    pg16_flush(&mut a);
+    assert_eq!(read(&mut a), (b'2', vec![]));
+    assert_eq!(
+        pg16_parse_data_row(&read(&mut a).1),
+        vec![Some(1i32.to_be_bytes().to_vec())]
+    );
+    assert_eq!(read(&mut a), (b's', vec![]));
+
+    pg16_execute(&mut a, "p_tx", 2);
+    pg16_flush(&mut a);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !service.executing_for_test(pid) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    pg16_cancel_request(addr, &key);
+    let tx_canceled = read(&mut a);
+    assert_eq!(tx_canceled.0, b'E');
+    assert_eq!(pg16_parse_error(&tx_canceled.1).0, "57014");
+    assert_eq!(pg16_sync(&mut a), vec![(b'Z', vec![b'E'])]);
+    pg16_exec_simple(&mut a, "ROLLBACK");
+
+    // B sees clean state after ROLLBACK
+    let b_clean = pg16_exec_simple(&mut b, "SELECT v FROM public.cancel_probe WHERE id = 1");
+    assert_eq!(
+        pg16_parse_data_row(&b_clean.iter().find(|m| m.0 == b'D').unwrap().1),
+        vec![Some(b"10".to_vec())]
+    );
+
+    // PgService::with_query + CancellationToken active cancel barrier + idle cancel non-poisoning
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let svc_clone = service.clone();
+    let worker = std::thread::spawn(move || {
+        svc_clone
+            .with_query(pid, |ctx| {
+                entered_tx.send(()).unwrap();
+                resume_rx.recv().unwrap();
+                ctx.execute_query("select 1", false, &crate::conn::CancellationToken::new())
+            })
+            .unwrap()
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    pg16_cancel_request(addr, &key);
+    resume_tx.send(()).unwrap();
+    let err = worker.join().unwrap().unwrap_err();
+    assert!(err.to_string().contains("interrupted"), "unexpected: {err}");
+
+    // Idle CancelRequest must NOT poison next binary query
+    pg16_cancel_request(addr, &key);
+    pg16_parse_raw(&mut a, "after_cancel", "SELECT $1::int4 AS v", &[]);
+    let v99 = 99i32.to_be_bytes();
+    pg16_bind_raw(&mut a, "", "after_cancel", &[1], &[Some(v99.as_slice())], &[1]);
+    pg16_execute(&mut a, "", 0);
+    let ok = pg16_sync(&mut a);
+    assert_eq!(ok[0], (b'1', vec![]));
+    assert_eq!(ok[1], (b'2', vec![]));
+    assert_eq!(pg16_parse_data_row(&ok[2].1), vec![Some(v99.to_vec())]);
+    assert_eq!(ok[3], (b'C', b"SELECT 1\0".to_vec()));
+    assert_eq!(ok[4], (b'Z', vec![b'I']));
+
+    pg16_terminate(a);
+    pg16_terminate(b);
+    service.close();
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg_copy_06() {
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        driver,
+        Arc::new(CanonicalConnectionDomain::new(domain)),
+        false,
+    )
+    .unwrap();
+
+    struct ServiceGuard(Arc<PgService>);
+    impl Drop for ServiceGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let service = ServiceGuard(service);
+
+    fn error_field(body: &[u8], code: u8) -> Option<&str> {
+        let mut rest = body;
+        while let Some((&field, tail)) = rest.split_first() {
+            if field == 0 {
+                break;
+            }
+            let nul = tail.iter().position(|&b| b == 0)?;
+            if field == code {
+                return std::str::from_utf8(&tail[..nul]).ok();
+            }
+            rest = &tail[nul + 1..];
+        }
+        None
+    }
+
+    fn decode_text_rows(msgs: &[(u8, Vec<u8>)]) -> Vec<Vec<Option<String>>> {
+        let mut rows = Vec::new();
+        for (tag, body) in msgs {
+            if *tag != b'D' {
+                continue;
+            }
+            let count = i16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+            let mut pos = 2usize;
+            let mut cols = Vec::with_capacity(count);
+            for _ in 0..count {
+                let len = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+                pos += 4;
+                if len == -1 {
+                    cols.push(None);
+                } else {
+                    let len = len as usize;
+                    cols.push(Some(
+                        std::str::from_utf8(&body[pos..pos + len])
+                            .unwrap()
+                            .to_owned(),
+                    ));
+                    pos += len;
+                }
+            }
+            assert_eq!(pos, body.len(), "trailing bytes in DataRow");
+            rows.push(cols);
+        }
+        rows
+    }
+
+    fn bind_with_result_formats(
+        socket: &mut TcpStream,
+        portal: &str,
+        statement: &str,
+        result_formats: &[i16],
+    ) {
+        let mut body = Vec::new();
+        body.extend_from_slice(portal.as_bytes());
+        body.push(0);
+        body.extend_from_slice(statement.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&0i16.to_be_bytes()); // param format count
+        body.extend_from_slice(&0i16.to_be_bytes()); // param count
+        body.extend_from_slice(&(result_formats.len() as i16).to_be_bytes());
+        for &fmt in result_formats {
+            body.extend_from_slice(&fmt.to_be_bytes());
+        }
+        send(socket, b'B', &body);
+    }
+
+    fn read_until_ready(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        let mut msgs = Vec::new();
+        loop {
+            let msg = read(socket);
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                return msgs;
+            }
+        }
+    }
+
+    let connect_pg = |version: u32| -> TcpStream {
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut startup = version.to_be_bytes().to_vec();
+        startup.extend_from_slice(
+            b"user\0root\0database\0test\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0",
+        );
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        assert_eq!(read(&mut sock).0, b'R');
+        loop {
+            let (tag, body) = read(&mut sock);
+            if tag == b'Z' {
+                assert_eq!(body, b"I");
+                return sock;
+            }
+        }
+    };
+
+    let close_pg = |mut sock: TcpStream| {
+        send(&mut sock, b'X', b"");
+        let mut eof = [0u8; 1];
+        assert_eq!(sock.read(&mut eof).unwrap(), 0);
+    };
+
+    let query_ok = |sock: &mut TcpStream, sql: &str, expected_status: u8| -> Vec<(u8, Vec<u8>)> {
+        let msgs = query(sock, sql);
+        assert!(
+            !msgs.iter().any(|m| m.0 == b'E'),
+            "unexpected error for `{sql}`: {msgs:?}"
+        );
+        assert_eq!(
+            msgs.last(),
+            Some(&(b'Z', vec![expected_status])),
+            "unexpected ReadyForQuery status for `{sql}`: {msgs:?}"
+        );
+        msgs
+    };
+
+    let expected_s0 = || -> Vec<Vec<Option<String>>> {
+        vec![vec![
+            Some("90".to_owned()),
+            Some("base".to_owned()),
+            Some("7".to_owned()),
+        ]]
+    };
+
+    let assert_s0 = |a: &mut TcpStream, b: &mut TcpStream, label: &str| {
+        let qa = query_ok(
+            a,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            decode_text_rows(&qa),
+            expected_s0(),
+            "{label}: A must observe S0"
+        );
+        let qb = query_ok(
+            b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            decode_text_rows(&qb),
+            expected_s0(),
+            "{label}: B must observe S0"
+        );
+    };
+
+    let reset_to_s0 = |sock: &mut TcpStream| {
+        query_ok(
+            sock,
+            "DELETE FROM public.wire_copy_in_probe WHERE id <> 90",
+            b'I',
+        );
+        query_ok(
+            sock,
+            "UPDATE public.wire_copy_in_probe SET v = 'base', n = 7 WHERE id = 90",
+            b'I',
+        );
+    };
+
+    let expected_text_g = |cols: i16| -> Vec<u8> {
+        let mut g = vec![0u8];
+        g.extend_from_slice(&cols.to_be_bytes());
+        for _ in 0..cols {
+            g.extend_from_slice(&0i16.to_be_bytes());
+        }
+        g
+    };
+
+    let copy_sql = "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)";
+
+    // Create baseline fixture S0 outside transaction.
+    let mut setup = connect_pg(196610);
+    query_ok(
+        &mut setup,
+        "CREATE TABLE public.wire_copy_in_probe (id integer PRIMARY KEY, v text, n integer NOT NULL DEFAULT 7 CHECK (n > 0))",
+        b'I',
+    );
+    query_ok(
+        &mut setup,
+        "INSERT INTO public.wire_copy_in_probe VALUES (90, 'base', 7)",
+        b'I',
+    );
+    close_pg(setup);
+
+    for (proto_label, version) in [("proto_3_0", 196608u32), ("proto_3_2", 196610u32)] {
+        let mut conn_a = connect_pg(version);
+        let mut conn_b = connect_pg(version);
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/init"));
+
+        // =====================================================================
+        // 1. Parse / Describe(S,P) / Bind(binary result format) / Execute(G) /
+        //    active Flush & Sync ignored / CopyDone -> C -> new Sync -> Z(I).
+        // =====================================================================
+        parse(&mut conn_a, "cp_s", copy_sql, &[]);
+        send(&mut conn_a, b'D', b"Scp_s\0");
+        bind_with_result_formats(&mut conn_a, "cp_p", "cp_s", &[1]);
+        send(&mut conn_a, b'D', b"Pcp_p\0");
+        execute(&mut conn_a, "cp_p", 1);
+        send(&mut conn_a, b'H', b"");
+
+        assert_eq!(
+            read(&mut conn_a),
+            (b'1', vec![]),
+            "{proto_label}/1: ParseComplete"
+        );
+        assert_eq!(
+            read(&mut conn_a),
+            (b't', 0i16.to_be_bytes().to_vec()),
+            "{proto_label}/1: ParameterDescription with 0 params"
+        );
+        assert_eq!(
+            read(&mut conn_a),
+            (b'n', vec![]),
+            "{proto_label}/1: Statement Describe must return NoData"
+        );
+        assert_eq!(
+            read(&mut conn_a),
+            (b'2', vec![]),
+            "{proto_label}/1: BindComplete with binary result format"
+        );
+        assert_eq!(
+            read(&mut conn_a),
+            (b'n', vec![]),
+            "{proto_label}/1: Portal Describe must return NoData"
+        );
+        assert_eq!(
+            read(&mut conn_a),
+            (b'G', expected_text_g(3)),
+            "{proto_label}/1: Bind binary result format must not alter COPY text G"
+        );
+
+        // Send first chunk, then Flush & Sync during active COPY IN.
+        send(&mut conn_a, b'd', b"1\talpha\t11\n");
+        send(&mut conn_a, b'H', b"");
+        send(&mut conn_a, b'S', b"");
+
+        // Observer B must still see S0: active H/S must not end COPY or commit.
+        let b_mid = query_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            decode_text_rows(&b_mid),
+            expected_s0(),
+            "{proto_label}/1: active H/S must not commit COPY rows"
+        );
+
+        // Continue streaming after ignored H/S, then finish with CopyDone.
+        send(&mut conn_a, b'd', b"2\t\\N\t12\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read(&mut conn_a),
+            (b'C', b"COPY 2\0".to_vec()),
+            "{proto_label}/1: CopyDone must emit only CommandComplete COPY 2 (no backend c/T/D/s/Z)"
+        );
+
+        // Before new Sync, implicit segment is still uncommitted to B.
+        let b_pre_sync = query_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            decode_text_rows(&b_pre_sync),
+            expected_s0(),
+            "{proto_label}/1: rows must remain uncommitted before new Sync"
+        );
+
+        // Now send new Sync -> commits implicit segment and emits Z(I).
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read(&mut conn_a),
+            (b'Z', b"I".to_vec()),
+            "{proto_label}/1: new Sync after c must emit Z(I)"
+        );
+
+        let expected_after_1 = vec![
+            vec![
+                Some("1".to_owned()),
+                Some("alpha".to_owned()),
+                Some("11".to_owned()),
+            ],
+            vec![Some("2".to_owned()), None, Some("12".to_owned())],
+            vec![
+                Some("90".to_owned()),
+                Some("base".to_owned()),
+                Some("7".to_owned()),
+            ],
+        ];
+        assert_eq!(
+            decode_text_rows(&query_ok(
+                &mut conn_a,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            )),
+            expected_after_1,
+            "{proto_label}/1: A must see committed rows"
+        );
+        assert_eq!(
+            decode_text_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            )),
+            expected_after_1,
+            "{proto_label}/1: B must see committed rows after Sync"
+        );
+
+        send(&mut conn_a, b'C', b"Scp_s\0");
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', b"I".to_vec())],
+            "{proto_label}/1: Close statement"
+        );
+        reset_to_s0(&mut conn_a);
+
+        // =====================================================================
+        // 2. Mid-stream COPY failure: old Sync ignored (not a recovery barrier),
+        //    in-flight d/c/f + pipelined write P/B/E + Q discarded until new Sync.
+        // =====================================================================
+        parse(&mut conn_a, "", copy_sql, &[]);
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'H', b"");
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'G', expected_text_g(3)));
+
+        send(&mut conn_a, b'd', b"10\tvalid_first\t10\n");
+        send(&mut conn_a, b'S', b""); // old Sync during active COPY IN
+        send(&mut conn_a, b'd', b"not_an_int\tbad\t10\n"); // triggers 22P02
+        send(&mut conn_a, b'd', b"11\tinflight_d\t11\n");
+        send(&mut conn_a, b'c', b"");
+        send(&mut conn_a, b'f', b"late_abort\0");
+        parse(
+            &mut conn_a,
+            "dropped_stmt",
+            "INSERT INTO public.wire_copy_in_probe VALUES (12, 'pipelined_ext', 12)",
+            &[],
+        );
+        bind(&mut conn_a, "dropped_p", "dropped_stmt", &[]);
+        execute(&mut conn_a, "dropped_p", 0);
+        send(
+            &mut conn_a,
+            b'Q',
+            b"INSERT INTO public.wire_copy_in_probe VALUES (13, 'pipelined_q', 13)\0",
+        );
+        send(&mut conn_a, b'H', b"");
+
+        let err = read(&mut conn_a);
+        assert_eq!(err.0, b'E', "{proto_label}/2: expected ErrorResponse");
+        assert_eq!(
+            error_field(&err.1, b'C'),
+            Some("22P02"),
+            "{proto_label}/2: expected 22P02"
+        );
+
+        // Even after reading ErrorResponse, old Sync did NOT recover the pipeline:
+        // another write sent BEFORE a new Sync must also be discarded silently.
+        parse(
+            &mut conn_a,
+            "dropped_stmt_2",
+            "INSERT INTO public.wire_copy_in_probe VALUES (14, 'still_failed', 14)",
+            &[],
+        );
+        bind(&mut conn_a, "dropped_p_2", "dropped_stmt_2", &[]);
+        execute(&mut conn_a, "dropped_p_2", 0);
+        send(&mut conn_a, b'S', b""); // NEW Sync recovery barrier
+
+        assert_eq!(
+            read(&mut conn_a),
+            (b'Z', b"I".to_vec()),
+            "{proto_label}/2: only Z(I) must follow E after new Sync"
+        );
+
+        // Confirm dropped_stmt was never registered.
+        send(&mut conn_a, b'D', b"Sdropped_stmt\0");
+        send(&mut conn_a, b'S', b"");
+        let unk = read_until_ready(&mut conn_a);
+        assert_eq!(
+            unk.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{proto_label}/2: dropped_stmt must not exist"
+        );
+        assert_eq!(error_field(&unk[0].1, b'C'), Some("26000"));
+        assert_eq!(unk[1].1, b"I");
+
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/2_after"));
+
+        // =====================================================================
+        // 3. CopyFail (f) & CopyDone constraint violation (23505) with pipelined writes.
+        // =====================================================================
+        parse(&mut conn_a, "", copy_sql, &[]);
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'H', b"");
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'G', expected_text_g(3)));
+
+        send(&mut conn_a, b'd', b"20\taborted_by_f\t20\n");
+        send(&mut conn_a, b'S', b""); // old Sync ignored
+        send(&mut conn_a, b'f', b"client_abort_reason\0");
+        parse(
+            &mut conn_a,
+            "after_f_stmt",
+            "INSERT INTO public.wire_copy_in_probe VALUES (21, 'after_f', 21)",
+            &[],
+        );
+        bind(&mut conn_a, "", "after_f_stmt", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'S', b"");
+
+        let fail_msgs = read_until_ready(&mut conn_a);
+        assert_eq!(
+            fail_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{proto_label}/3a_copy_fail"
+        );
+        assert_eq!(error_field(&fail_msgs[0].1, b'C'), Some("57014"));
+        assert!(
+            error_field(&fail_msgs[0].1, b'M')
+                .is_some_and(|m| m.contains("client_abort_reason")),
+            "{proto_label}/3a_copy_fail: expected reason in error message"
+        );
+        assert_eq!(fail_msgs[1].1, b"I");
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/3a_after"));
+
+        // 3b: PK duplicate violation (23505) on CopyDone with pipelined write.
+        parse(&mut conn_a, "", copy_sql, &[]);
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'H', b"");
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'G', expected_text_g(3)));
+
+        send(&mut conn_a, b'd', b"22\tok_before_dup\t22\n90\tdup_pk\t22\n");
+        send(&mut conn_a, b'c', b"");
+        parse(
+            &mut conn_a,
+            "after_dup_stmt",
+            "INSERT INTO public.wire_copy_in_probe VALUES (23, 'after_dup', 23)",
+            &[],
+        );
+        bind(&mut conn_a, "", "after_dup_stmt", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'S', b"");
+
+        let dup_msgs = read_until_ready(&mut conn_a);
+        assert_eq!(
+            dup_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{proto_label}/3b_pk_dup"
+        );
+        assert_eq!(error_field(&dup_msgs[0].1, b'C'), Some("23505"));
+        assert_eq!(dup_msgs[1].1, b"I");
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/3b_after"));
+
+        // =====================================================================
+        // 4. Implicit Sync segment: UPDATE first, then COPY fails -> full rollback!
+        //    Also test pre-G failure rollback and implicit UPDATE+COPY commit.
+        // =====================================================================
+        parse(
+            &mut conn_a,
+            "imp_upd",
+            "UPDATE public.wire_copy_in_probe SET v = 'mutated_implicit' WHERE id = 90",
+            &[],
+        );
+        bind(&mut conn_a, "p_upd", "imp_upd", &[]);
+        execute(&mut conn_a, "p_upd", 0);
+        send(&mut conn_a, b'H', b"");
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(
+            read(&mut conn_a),
+            (b'C', b"UPDATE 1\0".to_vec()),
+            "{proto_label}/4a: implicit UPDATE must succeed before COPY"
+        );
+
+        // B must still see S0 before Sync.
+        assert_eq!(
+            decode_text_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            )),
+            expected_s0(),
+            "{proto_label}/4a: B must see S0 while implicit UPDATE is pending"
+        );
+
+        // Now run COPY in the SAME implicit Sync segment and fail mid-stream.
+        parse(&mut conn_a, "imp_cp", copy_sql, &[]);
+        bind(&mut conn_a, "p_cp", "imp_cp", &[]);
+        execute(&mut conn_a, "p_cp", 0);
+        send(&mut conn_a, b'H', b"");
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'G', expected_text_g(3)));
+
+        send(&mut conn_a, b'd', b"30\tgood_row\t30\n");
+        send(&mut conn_a, b'S', b""); // old Sync ignored
+        send(&mut conn_a, b'd', b"bad_int\tboom\t30\n");
+        send(&mut conn_a, b'd', b"31\tinflight\t31\n");
+        send(&mut conn_a, b'c', b"");
+        parse(
+            &mut conn_a,
+            "imp_dropped",
+            "INSERT INTO public.wire_copy_in_probe VALUES (32, 'drop', 32)",
+            &[],
+        );
+        bind(&mut conn_a, "", "imp_dropped", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'S', b""); // NEW Sync -> rolls back UPDATE + COPY
+
+        let imp_fail = read_until_ready(&mut conn_a);
+        assert_eq!(
+            imp_fail.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{proto_label}/4a: implicit UPDATE + failed COPY"
+        );
+        assert_eq!(error_field(&imp_fail[0].1, b'C'), Some("22P02"));
+        assert_eq!(
+            imp_fail[1].1, b"I",
+            "{proto_label}/4a: implicit segment failure must return Z(I)"
+        );
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/4a_after"));
+
+        // 4b: Prior implicit UPDATE + pre-G COPY failure (missing relation 42P01).
+        bind(&mut conn_a, "p_upd", "imp_upd", &[]);
+        execute(&mut conn_a, "p_upd", 0);
+        send(&mut conn_a, b'H', b"");
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'C', b"UPDATE 1\0".to_vec()));
+
+        parse(
+            &mut conn_a,
+            "",
+            "COPY public.no_such_copy_06_table FROM STDIN WITH (FORMAT text)",
+            &[],
+        );
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'S', b"");
+        let pre_g = read_until_ready(&mut conn_a);
+        assert_eq!(
+            pre_g.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'1', b'2', b'E', b'Z'],
+            "{proto_label}/4b: pre-G missing table must not emit G"
+        );
+        assert_eq!(error_field(&pre_g[2].1, b'C'), Some("42P01"));
+        assert_eq!(pre_g[3].1, b"I");
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/4b_after"));
+
+        // 4c: Prior implicit UPDATE + COPY success commits atomically only at Sync.
+        bind(&mut conn_a, "p_upd", "imp_upd", &[]);
+        execute(&mut conn_a, "p_upd", 0);
+        bind(&mut conn_a, "p_cp", "imp_cp", &[]);
+        execute(&mut conn_a, "p_cp", 0);
+        send(&mut conn_a, b'H', b"");
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'C', b"UPDATE 1\0".to_vec()));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'G', expected_text_g(3)));
+
+        send(&mut conn_a, b'd', b"35\twith_upd\t35\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(read(&mut conn_a), (b'C', b"COPY 1\0".to_vec()));
+
+        // B still sees S0 before Sync!
+        assert_eq!(
+            decode_text_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            )),
+            expected_s0(),
+            "{proto_label}/4c: B must see S0 before Sync commits UPDATE+COPY"
+        );
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+        let expected_4c = vec![
+            vec![
+                Some("35".to_owned()),
+                Some("with_upd".to_owned()),
+                Some("35".to_owned()),
+            ],
+            vec![
+                Some("90".to_owned()),
+                Some("mutated_implicit".to_owned()),
+                Some("7".to_owned()),
+            ],
+        ];
+        assert_eq!(
+            decode_text_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            )),
+            expected_4c,
+            "{proto_label}/4c: B must see UPDATE+COPY after Sync"
+        );
+
+        send(&mut conn_a, b'C', b"Simp_upd\0");
+        send(&mut conn_a, b'C', b"Simp_cp\0");
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'3', vec![]), (b'3', vec![]), (b'Z', b"I".to_vec())]
+        );
+        reset_to_s0(&mut conn_a);
+
+        // =====================================================================
+        // 5. Explicit transaction (T): COMMIT visibility, ROLLBACK, and E recovery.
+        // =====================================================================
+        query_ok(&mut conn_a, "BEGIN", b'T');
+        parse(&mut conn_a, "tx_cp", copy_sql, &[]);
+        bind(&mut conn_a, "tx_p", "tx_cp", &[]);
+        execute(&mut conn_a, "tx_p", 0);
+        send(&mut conn_a, b'H', b"");
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'G', expected_text_g(3)));
+
+        send(&mut conn_a, b'd', b"40\ttx_ok\t40\n");
+        send(&mut conn_a, b'H', b"");
+        send(&mut conn_a, b'S', b""); // ignored during active COPY IN
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(read(&mut conn_a), (b'C', b"COPY 1\0".to_vec()));
+
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read(&mut conn_a),
+            (b'Z', b"T".to_vec()),
+            "{proto_label}/5a: Sync inside explicit tx must remain T"
+        );
+
+        // Re-executing completed COPY portal must replay C without duplicating rows.
+        execute(&mut conn_a, "tx_p", 0);
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"T".to_vec())],
+            "{proto_label}/5a: re-executing completed COPY portal must not re-enter G"
+        );
+
+        let expected_5a = vec![
+            vec![
+                Some("40".to_owned()),
+                Some("tx_ok".to_owned()),
+                Some("40".to_owned()),
+            ],
+            vec![
+                Some("90".to_owned()),
+                Some("base".to_owned()),
+                Some("7".to_owned()),
+            ],
+        ];
+        assert_eq!(
+            decode_text_rows(&query_ok(
+                &mut conn_a,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'T',
+            )),
+            expected_5a,
+            "{proto_label}/5a: A sees uncommitted COPY row inside T"
+        );
+        assert_eq!(
+            decode_text_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            )),
+            expected_s0(),
+            "{proto_label}/5a: B must still see S0 before COMMIT"
+        );
+
+        query_ok(&mut conn_a, "COMMIT", b'I');
+        assert_eq!(
+            decode_text_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            )),
+            expected_5a,
+            "{proto_label}/5a: B sees COPY row after COMMIT"
+        );
+        reset_to_s0(&mut conn_a);
+
+        // 5b: Explicit T + Extended COPY IN + ROLLBACK leaves S0.
+        query_ok(&mut conn_a, "BEGIN", b'T');
+        bind(&mut conn_a, "tx_rb_p", "tx_cp", &[]);
+        execute(&mut conn_a, "tx_rb_p", 0);
+        send(&mut conn_a, b'H', b"");
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'G', expected_text_g(3)));
+        send(&mut conn_a, b'd', b"41\ttx_rb\t41\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(read(&mut conn_a), (b'C', b"COPY 1\0".to_vec()));
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(read(&mut conn_a), (b'Z', b"T".to_vec()));
+        query_ok(&mut conn_a, "ROLLBACK", b'I');
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/5b_after"));
+
+        // 5c: Explicit T -> UPDATE -> failed COPY -> Sync -> Z(E) -> 25P02 gates -> ROLLBACK -> I.
+        query_ok(&mut conn_a, "BEGIN", b'T');
+        query_ok(
+            &mut conn_a,
+            "UPDATE public.wire_copy_in_probe SET v = 'tx_mutated' WHERE id = 90",
+            b'T',
+        );
+        bind(&mut conn_a, "p_bad", "tx_cp", &[]);
+        bind(&mut conn_a, "p_prebound", "tx_cp", &[]);
+        execute(&mut conn_a, "p_bad", 0);
+        send(&mut conn_a, b'H', b"");
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'G', expected_text_g(3)));
+
+        send(&mut conn_a, b'd', b"42\tok_before_err\t42\n");
+        send(&mut conn_a, b'S', b""); // old Sync ignored
+        send(&mut conn_a, b'd', b"bad_int\tboom\t42\n");
+        send(&mut conn_a, b'd', b"43\tinflight\t43\n");
+        send(&mut conn_a, b'c', b"");
+        parse(
+            &mut conn_a,
+            "tx_dropped",
+            "INSERT INTO public.wire_copy_in_probe VALUES (44, 'drop', 44)",
+            &[],
+        );
+        bind(&mut conn_a, "", "tx_dropped", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'S', b""); // NEW Sync -> Z(E)
+
+        let tx_fail = read_until_ready(&mut conn_a);
+        assert_eq!(
+            tx_fail.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{proto_label}/5c: failed COPY in explicit tx"
+        );
+        assert_eq!(error_field(&tx_fail[0].1, b'C'), Some("22P02"));
+        assert_eq!(
+            tx_fail[1].1, b"E",
+            "{proto_label}/5c: failed COPY in explicit tx must transition to E"
+        );
+
+        // Pre-bound COPY portal in aborted tx E must fail with 25P02 without G.
+        execute(&mut conn_a, "p_prebound", 0);
+        send(&mut conn_a, b'S', b"");
+        let prebound_err = read_until_ready(&mut conn_a);
+        assert_eq!(
+            prebound_err.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{proto_label}/5c: prebound COPY portal in E must reject without G"
+        );
+        assert_eq!(error_field(&prebound_err[0].1, b'C'), Some("25P02"));
+        assert_eq!(prebound_err[1].1, b"E");
+
+        // Ordinary Q in aborted tx E must fail with 25P02.
+        let aborted_q = query(&mut conn_a, "SELECT 1");
+        assert_eq!(
+            aborted_q.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z']
+        );
+        assert_eq!(error_field(&aborted_q[0].1, b'C'), Some("25P02"));
+        assert_eq!(aborted_q[1].1, b"E");
+
+        // ROLLBACK restores I and rolls back prior UPDATE + failed COPY.
+        query_ok(&mut conn_a, "ROLLBACK", b'I');
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/5c_after"));
+
+        send(&mut conn_a, b'C', b"Stx_cp\0");
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', b"I".to_vec())]
+        );
+
+        // =====================================================================
+        // 6. Terminate (X) and abrupt EOF during active Extended COPY IN roll back.
+        // =====================================================================
+        let mut conn_a2 = connect_pg(version);
+        parse(
+            &mut conn_a2,
+            "",
+            "UPDATE public.wire_copy_in_probe SET v = 'term_mut' WHERE id = 90",
+            &[],
+        );
+        bind(&mut conn_a2, "", "", &[]);
+        execute(&mut conn_a2, "", 0);
+        parse(&mut conn_a2, "term_cp", copy_sql, &[]);
+        bind(&mut conn_a2, "term_p", "term_cp", &[]);
+        execute(&mut conn_a2, "term_p", 0);
+        send(&mut conn_a2, b'H', b"");
+        assert_eq!(read(&mut conn_a2), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a2), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a2), (b'C', b"UPDATE 1\0".to_vec()));
+        assert_eq!(read(&mut conn_a2), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a2), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a2), (b'G', expected_text_g(3)));
+        send(&mut conn_a2, b'd', b"50\tbefore_term\t50\n");
+        close_pg(conn_a2);
+
+        let mut conn_a3 = connect_pg(version);
+        assert_s0(
+            &mut conn_a3,
+            &mut conn_b,
+            &format!("{proto_label}/6_after_term"),
+        );
+
+        // Abrupt TCP drop during active Extended COPY IN inside explicit BEGIN.
+        query_ok(&mut conn_a3, "BEGIN", b'T');
+        parse(&mut conn_a3, "", copy_sql, &[]);
+        bind(&mut conn_a3, "", "", &[]);
+        execute(&mut conn_a3, "", 0);
+        send(&mut conn_a3, b'H', b"");
+        assert_eq!(read(&mut conn_a3), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a3), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a3), (b'G', expected_text_g(3)));
+        send(&mut conn_a3, b'd', b"51\tbefore_eof\t51\n");
+        drop(conn_a3);
+
+        // Verify S0 on both A and B after abrupt disconnect.
+        assert_s0(
+            &mut conn_a,
+            &mut conn_b,
+            &format!("{proto_label}/6_after_eof"),
+        );
+
+        // =====================================================================
+        // 7. Parse with extraneous parameter OIDs on COPY rejects with 08P01.
+        // =====================================================================
+        parse(&mut conn_a, "bad_oid", copy_sql, &[23]);
+        send(&mut conn_a, b'S', b"");
+        let oid_err = read_until_ready(&mut conn_a);
+        assert_eq!(
+            oid_err.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{proto_label}/7: COPY Parse with parameter OIDs must reject"
+        );
+        assert_eq!(error_field(&oid_err[0].1, b'C'), Some("08P01"));
+        assert_eq!(oid_err[1].1, b"I");
+
+        close_pg(conn_a);
+        close_pg(conn_b);
+    }
+
+    // Drop fixture table outside transaction and confirm resource counts return to (0, 0, 0).
+    let mut cleanup = connect_pg(196610);
+    query_ok(&mut cleanup, "DROP TABLE public.wire_copy_in_probe", b'I');
+    close_pg(cleanup);
+
+    service.0.close();
+    assert_eq!(service.0.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg_copy_15() {
+    use crate::pg_copy::{
+        CopyDirection, CopyFormat, CopyTextDecoder, encode_copy_out_response,
+        validate_extended_copy_open,
+    };
+
+    // =========================================================================
+    // 0. Unit-level validation for Extended Query COPY open boundaries.
+    // =========================================================================
+    for (name, sql, expected_dir, expected_fmt) in [
+        (
+            "ext_copy_out_table_text",
+            "COPY public.t TO STDOUT",
+            CopyDirection::To,
+            CopyFormat::Text,
+        ),
+        (
+            "ext_copy_out_table_cols_opts",
+            "COPY public.t (v, id) TO STDOUT WITH (FORMAT text, DELIMITER '|', NULL '<nil>', ENCODING 'UTF8')",
+            CopyDirection::To,
+            CopyFormat::Text,
+        ),
+        (
+            "ext_copy_out_select_text",
+            "COPY (SELECT id, v FROM public.t WHERE id > 1 ORDER BY id) TO STDOUT",
+            CopyDirection::To,
+            CopyFormat::Text,
+        ),
+        (
+            "ext_copy_out_values_text",
+            "COPY (VALUES (1, 'a'), (2, NULL)) TO STDOUT WITH (FORMAT text)",
+            CopyDirection::To,
+            CopyFormat::Text,
+        ),
+        (
+            "ext_copy_in_binary_still_open",
+            "COPY public.t FROM STDIN WITH (FORMAT binary)",
+            CopyDirection::From,
+            CopyFormat::Binary,
+        ),
+        (
+            "ext_copy_out_binary_open",
+            "COPY public.t TO STDOUT WITH (FORMAT binary)",
+            CopyDirection::To,
+            CopyFormat::Binary,
+        ),
+    ] {
+        let dir = crate::pg_sql::parse_copy_directive(sql)
+            .unwrap_or_else(|e| panic!("unit/{name}: unexpected parse error {e:?}"))
+            .unwrap_or_else(|| panic!("unit/{name}: expected CopyDirective"));
+        let stmt = validate_extended_copy_open(&dir)
+            .unwrap_or_else(|e| panic!("unit/{name}: expected open validation ok, got {e:?}"));
+        assert_eq!(stmt.direction, expected_dir, "unit/{name}: direction");
+        assert_eq!(
+            stmt.options.effective_format(),
+            expected_fmt,
+            "unit/{name}: format"
+        );
+    }
+
+    for (name, sql, expected_state) in [
+        (
+            "ext_copy_out_text_header_gated",
+            "COPY public.t TO STDOUT WITH (FORMAT text, HEADER true)",
+            "0A000",
+        ),
+        (
+            "ext_copy_out_dml_returning_gated",
+            "COPY (INSERT INTO public.t VALUES (1, 'x') RETURNING id) TO STDOUT",
+            "0A000",
+        ),
+        (
+            "ext_copy_out_file_gated",
+            "COPY public.t TO '/tmp/pg_copy_15_forbidden.txt'",
+            "0A000",
+        ),
+        (
+            "ext_copy_out_program_gated",
+            "COPY public.t TO PROGRAM 'cat'",
+            "0A000",
+        ),
+        (
+            "ext_copy_start_replication_gated",
+            "START_REPLICATION SLOT s LOGICAL 0/0",
+            "0A000",
+        ),
+        (
+            "ext_copy_out_where_gated",
+            "COPY public.t TO STDOUT WHERE id > 1",
+            "0A000",
+        ),
+    ] {
+        let dir = crate::pg_sql::parse_copy_directive(sql)
+            .unwrap_or_else(|e| panic!("unit/{name}: expected parse ok, got {e:?}"))
+            .unwrap_or_else(|| panic!("unit/{name}: expected CopyDirective"));
+        let err = validate_extended_copy_open(&dir)
+            .expect_err(&format!("unit/{name}: expected rejection"));
+        assert_eq!(
+            err.state, expected_state,
+            "unit/{name}: SQLSTATE mismatch: {err:?}"
+        );
+    }
+
+    // =========================================================================
+    // Real TCP server & shared storage fixture setup (S0, connections A & B).
+    // =========================================================================
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        driver,
+        Arc::new(CanonicalConnectionDomain::new(domain)),
+        false,
+    )
+    .unwrap();
+
+    struct ServiceGuard(Arc<PgService>);
+    impl Drop for ServiceGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let service = ServiceGuard(service);
+
+    fn error_field(body: &[u8], code: u8) -> Option<&str> {
+        let mut rest = body;
+        while let Some((&field, tail)) = rest.split_first() {
+            if field == 0 {
+                break;
+            }
+            let nul = tail.iter().position(|&b| b == 0)?;
+            if field == code {
+                return std::str::from_utf8(&tail[..nul]).ok();
+            }
+            rest = &tail[nul + 1..];
+        }
+        None
+    }
+
+    fn decode_text_rows(msgs: &[(u8, Vec<u8>)]) -> Vec<Vec<Option<String>>> {
+        let mut rows = Vec::new();
+        for (tag, body) in msgs {
+            if *tag != b'D' {
+                continue;
+            }
+            let count = i16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+            let mut pos = 2usize;
+            let mut cols = Vec::with_capacity(count);
+            for _ in 0..count {
+                let len = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+                pos += 4;
+                if len == -1 {
+                    cols.push(None);
+                } else {
+                    let len = len as usize;
+                    cols.push(Some(
+                        std::str::from_utf8(&body[pos..pos + len])
+                            .unwrap()
+                            .to_owned(),
+                    ));
+                    pos += len;
+                }
+            }
+            assert_eq!(pos, body.len(), "trailing bytes in DataRow");
+            rows.push(cols);
+        }
+        rows
+    }
+
+    fn bind_with_result_formats(
+        socket: &mut TcpStream,
+        portal: &str,
+        statement: &str,
+        result_formats: &[i16],
+    ) {
+        let mut body = Vec::new();
+        body.extend_from_slice(portal.as_bytes());
+        body.push(0);
+        body.extend_from_slice(statement.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&0i16.to_be_bytes()); // param format count
+        body.extend_from_slice(&0i16.to_be_bytes()); // param count
+        body.extend_from_slice(&(result_formats.len() as i16).to_be_bytes());
+        for &fmt in result_formats {
+            body.extend_from_slice(&fmt.to_be_bytes());
+        }
+        send(socket, b'B', &body);
+    }
+
+    fn read_until_ready(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        let mut msgs = Vec::new();
+        loop {
+            let msg = read(socket);
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                return msgs;
+            }
+        }
+    }
+
+    // Dedicated Extended COPY OUT reader: validates EXACT H -> d* -> c -> C("COPY N\0")
+    // sequence WITHOUT expecting ReadyForQuery Z (caller sends/validates Sync separately).
+    fn read_copy_out_execute(
+        socket: &mut TcpStream,
+        expected_cols: usize,
+        ctx: &str,
+    ) -> (Vec<Vec<u8>>, u64) {
+        let expected_h = encode_copy_out_response(expected_cols, false).unwrap();
+        let first = read(socket);
+        assert_eq!(
+            first,
+            (b'H', expected_h),
+            "{ctx}: expected CopyOutResponse H (text, cols={expected_cols})"
+        );
+        let mut frames = Vec::new();
+        loop {
+            let (tag, body) = read(socket);
+            match tag {
+                b'd' => {
+                    assert!(
+                        body.ends_with(b"\n"),
+                        "{ctx}: text COPY OUT CopyData frame must end with LF, got {body:?}"
+                    );
+                    frames.push(body);
+                }
+                b'c' => {
+                    assert!(
+                        body.is_empty(),
+                        "{ctx}: backend CopyDone c must have empty body (L=4), got {body:?}"
+                    );
+                    break;
+                }
+                b'T' | b'D' | b's' | b'Z' | b'E' => {
+                    panic!(
+                        "{ctx}: forbidden tag `{}` during COPY OUT Execute before c: {body:?}",
+                        tag as char
+                    );
+                }
+                other => {
+                    panic!(
+                        "{ctx}: unexpected tag `{}` ({other:#x}) during COPY OUT Execute: {body:?}",
+                        other as char
+                    );
+                }
+            }
+        }
+        let complete = read(socket);
+        let expected_tag = format!("COPY {}\0", frames.len()).into_bytes();
+        assert_eq!(
+            complete,
+            (b'C', expected_tag),
+            "{ctx}: CommandComplete must match actual COPY OUT row count"
+        );
+        let count = frames.len() as u64;
+        (frames, count)
+    }
+
+    fn decode_copy_text_frames(
+        frames: &[Vec<u8>],
+        delimiter: u8,
+        null_str: &str,
+        col_names: &[&str],
+    ) -> Vec<Vec<Option<String>>> {
+        let mut decoder = CopyTextDecoder::new(
+            delimiter,
+            null_str.as_bytes().to_vec(),
+            col_names.iter().map(|s| (*s).to_owned()).collect(),
+        );
+        let mut rows = Vec::new();
+        for frame in frames {
+            let decoded = decoder
+                .feed(frame)
+                .unwrap_or_else(|e| panic!("failed decoding COPY OUT frame {frame:?}: {e:?}"));
+            assert_eq!(
+                decoded.len(),
+                1,
+                "each text COPY OUT d frame must decode to exactly one logical row"
+            );
+            rows.extend(decoded);
+        }
+        assert_eq!(
+            decoder.finish().unwrap(),
+            None,
+            "COPY OUT frames must leave no trailing partial line"
+        );
+        rows
+    }
+
+    let connect_pg = |version: u32| -> TcpStream {
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut startup = version.to_be_bytes().to_vec();
+        startup.extend_from_slice(
+            b"user\0root\0database\0test\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0",
+        );
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        assert_eq!(read(&mut sock).0, b'R');
+        loop {
+            let (tag, body) = read(&mut sock);
+            if tag == b'Z' {
+                assert_eq!(body, b"I");
+                return sock;
+            }
+        }
+    };
+
+    let close_pg = |mut sock: TcpStream| {
+        send(&mut sock, b'X', b"");
+        let mut eof = [0u8; 1];
+        assert_eq!(sock.read(&mut eof).unwrap(), 0);
+    };
+
+    let query_ok = |sock: &mut TcpStream, sql: &str, expected_status: u8| -> Vec<(u8, Vec<u8>)> {
+        let msgs = query(sock, sql);
+        assert!(
+            !msgs.iter().any(|m| m.0 == b'E'),
+            "unexpected error for `{sql}`: {msgs:?}"
+        );
+        assert_eq!(
+            msgs.last(),
+            Some(&(b'Z', vec![expected_status])),
+            "unexpected ReadyForQuery status for `{sql}`: {msgs:?}"
+        );
+        msgs
+    };
+
+    let expected_s0 = || -> Vec<Vec<Option<String>>> {
+        vec![
+            vec![Some("1".to_owned()), None],
+            vec![Some("2".to_owned()), Some(String::new())],
+            vec![Some("3".to_owned()), Some("é".to_owned())],
+            vec![
+                Some("4".to_owned()),
+                Some("a\tb,c\"d\\e\rf\ng".to_owned()),
+            ],
+            vec![Some("5".to_owned()), Some("\\N".to_owned())],
+        ]
+    };
+
+    let expected_s0_frames = || -> Vec<Vec<u8>> {
+        vec![
+            b"1\t\\N\n".to_vec(),
+            b"2\t\n".to_vec(),
+            "3\té\n".as_bytes().to_vec(),
+            b"4\ta\\tb,c\"d\\\\e\\rf\\ng\n".to_vec(),
+            b"5\t\\\\N\n".to_vec(),
+        ]
+    };
+
+    let assert_s0 = |a: &mut TcpStream, b: &mut TcpStream, label: &str| {
+        let qa = query_ok(
+            a,
+            "SELECT id, v FROM public.wire_copy_out15_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            decode_text_rows(&qa),
+            expected_s0(),
+            "{label}: A must observe S0"
+        );
+        let qb = query_ok(
+            b,
+            "SELECT id, v FROM public.wire_copy_out15_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            decode_text_rows(&qb),
+            expected_s0(),
+            "{label}: B must observe S0"
+        );
+    };
+
+    let seed_s0 = |sock: &mut TcpStream| {
+        query_ok(sock, "DELETE FROM public.wire_copy_out15_probe", b'I');
+        let seed_copy = "COPY public.wire_copy_out15_probe (id, v) FROM STDIN";
+        send(sock, b'Q', &[seed_copy.as_bytes(), b"\0"].concat());
+        assert_eq!(read(sock).0, b'G');
+        let payload = expected_s0_frames().concat();
+        send(sock, b'd', &payload);
+        send(sock, b'c', b"");
+        assert_eq!(read(sock), (b'C', b"COPY 5\0".to_vec()));
+        assert_eq!(read(sock), (b'Z', b"I".to_vec()));
+    };
+
+    // Create baseline fixtures outside transaction.
+    {
+        let mut setup = connect_pg(196610);
+        query_ok(
+            &mut setup,
+            "CREATE TABLE public.wire_copy_out15_probe (id integer PRIMARY KEY, v text)",
+            b'I',
+        );
+        query_ok(
+            &mut setup,
+            "CREATE TABLE public.wire_copy_out15_empty (id integer PRIMARY KEY, v text)",
+            b'I',
+        );
+        seed_s0(&mut setup);
+        close_pg(setup);
+    }
+
+    let table_copy_sql = "COPY public.wire_copy_out15_probe TO STDOUT";
+    let query_copy_sql = "COPY (SELECT id, v FROM public.wire_copy_out15_probe ORDER BY id) TO STDOUT";
+
+    for (proto_label, version) in [("proto_3_0", 196608u32), ("proto_3_2", 196610u32)] {
+        let mut conn_a = connect_pg(version);
+        let mut conn_b = connect_pg(version);
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/init"));
+
+        // =====================================================================
+        // 1. P/D(S)/B(binary result format)/D(P)/Flush (no stream started yet!)
+        //    -> B inserts row 6 -> E(0)/Flush -> H/d*6/c/C("COPY 6") -> S -> Z(I).
+        //    Also verify query form with custom options, empty table, and reordered cols.
+        // =====================================================================
+        parse(&mut conn_a, "co_tbl", table_copy_sql, &[]);
+        send(&mut conn_a, b'D', b"Sco_tbl\0");
+        // Request binary result format [1, 1] in Bind: must be accepted & ignored for COPY.
+        bind_with_result_formats(&mut conn_a, "co_p", "co_tbl", &[1, 1]);
+        send(&mut conn_a, b'D', b"Pco_p\0");
+        send(&mut conn_a, b'H', b""); // Flush BEFORE Execute
+
+        assert_eq!(
+            read(&mut conn_a),
+            (b'1', vec![]),
+            "{proto_label}/1: ParseComplete"
+        );
+        assert_eq!(
+            read(&mut conn_a),
+            (b't', 0i16.to_be_bytes().to_vec()),
+            "{proto_label}/1: ParameterDescription with 0 params"
+        );
+        assert_eq!(
+            read(&mut conn_a),
+            (b'n', vec![]),
+            "{proto_label}/1: Statement Describe must return NoData (never T or H)"
+        );
+        assert_eq!(
+            read(&mut conn_a),
+            (b'2', vec![]),
+            "{proto_label}/1: BindComplete with per-column binary result formats"
+        );
+        assert_eq!(
+            read(&mut conn_a),
+            (b'n', vec![]),
+            "{proto_label}/1: Portal Describe must return NoData (never T or H)"
+        );
+
+        // Mutate table via B AFTER Describe(P) and BEFORE Execute: proves Describe
+        // did NOT start COPY OUT or freeze a snapshot before Execute.
+        query_ok(
+            &mut conn_b,
+            "INSERT INTO public.wire_copy_out15_probe VALUES (6, 'post_describe')",
+            b'I',
+        );
+
+        execute(&mut conn_a, "co_p", 0);
+        send(&mut conn_a, b'H', b"");
+        let (tbl_frames, tbl_count) =
+            read_copy_out_execute(&mut conn_a, 2, &format!("{proto_label}/1_tbl"));
+        assert_eq!(tbl_count, 6, "{proto_label}/1_tbl: must see post-Describe row 6");
+
+        let mut decoded_tbl = decode_copy_text_frames(&tbl_frames, b'\t', "\\N", &["id", "v"]);
+        decoded_tbl.sort_by_key(|r| r[0].as_ref().unwrap().parse::<i32>().unwrap());
+        let mut expected_with_6 = expected_s0();
+        expected_with_6.push(vec![
+            Some("6".to_owned()),
+            Some("post_describe".to_owned()),
+        ]);
+        assert_eq!(
+            decoded_tbl, expected_with_6,
+            "{proto_label}/1_tbl: decoded rows must equal table SELECT"
+        );
+
+        // Sync now emits Z(I) (no premature Z happened after C).
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read(&mut conn_a),
+            (b'Z', b"I".to_vec()),
+            "{proto_label}/1_tbl: Sync after C must emit Z(I)"
+        );
+
+        // Restore S0 and test query form with single-element binary Bind format [1].
+        query_ok(
+            &mut conn_b,
+            "DELETE FROM public.wire_copy_out15_probe WHERE id = 6",
+            b'I',
+        );
+        parse(
+            &mut conn_a,
+            "co_q_opt",
+            "COPY (SELECT id, v FROM public.wire_copy_out15_probe WHERE id <> 2 ORDER BY id) TO STDOUT WITH (DELIMITER '|', NULL '<nil>')",
+            &[],
+        );
+        send(&mut conn_a, b'D', b"Sco_q_opt\0");
+        bind_with_result_formats(&mut conn_a, "co_qp", "co_q_opt", &[1]);
+        send(&mut conn_a, b'D', b"Pco_qp\0");
+        execute(&mut conn_a, "co_qp", 0);
+        send(&mut conn_a, b'H', b"");
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b't', 0i16.to_be_bytes().to_vec()));
+        assert_eq!(read(&mut conn_a), (b'n', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'n', vec![]));
+        let (q_frames, q_count) =
+            read_copy_out_execute(&mut conn_a, 2, &format!("{proto_label}/1_query_opt"));
+        assert_eq!(q_count, 4);
+        assert_eq!(
+            q_frames,
+            vec![
+                b"1|<nil>\n".to_vec(),
+                "3|é\n".as_bytes().to_vec(),
+                b"4|a\\tb,c\"d\\\\e\\rf\\ng\n".to_vec(),
+                b"5|\\\\N\n".to_vec(),
+            ],
+            "{proto_label}/1_query_opt: exact ordered raw frames with DELIMITER '|' and NULL '<nil>'"
+        );
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+        // Empty table via Extended COPY OUT -> H, 0 d frames, c, COPY 0, Z(I).
+        parse(
+            &mut conn_a,
+            "",
+            "COPY public.wire_copy_out15_empty TO STDOUT",
+            &[],
+        );
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        let (empty_frames, empty_count) =
+            read_copy_out_execute(&mut conn_a, 2, &format!("{proto_label}/1_empty"));
+        assert_eq!(empty_count, 0);
+        assert!(empty_frames.is_empty());
+        assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+        // Reordered column list via Extended COPY OUT.
+        parse(
+            &mut conn_a,
+            "",
+            "COPY public.wire_copy_out15_probe (v, id) TO STDOUT",
+            &[],
+        );
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        let (reord_frames, reord_count) =
+            read_copy_out_execute(&mut conn_a, 2, &format!("{proto_label}/1_reordered"));
+        assert_eq!(reord_count, 5);
+        let mut decoded_reord =
+            decode_copy_text_frames(&reord_frames, b'\t', "\\N", &["v", "id"]);
+        decoded_reord.sort_by_key(|r| r[1].as_ref().unwrap().parse::<i32>().unwrap());
+        let expected_reord: Vec<Vec<Option<String>>> = expected_s0()
+            .into_iter()
+            .map(|row| vec![row[1].clone(), row[0].clone()])
+            .collect();
+        assert_eq!(decoded_reord, expected_reord);
+        assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+        // Close statements from Scenario 1.
+        send(&mut conn_a, b'C', b"Sco_tbl\0");
+        send(&mut conn_a, b'C', b"Sco_q_opt\0");
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'3', vec![]), (b'3', vec![]), (b'Z', b"I".to_vec())]
+        );
+
+        // =====================================================================
+        // 2. maxRows = 1 vs maxRows = 0: always full stream, NEVER PortalSuspended (s),
+        //    and re-Executing completed portal replays C without re-reading storage.
+        // =====================================================================
+        parse(&mut conn_a, "co_lim", query_copy_sql, &[]);
+        bind(&mut conn_a, "p_lim1", "co_lim", &[]);
+        execute(&mut conn_a, "p_lim1", 1); // maxRows = 1 MUST NOT paginate or emit 's'
+        send(&mut conn_a, b'H', b"");
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        let (lim1_frames, lim1_count) =
+            read_copy_out_execute(&mut conn_a, 2, &format!("{proto_label}/2_maxrows_1"));
+        assert_eq!(lim1_count, 5, "{proto_label}/2_maxrows_1: full 5 rows");
+        assert_eq!(lim1_frames, expected_s0_frames());
+
+        // Re-Executing completed portal in same Sync segment replays ONLY C("COPY 5\0"),
+        // never H/d/c/s and never re-reads.
+        execute(&mut conn_a, "p_lim1", 1);
+        execute(&mut conn_a, "p_lim1", 0);
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![
+                (b'C', b"COPY 5\0".to_vec()),
+                (b'C', b"COPY 5\0".to_vec()),
+                (b'Z', b"I".to_vec()),
+            ],
+            "{proto_label}/2_reexecute: completed portal must not re-stream or emit s"
+        );
+
+        // Fresh Bind + maxRows = 0 yields identical full 5 rows.
+        bind(&mut conn_a, "p_lim0", "co_lim", &[]);
+        execute(&mut conn_a, "p_lim0", 0);
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        let (lim0_frames, lim0_count) =
+            read_copy_out_execute(&mut conn_a, 2, &format!("{proto_label}/2_maxrows_0"));
+        assert_eq!(lim0_count, 5);
+        assert_eq!(lim0_frames, expected_s0_frames());
+        assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+        // Inside explicit BEGIN: re-Execute after mutation does NOT re-read;
+        // Close(P) + re-Bind reads live mutated value.
+        query_ok(&mut conn_a, "BEGIN", b'T');
+        bind(&mut conn_a, "p_tx_lim", "co_lim", &[]);
+        execute(&mut conn_a, "p_tx_lim", 1);
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        let (tx_frames_1, tx_cnt_1) =
+            read_copy_out_execute(&mut conn_a, 2, &format!("{proto_label}/2_tx_first"));
+        assert_eq!(tx_cnt_1, 5);
+        assert_eq!(tx_frames_1, expected_s0_frames());
+        assert_eq!(read(&mut conn_a), (b'Z', b"T".to_vec()));
+
+        query_ok(
+            &mut conn_a,
+            "UPDATE public.wire_copy_out15_probe SET v = 'mutated_in_tx' WHERE id = 2",
+            b'T',
+        );
+        // Re-Executing completed portal must NOT emit H or re-read mutated row!
+        execute(&mut conn_a, "p_tx_lim", 0);
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 5\0".to_vec()), (b'Z', b"T".to_vec())],
+            "{proto_label}/2_tx_reexec: must replay C only, no H/d/c"
+        );
+        // Close portal & re-bind: new Execute reads the mutated row!
+        send(&mut conn_a, b'C', b"Pp_tx_lim\0");
+        bind(&mut conn_a, "p_tx_lim", "co_lim", &[]);
+        execute(&mut conn_a, "p_tx_lim", 1);
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(read(&mut conn_a), (b'3', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        let (tx_frames_2, tx_cnt_2) =
+            read_copy_out_execute(&mut conn_a, 2, &format!("{proto_label}/2_tx_rebind"));
+        assert_eq!(tx_cnt_2, 5);
+        assert_eq!(tx_frames_2[1], b"2\tmutated_in_tx\n".to_vec());
+        assert_eq!(read(&mut conn_a), (b'Z', b"T".to_vec()));
+        query_ok(&mut conn_a, "ROLLBACK", b'I');
+
+        send(&mut conn_a, b'C', b"Sco_lim\0");
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', b"I".to_vec())]
+        );
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/2_after"));
+
+        // =====================================================================
+        // 3. Wrong-direction frontend c / f / d probes during/after COPY OUT:
+        //    - MUST NOT abort COPY OUT early (all 5 rows + c + C("COPY 5") emitted).
+        //    - MUST NOT apply COPY IN completion rules; explicitly rejects with 08P01.
+        //    - Discards subsequent pipelined writes until Sync; preserves I / T->E.
+        // =====================================================================
+        // 3a. Idle (I) + pipelined frontend CopyDone (c) + pipelined INSERT + Sync.
+        parse(&mut conn_a, "", query_copy_sql, &[]);
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'c', b""); // wrong-direction CopyDone
+        parse(
+            &mut conn_a,
+            "dropped_after_c",
+            "INSERT INTO public.wire_copy_out15_probe VALUES (70, 'drop_c')",
+            &[],
+        );
+        bind(&mut conn_a, "", "dropped_after_c", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'S', b"");
+
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        let (c_frames, c_cnt) =
+            read_copy_out_execute(&mut conn_a, 2, &format!("{proto_label}/3a_wrong_c"));
+        assert_eq!(c_cnt, 5, "{proto_label}/3a: frontend c must not end COPY OUT early");
+        assert_eq!(c_frames, expected_s0_frames());
+        let c_tail = read_until_ready(&mut conn_a);
+        assert_eq!(
+            c_tail.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{proto_label}/3a: wrong-direction c must emit ErrorResponse and discard until Sync"
+        );
+        assert_eq!(error_field(&c_tail[0].1, b'C'), Some("08P01"));
+        assert_eq!(c_tail[1].1, b"I");
+        // Confirm pipelined statement after wrong-direction c was discarded.
+        send(&mut conn_a, b'D', b"Sdropped_after_c\0");
+        send(&mut conn_a, b'S', b"");
+        let unk_c = read_until_ready(&mut conn_a);
+        assert_eq!(
+            unk_c.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z']
+        );
+        assert_eq!(error_field(&unk_c[0].1, b'C'), Some("26000"));
+        assert_eq!(unk_c[1].1, b"I");
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/3a_after"));
+
+        // 3b. Idle (I) + pipelined frontend CopyFail (f) + pipelined INSERT + Sync.
+        parse(&mut conn_a, "", query_copy_sql, &[]);
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'f', b"wrong_direction_abort\0");
+        parse(
+            &mut conn_a,
+            "dropped_after_f",
+            "INSERT INTO public.wire_copy_out15_probe VALUES (71, 'drop_f')",
+            &[],
+        );
+        bind(&mut conn_a, "", "dropped_after_f", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'S', b"");
+
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        let (f_frames, f_cnt) =
+            read_copy_out_execute(&mut conn_a, 2, &format!("{proto_label}/3b_wrong_f"));
+        assert_eq!(f_cnt, 5, "{proto_label}/3b: frontend f must not end COPY OUT early");
+        assert_eq!(f_frames, expected_s0_frames());
+        let f_tail = read_until_ready(&mut conn_a);
+        assert_eq!(
+            f_tail.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{proto_label}/3b: wrong-direction f must emit ErrorResponse and discard until Sync"
+        );
+        assert_eq!(error_field(&f_tail[0].1, b'C'), Some("08P01"));
+        assert_eq!(f_tail[1].1, b"I");
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/3b_after"));
+
+        // 3c. Explicit transaction (T) + COPY OUT + wrong-direction CopyFail (f) -> T transitions to E!
+        query_ok(&mut conn_a, "BEGIN", b'T');
+        parse(&mut conn_a, "", query_copy_sql, &[]);
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'f', b"wrong_dir_in_tx\0");
+        parse(
+            &mut conn_a,
+            "dropped_tx_f",
+            "INSERT INTO public.wire_copy_out15_probe VALUES (72, 'drop_tx_f')",
+            &[],
+        );
+        bind(&mut conn_a, "", "dropped_tx_f", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'S', b"");
+
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        let (_, tx_f_cnt) =
+            read_copy_out_execute(&mut conn_a, 2, &format!("{proto_label}/3c_tx_wrong_f"));
+        assert_eq!(tx_f_cnt, 5);
+        let tx_f_tail = read_until_ready(&mut conn_a);
+        assert_eq!(
+            tx_f_tail.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{proto_label}/3c: wrong-direction f inside T must emit E and Z(E)"
+        );
+        assert_eq!(error_field(&tx_f_tail[0].1, b'C'), Some("08P01"));
+        assert_eq!(
+            tx_f_tail[1].1, b"E",
+            "{proto_label}/3c: wrong-direction f inside explicit T must transition to E"
+        );
+        let aborted_check = query(&mut conn_a, "SELECT 1");
+        assert_eq!(error_field(&aborted_check[0].1, b'C'), Some("25P02"));
+        assert_eq!(aborted_check.last(), Some(&(b'Z', b"E".to_vec())));
+        query_ok(&mut conn_a, "ROLLBACK", b'I');
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/3c_after"));
+
+        // 3d. Wrong-direction CopyData (d) after COPY OUT rejects with 08P01, recovers at Sync.
+        parse(&mut conn_a, "", query_copy_sql, &[]);
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'd', b"unexpected_copy_data\n");
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        let (_, d_cnt) =
+            read_copy_out_execute(&mut conn_a, 2, &format!("{proto_label}/3d_wrong_d"));
+        assert_eq!(d_cnt, 5);
+        let d_tail = read_until_ready(&mut conn_a);
+        assert_eq!(
+            d_tail.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z']
+        );
+        assert_eq!(error_field(&d_tail[0].1, b'C'), Some("08P01"));
+        assert_eq!(d_tail[1].1, b"I");
+
+        // =====================================================================
+        // 4. Implicit Sync segment pipelining:
+        //    4a. UPDATE -> COPY OUT -> SELECT -> Sync: c/C does NOT commit early;
+        //        B sees S0 until Sync, then sees updated value.
+        //    4b. UPDATE -> failing COPY OUT (42P01) + pipelined INSERT + Q DELETE -> Sync:
+        //        rolls back UPDATE, discards trailing pipeline, returns Z(I).
+        //    4c. Back-to-back pipelined Sync segments (two S sent without waiting -> two Z).
+        // =====================================================================
+        // 4a.
+        parse(
+            &mut conn_a,
+            "imp_upd",
+            "UPDATE public.wire_copy_out15_probe SET v = 'imp_updated' WHERE id = 2",
+            &[],
+        );
+        bind(&mut conn_a, "p_upd", "imp_upd", &[]);
+        execute(&mut conn_a, "p_upd", 0);
+        send(&mut conn_a, b'H', b"");
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'C', b"UPDATE 1\0".to_vec()));
+
+        // B still observes S0 before Sync.
+        assert_eq!(
+            decode_text_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, v FROM public.wire_copy_out15_probe ORDER BY id",
+                b'I',
+            )),
+            expected_s0(),
+            "{proto_label}/4a: B must see S0 before COPY OUT"
+        );
+
+        // COPY OUT inside the same implicit Sync segment sees own uncommitted UPDATE.
+        parse(
+            &mut conn_a,
+            "imp_co",
+            "COPY (SELECT id, v FROM public.wire_copy_out15_probe WHERE id = 2) TO STDOUT",
+            &[],
+        );
+        bind(&mut conn_a, "p_co", "imp_co", &[]);
+        execute(&mut conn_a, "p_co", 0);
+        send(&mut conn_a, b'H', b"");
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        let (imp_frames, imp_cnt) =
+            read_copy_out_execute(&mut conn_a, 2, &format!("{proto_label}/4a_imp_co"));
+        assert_eq!(imp_cnt, 1);
+        assert_eq!(imp_frames, vec![b"2\timp_updated\n".to_vec()]);
+
+        // CRITICAL: c/C from COPY OUT MUST NOT commit the implicit Sync segment!
+        assert_eq!(
+            decode_text_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, v FROM public.wire_copy_out15_probe ORDER BY id",
+                b'I',
+            )),
+            expected_s0(),
+            "{proto_label}/4a: B must STILL see S0 after COPY OUT c/C before Sync"
+        );
+
+        // Pipeline another SELECT and finally Sync -> commits implicit UPDATE.
+        parse(&mut conn_a, "", "SELECT 42", &[]);
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'S', b"");
+        let tail_4a = read_until_ready(&mut conn_a);
+        assert_eq!(
+            tail_4a.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'1', b'2', b'D', b'C', b'Z'],
+            "{proto_label}/4a: SELECT + Sync after COPY OUT"
+        );
+        assert_eq!(decode_text_rows(&tail_4a), vec![vec![Some("42".to_owned())]]);
+        assert_eq!(tail_4a.last(), Some(&(b'Z', b"I".to_vec())));
+
+        // Now B observes the committed UPDATE.
+        let b_after_4a = decode_text_rows(&query_ok(
+            &mut conn_b,
+            "SELECT id, v FROM public.wire_copy_out15_probe WHERE id = 2",
+            b'I',
+        ));
+        assert_eq!(
+            b_after_4a,
+            vec![vec![
+                Some("2".to_owned()),
+                Some("imp_updated".to_owned())
+            ]]
+        );
+        query_ok(
+            &mut conn_a,
+            "UPDATE public.wire_copy_out15_probe SET v = '' WHERE id = 2",
+            b'I',
+        );
+
+        // 4b. Implicit UPDATE + failing COPY OUT (missing table 42P01) + pipelined writes -> rollback!
+        bind(&mut conn_a, "p_upd", "imp_upd", &[]);
+        execute(&mut conn_a, "p_upd", 0);
+        send(&mut conn_a, b'H', b"");
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'C', b"UPDATE 1\0".to_vec()));
+
+        parse(
+            &mut conn_a,
+            "",
+            "COPY public.no_such_copy15_tbl TO STDOUT",
+            &[],
+        );
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        parse(
+            &mut conn_a,
+            "dropped_4b",
+            "INSERT INTO public.wire_copy_out15_probe VALUES (80, 'drop_4b')",
+            &[],
+        );
+        bind(&mut conn_a, "", "dropped_4b", &[]);
+        execute(&mut conn_a, "", 0);
+        send(
+            &mut conn_a,
+            b'Q',
+            b"DELETE FROM public.wire_copy_out15_probe\0",
+        );
+        send(&mut conn_a, b'S', b"");
+
+        let msgs_4b = read_until_ready(&mut conn_a);
+        assert_eq!(
+            msgs_4b.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'1', b'2', b'E', b'Z'],
+            "{proto_label}/4b: failing COPY OUT must not emit H and must discard rest until Sync"
+        );
+        assert_eq!(error_field(&msgs_4b[2].1, b'C'), Some("42P01"));
+        assert_eq!(msgs_4b[3].1, b"I");
+        send(&mut conn_a, b'D', b"Sdropped_4b\0");
+        send(&mut conn_a, b'S', b"");
+        let unk_4b = read_until_ready(&mut conn_a);
+        assert_eq!(error_field(&unk_4b[0].1, b'C'), Some("26000"));
+        assert_eq!(unk_4b[1].1, b"I");
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/4b_after"));
+
+        // 4c. Two pipelined Sync segments sent back-to-back without waiting:
+        //     Segment 1 fails (42P01) + discards INSERT; Segment 2 immediately succeeds!
+        parse(
+            &mut conn_a,
+            "",
+            "COPY (SELECT id FROM public.no_such_copy15_tbl) TO STDOUT",
+            &[],
+        );
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        parse(
+            &mut conn_a,
+            "",
+            "INSERT INTO public.wire_copy_out15_probe VALUES (81, 'drop_4c')",
+            &[],
+        );
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'S', b""); // End Segment 1
+        parse(
+            &mut conn_a,
+            "",
+            "COPY (SELECT id FROM public.wire_copy_out15_probe WHERE id = 1) TO STDOUT",
+            &[],
+        );
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'S', b""); // End Segment 2
+
+        let seg1 = read_until_ready(&mut conn_a);
+        assert_eq!(
+            seg1.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'1', b'2', b'E', b'Z'],
+            "{proto_label}/4c_seg1"
+        );
+        assert_eq!(error_field(&seg1[2].1, b'C'), Some("42P01"));
+        assert_eq!(seg1[3].1, b"I");
+
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        let (seg2_frames, seg2_cnt) =
+            read_copy_out_execute(&mut conn_a, 1, &format!("{proto_label}/4c_seg2"));
+        assert_eq!(seg2_cnt, 1);
+        assert_eq!(seg2_frames, vec![b"1\n".to_vec()]);
+        assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/4c_after"));
+
+        send(&mut conn_a, b'C', b"Simp_upd\0");
+        send(&mut conn_a, b'C', b"Simp_co\0");
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'3', vec![]), (b'3', vec![]), (b'Z', b"I".to_vec())]
+        );
+
+        // =====================================================================
+        // 5. Explicit Transaction (T): COMMIT visibility, ROLLBACK, and E recovery
+        //    including pre-bound COPY OUT portal 25P02 gate.
+        // =====================================================================
+        // 5a. BEGIN -> UPDATE -> Extended COPY OUT -> Sync(T) -> B still S0 -> COMMIT -> B sees new.
+        query_ok(&mut conn_a, "BEGIN", b'T');
+        query_ok(
+            &mut conn_a,
+            "UPDATE public.wire_copy_out15_probe SET v = 'tx_committed' WHERE id = 2",
+            b'T',
+        );
+        parse(&mut conn_a, "tx_co", query_copy_sql, &[]);
+        bind(&mut conn_a, "tx_p", "tx_co", &[]);
+        execute(&mut conn_a, "tx_p", 0);
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        let (tx_ok_frames, tx_ok_cnt) =
+            read_copy_out_execute(&mut conn_a, 2, &format!("{proto_label}/5a_tx_commit"));
+        assert_eq!(tx_ok_cnt, 5);
+        assert_eq!(tx_ok_frames[1], b"2\ttx_committed\n".to_vec());
+        assert_eq!(
+            read(&mut conn_a),
+            (b'Z', b"T".to_vec()),
+            "{proto_label}/5a: Sync inside explicit tx must stay T"
+        );
+        assert_eq!(
+            decode_text_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, v FROM public.wire_copy_out15_probe ORDER BY id",
+                b'I',
+            )),
+            expected_s0(),
+            "{proto_label}/5a: B must still see S0 before COMMIT"
+        );
+        query_ok(&mut conn_a, "COMMIT", b'I');
+        assert_eq!(
+            decode_text_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, v FROM public.wire_copy_out15_probe WHERE id = 2",
+                b'I',
+            )),
+            vec![vec![
+                Some("2".to_owned()),
+                Some("tx_committed".to_owned())
+            ]],
+            "{proto_label}/5a: B sees updated row after COMMIT"
+        );
+        query_ok(
+            &mut conn_a,
+            "UPDATE public.wire_copy_out15_probe SET v = '' WHERE id = 2",
+            b'I',
+        );
+
+        // 5b. BEGIN -> UPDATE -> Extended COPY OUT -> Sync(T) -> ROLLBACK -> S0.
+        query_ok(&mut conn_a, "BEGIN", b'T');
+        query_ok(
+            &mut conn_a,
+            "UPDATE public.wire_copy_out15_probe SET v = 'tx_rolled_back' WHERE id = 2",
+            b'T',
+        );
+        bind(&mut conn_a, "tx_rb_p", "tx_co", &[]);
+        execute(&mut conn_a, "tx_rb_p", 0);
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        let (tx_rb_frames, tx_rb_cnt) =
+            read_copy_out_execute(&mut conn_a, 2, &format!("{proto_label}/5b_tx_rollback"));
+        assert_eq!(tx_rb_cnt, 5);
+        assert_eq!(tx_rb_frames[1], b"2\ttx_rolled_back\n".to_vec());
+        assert_eq!(read(&mut conn_a), (b'Z', b"T".to_vec()));
+        query_ok(&mut conn_a, "ROLLBACK", b'I');
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/5b_after"));
+
+        // 5c. BEGIN -> UPDATE -> pre-bind p_prebound -> failing COPY OUT (42P01) + pipelined
+        //     INSERT -> Sync -> Z(E) -> Execute(p_prebound) rejects 25P02 pre-H ->
+        //     Parse COPY OUT rejects 25P02 -> ROLLBACK -> Z(I) -> fresh COPY OUT succeeds.
+        query_ok(&mut conn_a, "BEGIN", b'T');
+        query_ok(
+            &mut conn_a,
+            "UPDATE public.wire_copy_out15_probe SET v = 'tx_aborted' WHERE id = 2",
+            b'T',
+        );
+        bind(&mut conn_a, "p_prebound", "tx_co", &[]);
+        parse(
+            &mut conn_a,
+            "",
+            "COPY public.no_such_copy15_tbl TO STDOUT",
+            &[],
+        );
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        parse(
+            &mut conn_a,
+            "dropped_tx_err",
+            "INSERT INTO public.wire_copy_out15_probe VALUES (82, 'drop_5c')",
+            &[],
+        );
+        bind(&mut conn_a, "", "dropped_tx_err", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'S', b"");
+
+        let tx_err_msgs = read_until_ready(&mut conn_a);
+        assert_eq!(
+            tx_err_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'2', b'1', b'2', b'E', b'Z'],
+            "{proto_label}/5c: failing COPY OUT in T"
+        );
+        assert_eq!(error_field(&tx_err_msgs[3].1, b'C'), Some("42P01"));
+        assert_eq!(tx_err_msgs[4].1, b"E");
+
+        // Pre-bound COPY OUT portal in aborted tx E must fail with 25P02 WITHOUT H.
+        execute(&mut conn_a, "p_prebound", 0);
+        send(&mut conn_a, b'S', b"");
+        let prebound_err = read_until_ready(&mut conn_a);
+        assert_eq!(
+            prebound_err.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{proto_label}/5c: prebound COPY OUT portal in E must reject without H"
+        );
+        assert_eq!(error_field(&prebound_err[0].1, b'C'), Some("25P02"));
+        assert_eq!(prebound_err[1].1, b"E");
+
+        // Parse COPY OUT in aborted tx E must fail with 25P02.
+        parse(&mut conn_a, "", table_copy_sql, &[]);
+        send(&mut conn_a, b'S', b"");
+        let parse_aborted = read_until_ready(&mut conn_a);
+        assert_eq!(
+            parse_aborted.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z']
+        );
+        assert_eq!(error_field(&parse_aborted[0].1, b'C'), Some("25P02"));
+        assert_eq!(parse_aborted[1].1, b"E");
+
+        // ROLLBACK restores I and rolls back prior UPDATE.
+        query_ok(&mut conn_a, "ROLLBACK", b'I');
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/5c_after"));
+
+        // Named statement tx_co survives ROLLBACK and succeeds cleanly on fresh Bind/Execute!
+        bind(&mut conn_a, "tx_rec_p", "tx_co", &[]);
+        execute(&mut conn_a, "tx_rec_p", 0);
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        let (rec_frames, rec_cnt) =
+            read_copy_out_execute(&mut conn_a, 2, &format!("{proto_label}/5c_recovered"));
+        assert_eq!(rec_cnt, 5);
+        assert_eq!(rec_frames, expected_s0_frames());
+        assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+        // =====================================================================
+        // 6. Parse / Bind / Execute Rejection Boundaries & Object Lifecycle
+        // =====================================================================
+        for (case_name, bad_sql, oids, expected_state) in [
+            (
+                "parse_text_header_unopened",
+                "COPY public.wire_copy_out15_probe TO STDOUT WITH (FORMAT text, HEADER true)",
+                &[][..],
+                "0A000",
+            ),
+            (
+                "parse_file_unopened",
+                "COPY public.wire_copy_out15_probe TO '/tmp/pg_copy_15_wire_forbidden.txt'",
+                &[][..],
+                "0A000",
+            ),
+            (
+                "parse_program_unopened",
+                "COPY public.wire_copy_out15_probe TO PROGRAM 'cat'",
+                &[][..],
+                "0A000",
+            ),
+            (
+                "parse_dml_returning",
+                "COPY (INSERT INTO public.wire_copy_out15_probe VALUES (99, 'x') RETURNING id) TO STDOUT",
+                &[][..],
+                "0A000",
+            ),
+            (
+                "parse_query_param_marker",
+                "COPY (SELECT $1) TO STDOUT",
+                &[][..],
+                "42P02",
+            ),
+            (
+                "parse_extraneous_param_oid",
+                table_copy_sql,
+                &[23u32][..],
+                "08P01",
+            ),
+            (
+                "parse_where_input_only",
+                "COPY public.wire_copy_out15_probe TO STDOUT WHERE id > 1",
+                &[][..],
+                "0A000",
+            ),
+            (
+                "parse_invalid_encoding",
+                "COPY public.wire_copy_out15_probe TO STDOUT WITH (ENCODING 'NO_SUCH_ENC')",
+                &[][..],
+                "22023",
+            ),
+            (
+                "parse_query_syntax_err",
+                "COPY (SELECT FROM) TO STDOUT",
+                &[][..],
+                "42601",
+            ),
+        ] {
+            parse(&mut conn_a, "", bad_sql, oids);
+            parse(
+                &mut conn_a,
+                "drop_parse_case",
+                "INSERT INTO public.wire_copy_out15_probe VALUES (83, 'drop_parse')",
+                &[],
+            );
+            bind(&mut conn_a, "", "drop_parse_case", &[]);
+            execute(&mut conn_a, "", 0);
+            send(&mut conn_a, b'S', b"");
+            let resp = read_until_ready(&mut conn_a);
+            assert_eq!(
+                resp.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/6/{case_name}: must reject at Parse and discard until Sync"
+            );
+            assert_eq!(
+                error_field(&resp[0].1, b'C'),
+                Some(expected_state),
+                "{proto_label}/6/{case_name}: SQLSTATE mismatch"
+            );
+            assert_eq!(resp[1].1, b"I");
+        }
+
+        // Bind rejection: invalid result format code [2] rejects 08P01 without BindComplete.
+        bind_with_result_formats(&mut conn_a, "bad_rf", "tx_co", &[2]);
+        send(&mut conn_a, b'S', b"");
+        let bad_rf = read_until_ready(&mut conn_a);
+        assert_eq!(
+            bad_rf.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{proto_label}/6/bind_invalid_result_format"
+        );
+        assert_eq!(error_field(&bad_rf[0].1, b'C'), Some("08P01"));
+        assert_eq!(bad_rf[1].1, b"I");
+
+        // Bind rejection: supplying parameters to COPY OUT rejects 08P01.
+        bind(&mut conn_a, "bad_param", "tx_co", &[Some("1")]);
+        send(&mut conn_a, b'S', b"");
+        let bad_param = read_until_ready(&mut conn_a);
+        assert_eq!(
+            bad_param.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{proto_label}/6/bind_unexpected_param"
+        );
+        assert_eq!(error_field(&bad_param[0].1, b'C'), Some("08P01"));
+        assert_eq!(bad_param[1].1, b"I");
+
+        // Execute rejection: negative maxRows (-1i32 as u32) rejects 08P01 without H.
+        bind(&mut conn_a, "neg_lim_p", "tx_co", &[]);
+        execute(&mut conn_a, "neg_lim_p", u32::MAX);
+        send(&mut conn_a, b'S', b"");
+        let neg_lim = read_until_ready(&mut conn_a);
+        assert_eq!(
+            neg_lim.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'2', b'E', b'Z'],
+            "{proto_label}/6/exec_negative_maxrows"
+        );
+        assert_eq!(error_field(&neg_lim[1].1, b'C'), Some("08P01"));
+        assert_eq!(neg_lim[2].1, b"I");
+
+        // Execute rejection: missing column (42703) pre-H.
+        parse(
+            &mut conn_a,
+            "",
+            "COPY public.wire_copy_out15_probe (id, no_such_col) TO STDOUT",
+            &[],
+        );
+        bind(&mut conn_a, "", "", &[]);
+        execute(&mut conn_a, "", 0);
+        send(&mut conn_a, b'S', b"");
+        let bad_col = read_until_ready(&mut conn_a);
+        assert_eq!(
+            bad_col.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'1', b'2', b'E', b'Z'],
+            "{proto_label}/6/exec_missing_column"
+        );
+        assert_eq!(error_field(&bad_col[2].1, b'C'), Some("42703"));
+        assert_eq!(bad_col[3].1, b"I");
+
+        // Simple Query Q clears unnamed COPY statement/portal, preserves named tx_co.
+        parse(&mut conn_a, "", table_copy_sql, &[]);
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'1', vec![]), (b'Z', b"I".to_vec())]
+        );
+        query_ok(&mut conn_a, "SELECT 1", b'I');
+        send(&mut conn_a, b'D', b"S\0");
+        send(&mut conn_a, b'S', b"");
+        let cleared_unnamed = read_until_ready(&mut conn_a);
+        assert_eq!(error_field(&cleared_unnamed[0].1, b'C'), Some("26000"));
+        assert_eq!(cleared_unnamed[1].1, b"I");
+
+        // Named tx_co still exists after Q and closes cleanly; closing absent name is idempotent.
+        send(&mut conn_a, b'D', b"Stx_co\0");
+        send(&mut conn_a, b'C', b"Stx_co\0");
+        send(&mut conn_a, b'C', b"Snonexistent_copy_stmt\0");
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![
+                (b't', 0i16.to_be_bytes().to_vec()),
+                (b'n', vec![]),
+                (b'3', vec![]),
+                (b'3', vec![]),
+                (b'Z', b"I".to_vec()),
+            ],
+            "{proto_label}/6/named_persists_and_close_idempotent"
+        );
+
+        assert_s0(&mut conn_a, &mut conn_b, &format!("{proto_label}/6_after"));
+
+        close_pg(conn_a);
+        close_pg(conn_b);
+    }
+
+    // Drop fixture tables outside transaction and confirm resource counts return to (0, 0, 0).
+    {
+        let mut cleanup = connect_pg(196610);
+        query_ok(
+            &mut cleanup,
+            "DROP TABLE public.wire_copy_out15_probe",
+            b'I',
+        );
+        query_ok(
+            &mut cleanup,
+            "DROP TABLE public.wire_copy_out15_empty",
+            b'I',
+        );
+        close_pg(cleanup);
+    }
+
+    service.0.close();
+    assert_eq!(service.0.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg_lifecycle_05() {
+    use crate::pg_client_integration_test::{
+        mysql_handshake, mysql_packet, mysql_query, start_client_server,
+    };
+    use crate::runtime::{
+        SharedExecBarrierEvent, SharedExecBarrierGuard, SharedExecBarrierStage,
+        install_shared_exec_barrier,
+    };
+    use astersql_parser_ast::SqlDialect;
+    use std::io::{BufRead, BufReader};
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc::{Receiver, SyncSender};
+    use std::time::Instant;
+
+    const TABLE: &str = "pg_lifecycle_05_l";
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = start_client_server(domain.clone(), Some(0));
+    struct CloseServer<'a>(&'a crate::server::Server);
+    impl Drop for CloseServer<'_> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _close = CloseServer(&server);
+    let pg_addr = server.postgres_listener_addr().unwrap();
+    let mysql_addr = server.listener_addr().unwrap();
+    let service = server.postgres_service_for_test();
+
+    let db = format!(
+        "pg_lifecycle_05_db_{}_{}",
+        std::process::id(),
+        pg_addr.port()
+    );
+    native.execute(&format!("CREATE DATABASE {db}")).unwrap();
+    native
+        .execute(&format!(
+            "CREATE TABLE {db}.{TABLE} (id INT PRIMARY KEY, v INT, note VARCHAR(32))"
+        ))
+        .unwrap();
+    native
+        .execute(&format!(
+            "INSERT INTO {db}.{TABLE} (id, v, note) VALUES (1, 10, 'alpha'), (2, 20, NULL)"
+        ))
+        .unwrap();
+
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let cleanup = Cleanup(|| {
+        server.close();
+        let drop_db = native.execute(&format!("DROP DATABASE IF EXISTS {db}"));
+        if !std::thread::panicking() {
+            drop_db.unwrap();
+            assert_eq!(
+                service.resource_counts(),
+                (0, 0, 0),
+                "pg_lifecycle_05: PG resources did not return to zero after server.close()"
+            );
+            assert!(
+                TcpStream::connect_timeout(&pg_addr, Duration::from_secs(1)).is_err(),
+                "pg_lifecycle_05: PG listener remained open after shutdown"
+            );
+            assert!(
+                TcpStream::connect_timeout(&mysql_addr, Duration::from_secs(1)).is_err(),
+                "pg_lifecycle_05: MySQL listener remained open after shutdown"
+            );
+        }
+    });
+
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+
+    // Persistent same-Server MySQL observer reading fixed PK row and full table
+    // before, during every prepared Execute barrier, in aborted E state, after
+    // Sync, and after ROLLBACK recovery.
+    let mut mysql = TcpStream::connect(mysql_addr).unwrap();
+    mysql
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    mysql
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    mysql_handshake(&mut mysql);
+
+    let pk_sql = format!("SELECT id, v, note FROM {db}.{TABLE} WHERE id = 1");
+    let full_sql = format!("SELECT id, v, note FROM {db}.{TABLE} ORDER BY id");
+    let assert_mysql_initial = |socket: &mut TcpStream, phase: &str| {
+        assert_eq!(
+            mysql_query(socket, &pk_sql),
+            vec![vec![
+                Some(b"1".to_vec()),
+                Some(b"10".to_vec()),
+                Some(b"alpha".to_vec()),
+            ]],
+            "pg_lifecycle_05 ({phase}): same-Server MySQL fixed PK readback mismatch"
+        );
+        assert_eq!(
+            mysql_query(socket, &full_sql),
+            vec![
+                vec![
+                    Some(b"1".to_vec()),
+                    Some(b"10".to_vec()),
+                    Some(b"alpha".to_vec()),
+                ],
+                vec![Some(b"2".to_vec()), Some(b"20".to_vec()), None],
+            ],
+            "pg_lifecycle_05 ({phase}): same-Server MySQL full readback mismatch"
+        );
+    };
+    assert_mysql_initial(&mut mysql, "baseline");
+
+    let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata")
+        .join("pg_lifecycle_05.py");
+    assert!(
+        script_path.is_file(),
+        "missing pg_lifecycle_05 script: {}",
+        script_path.display()
+    );
+
+    struct ActiveBarrier {
+        _guard: SharedExecBarrierGuard,
+        entered_rx: Receiver<SharedExecBarrierEvent>,
+        release_tx: SyncSender<()>,
+    }
+    impl Drop for ActiveBarrier {
+        fn drop(&mut self) {
+            let _ = self.release_tx.try_send(());
+        }
+    }
+
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.0 {
+                drop(child.stdin.take());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let mut child = ChildGuard(Some(
+        Command::new("python3")
+            .args(["-E"])
+            .arg(&script_path)
+            .arg(pg_addr.port().to_string())
+            .arg(&db)
+            .arg(TABLE)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Python 3 is required to run pg_lifecycle_05.py"),
+    ));
+    let stdout_pipe = child.0.as_mut().unwrap().stdout.take().unwrap();
+    let stderr_pipe = child.0.as_mut().unwrap().stderr.take().unwrap();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let mut reader = stderr_pipe;
+        let _ = reader.read_to_string(&mut buf);
+        buf
+    });
+
+    let wait_pg_idle = |label: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if service.resource_counts() == (0, 0, 0) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!(
+            "pg_lifecycle_05 ({label}): PG resources did not return to (0, 0, 0): {:?}",
+            service.resource_counts()
+        );
+    };
+
+    // Declared after `child` so `active_barrier` drops first on early panic,
+    // releasing any paused session worker before waiting on child/server exit.
+    let mut active_barrier: Option<ActiveBarrier> = None;
+    let mut last_exec_generation: u64 = 0;
+    let mut last_pg_generation: u64 = 0;
+    let mut summary_json: Option<serde_json::Value> = None;
+    let mut stdout_lines: Vec<String> = Vec::new();
+
+    for line_res in BufReader::new(stdout_pipe).lines() {
+        let line = line_res.unwrap();
+        stdout_lines.push(line.clone());
+        if let Some(payload) = line.strip_prefix("PG_LIFECYCLE_05_SUMMARY ") {
+            summary_json = Some(serde_json::from_str(payload).unwrap());
+            continue;
+        }
+        if let Some(cp) = line.strip_prefix("PG_LIFECYCLE_05_CP ") {
+            let parts: Vec<&str> = cp.split_whitespace().collect();
+            match parts.as_slice() {
+                ["arm_normal", label, pid_a, pid_b] => {
+                    let pid_a: u32 = pid_a.parse().unwrap();
+                    let pid_b: u32 = pid_b.parse().unwrap();
+                    assert_mysql_initial(&mut mysql, &format!("{label}:before_normal_barrier"));
+                    assert!(!service.executing_for_test(pid_a));
+                    assert!(!service.executing_for_test(pid_b));
+                    assert_eq!(service.resource_counts().0, 2);
+                    let (guard, entered_rx, release_tx) = install_shared_exec_barrier(
+                        Some(SqlDialect::PostgreSQL),
+                        Some(pid_a),
+                        Some("prepared:"),
+                        SharedExecBarrierStage::ActiveInExecution,
+                        true,
+                    );
+                    active_barrier = Some(ActiveBarrier {
+                        _guard: guard,
+                        entered_rx,
+                        release_tx,
+                    });
+                }
+                ["wait_normal", label, pid_a, pid_b] => {
+                    let pid_a: u32 = pid_a.parse().unwrap();
+                    let pid_b: u32 = pid_b.parse().unwrap();
+                    let event = active_barrier
+                        .as_ref()
+                        .expect("normal barrier must be armed")
+                        .entered_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap_or_else(|e| {
+                            panic!("pg_lifecycle_05 ({label}): normal barrier not hit: {e}")
+                        });
+                    assert!(event.connection_id > 0);
+                    assert_eq!(event.dialect, SqlDialect::PostgreSQL);
+                    assert_eq!(event.backend_pid, Some(pid_a));
+                    assert_eq!(event.stage, SharedExecBarrierStage::ActiveInExecution);
+                    assert!(
+                        event.statement.starts_with("prepared:"),
+                        "pg_lifecycle_05 ({label}): expected prepared execution tag, got {}",
+                        event.statement
+                    );
+                    assert!(
+                        event.generation > last_exec_generation,
+                        "pg_lifecycle_05 ({label}): expected advancing exec generation ({} > {last_exec_generation})",
+                        event.generation
+                    );
+                    assert!(
+                        service.executing_for_test(pid_a),
+                        "pg_lifecycle_05 ({label}): PgService must mark pid_a active at barrier"
+                    );
+                    assert!(!service.executing_for_test(pid_b));
+                    let pg_gen = service.execution_generation_for_test(pid_a).unwrap();
+                    assert!(
+                        pg_gen > last_pg_generation,
+                        "pg_lifecycle_05 ({label}): expected advancing PgService generation ({pg_gen} > {last_pg_generation})"
+                    );
+                    last_exec_generation = event.generation;
+                    last_pg_generation = pg_gen;
+                    assert_mysql_initial(&mut mysql, &format!("{label}:during_normal_barrier"));
+                }
+                ["release_normal", _label, _pid_a] => {
+                    drop(active_barrier.take());
+                }
+                ["arm_cancel", label, pid_a, pid_b]
+                | ["arm_wire_cancel", label, pid_a, pid_b] => {
+                    let pid_a: u32 = pid_a.parse().unwrap();
+                    let pid_b: u32 = pid_b.parse().unwrap();
+                    assert_mysql_initial(&mut mysql, &format!("{label}:before_cancel_barrier"));
+                    assert!(
+                        !service.executing_for_test(pid_a),
+                        "pg_lifecycle_05 ({label}): pid_a must be idle before cancel round"
+                    );
+                    assert!(!service.executing_for_test(pid_b));
+                    assert_eq!(service.resource_counts().0, 2);
+                    let (guard, entered_rx, release_tx) = install_shared_exec_barrier(
+                        Some(SqlDialect::PostgreSQL),
+                        Some(pid_a),
+                        Some("prepared:"),
+                        SharedExecBarrierStage::ActiveInExecution,
+                        true,
+                    );
+                    active_barrier = Some(ActiveBarrier {
+                        _guard: guard,
+                        entered_rx,
+                        release_tx,
+                    });
+                }
+                ["wait_cancel", label, pid_a, pid_b]
+                | ["wait_wire_cancel", label, pid_a, pid_b] => {
+                    let pid_a: u32 = pid_a.parse().unwrap();
+                    let pid_b: u32 = pid_b.parse().unwrap();
+                    let event = active_barrier
+                        .as_ref()
+                        .expect("cancel barrier must be armed")
+                        .entered_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap_or_else(|e| {
+                            panic!("pg_lifecycle_05 ({label}): cancel barrier not hit: {e}")
+                        });
+                    assert!(event.connection_id > 0);
+                    assert_eq!(event.dialect, SqlDialect::PostgreSQL);
+                    assert_eq!(event.backend_pid, Some(pid_a));
+                    assert_eq!(event.stage, SharedExecBarrierStage::ActiveInExecution);
+                    assert!(
+                        event.statement.starts_with("prepared:"),
+                        "pg_lifecycle_05 ({label}): expected prepared execution tag, got {}",
+                        event.statement
+                    );
+                    assert!(
+                        event.generation > last_exec_generation,
+                        "pg_lifecycle_05 ({label}): expected strictly newer execution generation ({} > {last_exec_generation})",
+                        event.generation
+                    );
+                    assert!(
+                        service.executing_for_test(pid_a),
+                        "pg_lifecycle_05 ({label}): pid_a must be active at cancel barrier"
+                    );
+                    assert!(!service.executing_for_test(pid_b));
+                    let pg_gen = service.execution_generation_for_test(pid_a).unwrap();
+                    assert!(
+                        pg_gen > last_pg_generation,
+                        "pg_lifecycle_05 ({label}): expected advancing PgService generation ({pg_gen} > {last_pg_generation})"
+                    );
+                    last_exec_generation = event.generation;
+                    last_pg_generation = pg_gen;
+                    assert_mysql_initial(&mut mysql, &format!("{label}:during_cancel_barrier"));
+                }
+                ["after_cancel", label, pid_a, pid_b]
+                | ["after_wire_cancel", label, pid_a, pid_b] => {
+                    let pid_a: u32 = pid_a.parse().unwrap();
+                    let pid_b: u32 = pid_b.parse().unwrap();
+                    // Barrier was already woken directly by real CancelRequest -> SQLKiller.
+                    drop(active_barrier.take());
+                    assert!(
+                        !service.executing_for_test(pid_a),
+                        "pg_lifecycle_05 ({label}): pid_a must leave active state after cancel"
+                    );
+                    assert!(!service.executing_for_test(pid_b));
+                    // Queued Execute messages discarded before Sync must not have
+                    // entered with_query or advanced PgService's execution generation.
+                    assert_eq!(
+                        service.execution_generation_for_test(pid_a),
+                        Some(last_pg_generation),
+                        "pg_lifecycle_05 ({label}): discarded queued Execute must not advance execution generation"
+                    );
+                    assert_mysql_initial(&mut mysql, &format!("{label}:after_cancel"));
+                }
+                ["after_rollback", label, pid_a, pid_b]
+                | ["after_wire_rollback", label, pid_a, pid_b] => {
+                    let pid_a: u32 = pid_a.parse().unwrap();
+                    let pid_b: u32 = pid_b.parse().unwrap();
+                    assert!(!service.executing_for_test(pid_a));
+                    assert!(!service.executing_for_test(pid_b));
+                    assert_mysql_initial(&mut mysql, &format!("{label}:after_rollback"));
+                }
+                ["after_proto_close", label] => {
+                    wait_pg_idle(&format!("after_proto_close_{label}"));
+                    last_exec_generation = 0;
+                    last_pg_generation = 0;
+                    assert_mysql_initial(&mut mysql, &format!("{label}:after_proto_close"));
+                }
+                other => panic!("pg_lifecycle_05: unexpected checkpoint: {other:?}"),
+            }
+            let stdin = child.0.as_mut().unwrap().stdin.as_mut().unwrap();
+            stdin.write_all(b"continue\n").unwrap();
+            stdin.flush().unwrap();
+        }
+    }
+
+    drop(active_barrier);
+    let exit_status = child.0.take().unwrap().wait().unwrap();
+    let stderr_text = stderr_thread.join().unwrap_or_default();
+    let stdout_text = stdout_lines.join("\n");
+    println!("{stdout_text}");
+    assert!(
+        exit_status.success(),
+        "pg_lifecycle_05.py failed with status {:?}:\nstdout:\n{stdout_text}\nstderr:\n{stderr_text}",
+        exit_status.code()
+    );
+
+    let summary = summary_json.expect("pg_lifecycle_05.py must emit PG_LIFECYCLE_05_SUMMARY");
+    assert!(
+        summary["libpq_version"].as_u64().unwrap_or(0) >= 180_000,
+        "libpq 18+ required: {summary}"
+    );
+    assert_eq!(
+        summary["cases"].as_u64(),
+        Some(8),
+        "expected 8 lifecycle_05 sub-scenarios: {summary}"
+    );
+    assert_eq!(
+        summary["unique_cases"].as_u64(),
+        Some(8),
+        "expected 8 unique lifecycle_05 sub-scenarios: {summary}"
+    );
+
+    wait_pg_idle("final_after_clients");
+    assert_mysql_initial(&mut mysql, "final_after_pg");
+    mysql_packet(&mut mysql, 0, &[0x01]); // COM_QUIT
+    drop(mysql);
+    drop(cleanup);
+}
+
+#[test]
+fn pg_lifecycle_15() {
+    use crate::pg_client_integration_test::{
+        mysql_handshake, mysql_packet, mysql_query, start_client_server,
+    };
+    use crate::pg_conn::PgLifecycleResourceSnapshot;
+    use crate::pg_protocol::{PROTOCOL_VERSION, PROTOCOL_VERSION_30};
+    use aws_lc_rs::digest;
+    use std::time::Instant;
+
+    const ROWS_TABLE: &str = "pg_lifecycle_15_rows";
+    const EMPTY_TABLE: &str = "pg_lifecycle_15_empty";
+    const EFFECTS_TABLE: &str = "pg_lifecycle_15_effects";
+    const TOTAL_ROWS: i32 = 240;
+    const IO_TIMEOUT: Duration = Duration::from_secs(15);
+    const CONVERGENCE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    struct FixtureRow {
+        id: i32,
+        n: Option<i32>,
+        big: Option<i64>,
+        body: Option<String>,
+        tag: Option<String>,
+    }
+
+    impl FixtureRow {
+        fn text_cells(&self) -> Vec<Option<Vec<u8>>> {
+            vec![
+                Some(self.id.to_string().into_bytes()),
+                self.n.map(|v| v.to_string().into_bytes()),
+                self.big.map(|v| v.to_string().into_bytes()),
+                self.body.as_ref().map(|s| s.as_bytes().to_vec()),
+                self.tag.as_ref().map(|s| s.as_bytes().to_vec()),
+            ]
+        }
+
+        fn formatted_cells(&self, fmts: [i16; 5]) -> Vec<Option<Vec<u8>>> {
+            vec![
+                Some(if fmts[0] == 1 {
+                    self.id.to_be_bytes().to_vec()
+                } else {
+                    self.id.to_string().into_bytes()
+                }),
+                self.n.map(|v| {
+                    if fmts[1] == 1 {
+                        v.to_be_bytes().to_vec()
+                    } else {
+                        v.to_string().into_bytes()
+                    }
+                }),
+                self.big.map(|v| {
+                    if fmts[2] == 1 {
+                        v.to_be_bytes().to_vec()
+                    } else {
+                        v.to_string().into_bytes()
+                    }
+                }),
+                self.body.as_ref().map(|s| s.as_bytes().to_vec()),
+                self.tag.as_ref().map(|s| s.as_bytes().to_vec()),
+            ]
+        }
+
+        fn payload_bytes(&self) -> usize {
+            self.text_cells()
+                .iter()
+                .map(|cell| cell.as_ref().map_or(0, Vec::len))
+                .sum()
+        }
+    }
+
+    fn canonical_rows_digest(rows: &[Vec<Option<Vec<u8>>>]) -> [u8; 32] {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(rows.len() as u64).to_be_bytes());
+        for row in rows {
+            buf.extend_from_slice(&(row.len() as u32).to_be_bytes());
+            for cell in row {
+                match cell {
+                    None => buf.push(0u8),
+                    Some(bytes) => {
+                        buf.push(1u8);
+                        buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                        buf.extend_from_slice(bytes);
+                    }
+                }
+            }
+        }
+        let out = digest::digest(&digest::SHA256, &buf);
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(out.as_ref());
+        arr
+    }
+
+    fn decode_row_to_canonical(
+        raw_cells: &[Option<Vec<u8>>],
+        fmts: [i16; 5],
+    ) -> Vec<Option<Vec<u8>>> {
+        assert_eq!(raw_cells.len(), 5, "expected 5 columns in DataRow");
+        raw_cells
+            .iter()
+            .enumerate()
+            .map(|(idx, cell)| match cell {
+                None => None,
+                Some(bytes) => {
+                    if fmts[idx] == 0 {
+                        Some(bytes.clone())
+                    } else {
+                        match idx {
+                            0 | 1 => {
+                                assert_eq!(
+                                    bytes.len(),
+                                    4,
+                                    "binary int4 column {idx} must be 4 bytes"
+                                );
+                                let val = i32::from_be_bytes(bytes[..4].try_into().unwrap());
+                                Some(val.to_string().into_bytes())
+                            }
+                            2 => {
+                                assert_eq!(
+                                    bytes.len(),
+                                    8,
+                                    "binary int8 column {idx} must be 8 bytes"
+                                );
+                                let val = i64::from_be_bytes(bytes[..8].try_into().unwrap());
+                                Some(val.to_string().into_bytes())
+                            }
+                            3 | 4 => Some(bytes.clone()),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+            })
+            .collect()
+    }
+
+    fn expected_row_desc(table_oid: u32, fmts: [i16; 5]) -> Vec<Pg16Field> {
+        vec![
+            Pg16Field {
+                name: "id".to_owned(),
+                table_oid,
+                attnum: 1,
+                type_oid: 23,
+                typlen: 4,
+                typmod: -1,
+                format: fmts[0],
+            },
+            Pg16Field {
+                name: "n".to_owned(),
+                table_oid,
+                attnum: 2,
+                type_oid: 23,
+                typlen: 4,
+                typmod: -1,
+                format: fmts[1],
+            },
+            Pg16Field {
+                name: "big".to_owned(),
+                table_oid,
+                attnum: 3,
+                type_oid: 20,
+                typlen: 8,
+                typmod: -1,
+                format: fmts[2],
+            },
+            Pg16Field {
+                name: "body".to_owned(),
+                table_oid,
+                attnum: 4,
+                type_oid: 25,
+                typlen: -1,
+                typmod: -1,
+                format: fmts[3],
+            },
+            Pg16Field {
+                name: "tag".to_owned(),
+                table_oid,
+                attnum: 5,
+                type_oid: 1043,
+                typlen: -1,
+                typmod: 68,
+                format: fmts[4],
+            },
+        ]
+    }
+
+    fn connect_db(
+        addr: std::net::SocketAddr,
+        version: u32,
+        db: &str,
+    ) -> (TcpStream, u32, Vec<u8>) {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        socket.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+        let body = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0",
+            db.as_bytes(),
+            b"\0\0",
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let startup = pg16_until_ready(&mut socket);
+        assert!(
+            !startup.iter().any(|m| m.0 == b'E'),
+            "pg_lifecycle_15: startup failed for version {version:#x}: {startup:?}"
+        );
+        assert_eq!(startup.last(), Some(&(b'Z', vec![b'I'])));
+        let key = startup
+            .iter()
+            .find(|m| m.0 == b'K')
+            .expect("missing BackendKeyData")
+            .1
+            .clone();
+        let expected_secret_len = if version == PROTOCOL_VERSION_30 { 4 } else { 32 };
+        assert_eq!(key.len(), 4 + expected_secret_len);
+        let pid = u32::from_be_bytes(key[..4].try_into().unwrap());
+        (socket, pid, key)
+    }
+
+    fn read_execute_page(
+        socket: &mut TcpStream,
+        label: &str,
+    ) -> (Vec<Vec<Option<Vec<u8>>>>, u8, Vec<u8>) {
+        let mut rows = Vec::new();
+        loop {
+            let (tag, body) = read(socket);
+            match tag {
+                b'D' => rows.push(pg16_parse_data_row(&body)),
+                b's' => {
+                    assert!(
+                        body.is_empty(),
+                        "pg_lifecycle_15 ({label}): PortalSuspended must have empty body"
+                    );
+                    return (rows, b's', body);
+                }
+                b'C' => return (rows, b'C', body),
+                other => panic!(
+                    "pg_lifecycle_15 ({label}): unexpected frame `{}` ({other:#x}) during Execute",
+                    other as char
+                ),
+            }
+        }
+    }
+
+    fn wait_pg_converged(service: &PgService, label: &str) -> PgLifecycleResourceSnapshot {
+        let deadline = Instant::now() + CONVERGENCE_TIMEOUT;
+        loop {
+            let snap = service.lifecycle_resource_snapshot();
+            if snap.active == 0
+                && snap.sockets == 0
+                && snap.workers == 0
+                && snap.running_workers == 0
+                && snap.finished_worker_handles == 0
+                && snap.pending_join_workers == 0
+                && snap.open_contexts == 0
+                && snap.allocated_connection_ids == 0
+                && snap.objects.active_statements == 0
+                && snap.objects.active_retired_statements == 0
+                && snap.objects.active_portals == 0
+                && snap.objects.active_streaming_portals == 0
+                && snap.objects.active_statement_bytes == 0
+                && snap.objects.active_portal_cached_bytes == 0
+            {
+                return snap;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "pg_lifecycle_15 ({label}): PG resources did not converge to zero within {:?}: {snap:?}",
+                    CONVERGENCE_TIMEOUT
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // Build deterministic 240-row ordered dataset with NULLs, empty strings "",
+    // all-nullable-NULL row (id=210), integer boundary values, multi-byte UTF-8,
+    // quotes/tabs/backslashes/newlines, and multi-KB text payloads (> 230 KiB total).
+    let fixture_rows: Vec<FixtureRow> = (1..=TOTAL_ROWS)
+        .map(|id| {
+            let n = match id % 6 {
+                0 => None,
+                1 => Some(0),
+                2 => Some(-1),
+                3 => Some(i32::MIN),
+                4 => Some(i32::MAX),
+                _ => Some(id * 10 - 1000),
+            };
+            let big = match id % 6 {
+                0 => None,
+                1 => Some(0),
+                2 => Some(-1),
+                3 => Some(i64::MIN),
+                4 => Some(i64::MAX),
+                _ => Some(i64::from(id) * 1_000_000_007 - 5_000_000_000),
+            };
+            let body = match id % 7 {
+                0 => None,
+                1 => Some(String::new()),
+                2 => Some(format!("行{id}: café\t'quoted'\\line2\n😀")),
+                3 => Some(format!("row-{id:04}-small-{}", "abc123_".repeat(16))),
+                4 => Some(format!("row-{id:04}-med-{}", "0123456789abcdef".repeat(64))),
+                5 => Some(format!("row-{id:04}-wide-{}", "中Aé9".repeat(256))),
+                _ => Some(format!(
+                    "row-{id:04}-large-{}",
+                    "payload_block_XY".repeat(240)
+                )),
+            };
+            let tag = match id % 5 {
+                0 => None,
+                1 => Some(String::new()),
+                2 => Some(format!("t{id:03}")),
+                3 => Some(format!("标签-{id:03}-é")),
+                _ => Some(format!("tag_{id:03}_{}", "x".repeat(32))),
+            };
+            FixtureRow {
+                id,
+                n,
+                big,
+                body,
+                tag,
+            }
+        })
+        .collect();
+
+    // Sanity-check key boundary rows in the fixture itself.
+    assert_eq!(fixture_rows[0].body.as_deref(), Some(""));
+    assert_eq!(fixture_rows[0].tag.as_deref(), Some(""));
+    assert_eq!(fixture_rows[6].body, None);
+    let row_210 = &fixture_rows[209];
+    assert_eq!(row_210.id, 210);
+    assert!(
+        row_210.n.is_none()
+            && row_210.big.is_none()
+            && row_210.body.is_none()
+            && row_210.tag.is_none(),
+        "id=210 must be an all-nullable-NULL row"
+    );
+
+    let expected_text_rows: Vec<Vec<Option<Vec<u8>>>> =
+        fixture_rows.iter().map(FixtureRow::text_cells).collect();
+    let expected_digest = canonical_rows_digest(&expected_text_rows);
+    let empty_digest = canonical_rows_digest(&[]);
+    let expected_total_payload_bytes: usize =
+        fixture_rows.iter().map(FixtureRow::payload_bytes).sum();
+    assert!(
+        expected_total_payload_bytes > 200_000,
+        "fixture must exercise genuine multi-hundred-KB result payload, got {expected_total_payload_bytes} bytes"
+    );
+
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = start_client_server(domain.clone(), Some(0));
+    struct CloseServer<'a>(&'a crate::server::Server);
+    impl Drop for CloseServer<'_> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _close = CloseServer(&server);
+    let pg_addr = server.postgres_listener_addr().unwrap();
+    let mysql_addr = server.listener_addr().unwrap();
+    let service = server.postgres_service_for_test();
+
+    let db = format!(
+        "pg_lifecycle_15_db_{}_{}",
+        std::process::id(),
+        pg_addr.port()
+    );
+    native.execute(&format!("CREATE DATABASE {db}")).unwrap();
+
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let cleanup = Cleanup(|| {
+        server.close();
+        let drop_db = native.execute(&format!("DROP DATABASE IF EXISTS {db}"));
+        if !std::thread::panicking() {
+            drop_db.unwrap();
+            assert!(service.is_stopped_for_test());
+            assert!(server.is_shutdown());
+            let snap = service.lifecycle_resource_snapshot();
+            assert_eq!(snap.active, 0);
+            assert_eq!(snap.sockets, 0);
+            assert_eq!(snap.workers, 0);
+            assert_eq!(snap.running_workers, 0);
+            assert_eq!(snap.finished_worker_handles, 0);
+            assert_eq!(snap.pending_join_workers, 0);
+            assert_eq!(snap.completed_workers, snap.spawned_workers);
+            assert_eq!(snap.joined_workers, snap.spawned_workers);
+            assert_eq!(snap.open_contexts, 0);
+            assert_eq!(snap.allocated_connection_ids, 0);
+            assert_eq!(snap.objects.active_statements, 0);
+            assert_eq!(snap.objects.active_retired_statements, 0);
+            assert_eq!(snap.objects.active_portals, 0);
+            assert_eq!(snap.objects.active_streaming_portals, 0);
+            assert_eq!(snap.objects.active_statement_bytes, 0);
+            assert_eq!(snap.objects.active_portal_cached_bytes, 0);
+            assert!(
+                TcpStream::connect_timeout(&pg_addr, Duration::from_secs(1)).is_err(),
+                "pg_lifecycle_15: PG listener remained open after shutdown"
+            );
+            assert!(
+                TcpStream::connect_timeout(&mysql_addr, Duration::from_secs(1)).is_err(),
+                "pg_lifecycle_15: MySQL listener remained open after shutdown"
+            );
+        }
+    });
+
+    assert_eq!(service.resource_counts(), (0, 0, 0));
+
+    // Create tables via PostgreSQL dialect so physical OIDs and typmods (TEXT=25/-1,
+    // VARCHAR(64)=1043/68, INT=23/-1, BIGINT=20/-1) are native PostgreSQL metadata.
+    {
+        let (mut setup, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        pg16_exec_simple(
+            &mut setup,
+            &format!(
+                "CREATE TABLE public.{ROWS_TABLE} (id INT PRIMARY KEY, n INT, big BIGINT, body TEXT, tag VARCHAR(64))"
+            ),
+        );
+        pg16_exec_simple(
+            &mut setup,
+            &format!(
+                "CREATE TABLE public.{EMPTY_TABLE} (id INT PRIMARY KEY, n INT, big BIGINT, body TEXT, tag VARCHAR(64))"
+            ),
+        );
+        pg16_exec_simple(
+            &mut setup,
+            &format!("CREATE TABLE public.{EFFECTS_TABLE} (id INT PRIMARY KEY, v INT, note TEXT)"),
+        );
+        pg16_exec_simple(
+            &mut setup,
+            &format!(
+                "INSERT INTO public.{EFFECTS_TABLE} (id, v, note) VALUES (1, 10, 'e1'), (2, 20, ''), (3, 30, NULL)"
+            ),
+        );
+
+        // Populate 240 rows via parameterized prepared INSERT so raw UTF-8, quotes,
+        // backslashes, tabs, newlines, empty strings, NULLs, and multi-KB text load verbatim.
+        pg16_parse_raw(
+            &mut setup,
+            "s_seed",
+            &format!(
+                "INSERT INTO public.{ROWS_TABLE} (id, n, big, body, tag) VALUES ($1, $2, $3, $4, $5)"
+            ),
+            &[23, 23, 20, 25, 1043],
+        );
+        assert_eq!(pg16_sync(&mut setup), vec![(b'1', vec![]), (b'Z', vec![b'I'])]);
+
+        pg16_exec_simple(&mut setup, "BEGIN");
+        for chunk in fixture_rows.chunks(20) {
+            for r in chunk {
+                let cells = r.text_cells();
+                let params: Vec<Option<&[u8]>> = cells.iter().map(|c| c.as_deref()).collect();
+                pg16_bind_raw(&mut setup, "", "s_seed", &[0, 0, 0, 0, 0], &params, &[]);
+                pg16_execute(&mut setup, "", 0);
+            }
+            let batch = pg16_sync(&mut setup);
+            assert_eq!(batch.len(), chunk.len() * 2 + 1);
+            for i in 0..chunk.len() {
+                assert_eq!(batch[i * 2], (b'2', vec![]));
+                assert_eq!(batch[i * 2 + 1], (b'C', b"INSERT 0 1\0".to_vec()));
+            }
+            assert_eq!(batch.last(), Some(&(b'Z', vec![b'T'])));
+        }
+        pg16_exec_simple(&mut setup, "COMMIT");
+        pg16_close(&mut setup, b'S', "s_seed");
+        assert_eq!(pg16_sync(&mut setup), vec![(b'3', vec![]), (b'Z', vec![b'I'])]);
+        pg16_terminate(setup);
+    }
+    wait_pg_converged(&service, "after_fixture_seed");
+
+    let rows_table_oid = crate::pg_oid::table_oid(
+        domain
+            .info_schema()
+            .TableByName(
+                &astersql_infoschema::CiString::new(&db),
+                &astersql_infoschema::CiString::new(ROWS_TABLE),
+            )
+            .unwrap()
+            .Meta()
+            .id,
+    )
+    .unwrap();
+    let empty_table_oid = crate::pg_oid::table_oid(
+        domain
+            .info_schema()
+            .TableByName(
+                &astersql_infoschema::CiString::new(&db),
+                &astersql_infoschema::CiString::new(EMPTY_TABLE),
+            )
+            .unwrap()
+            .Meta()
+            .id,
+    )
+    .unwrap();
+
+    // Persistent same-Server MySQL observer validating shared table state and
+    // non-interference before, during suspended portals, and after completion.
+    let mut mysql = TcpStream::connect(mysql_addr).unwrap();
+    mysql.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    mysql.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    mysql_handshake(&mut mysql);
+
+    let mysql_summary_sql = format!("SELECT COUNT(*), MIN(id), MAX(id) FROM {db}.{ROWS_TABLE}");
+    let mysql_spot_sql = format!(
+        "SELECT id, n, big, body, tag FROM {db}.{ROWS_TABLE} WHERE id IN (1, 2, 7, 210) ORDER BY id"
+    );
+    let mysql_effects_sql = format!("SELECT id, v, note FROM {db}.{EFFECTS_TABLE} ORDER BY id");
+    let expected_mysql_spot = vec![
+        fixture_rows[0].text_cells(),
+        fixture_rows[1].text_cells(),
+        fixture_rows[6].text_cells(),
+        fixture_rows[209].text_cells(),
+    ];
+    let expected_effects_baseline = vec![
+        vec![
+            Some(b"1".to_vec()),
+            Some(b"10".to_vec()),
+            Some(b"e1".to_vec()),
+        ],
+        vec![Some(b"2".to_vec()), Some(b"20".to_vec()), Some(Vec::new())],
+        vec![Some(b"3".to_vec()), Some(b"30".to_vec()), None],
+    ];
+    let expected_effects_plus100 = vec![
+        vec![
+            Some(b"1".to_vec()),
+            Some(b"110".to_vec()),
+            Some(b"e1".to_vec()),
+        ],
+        vec![
+            Some(b"2".to_vec()),
+            Some(b"120".to_vec()),
+            Some(Vec::new()),
+        ],
+        vec![Some(b"3".to_vec()), Some(b"130".to_vec()), None],
+    ];
+
+    let assert_mysql_healthy = |sock: &mut TcpStream, phase: &str| {
+        assert_eq!(
+            mysql_query(sock, &mysql_summary_sql),
+            vec![vec![
+                Some(TOTAL_ROWS.to_string().into_bytes()),
+                Some(b"1".to_vec()),
+                Some(TOTAL_ROWS.to_string().into_bytes()),
+            ]],
+            "pg_lifecycle_15 ({phase}): MySQL summary mismatch"
+        );
+        assert_eq!(
+            mysql_query(sock, &mysql_spot_sql),
+            expected_mysql_spot,
+            "pg_lifecycle_15 ({phase}): MySQL spot-row (empty/UTF8/NULL/all-NULL) mismatch"
+        );
+    };
+    let assert_mysql_effects =
+        |sock: &mut TcpStream, expected: &[Vec<Option<Vec<u8>>>], phase: &str| {
+            assert_eq!(
+                mysql_query(sock, &mysql_effects_sql),
+                expected,
+                "pg_lifecycle_15 ({phase}): MySQL effects table mismatch"
+            );
+        };
+    assert_mysql_healthy(&mut mysql, "baseline");
+    assert_mysql_effects(&mut mysql, &expected_effects_baseline, "baseline");
+
+    let select_all_sql =
+        format!("SELECT id, n, big, body, tag FROM public.{ROWS_TABLE} ORDER BY id");
+    let select_zero_filter_sql =
+        format!("SELECT id, n, big, body, tag FROM public.{ROWS_TABLE} WHERE id < 0 ORDER BY id");
+    let select_empty_tbl_sql =
+        format!("SELECT id, n, big, body, tag FROM public.{EMPTY_TABLE} ORDER BY id");
+    let select_effects_sql = format!("SELECT id, v, note FROM public.{EFFECTS_TABLE} ORDER BY id");
+
+    let mut verified_subscenarios: usize = 0;
+
+    for (proto_label, proto_version) in [
+        ("v3.0", PROTOCOL_VERSION_30),
+        ("v3.2", PROTOCOL_VERSION),
+    ] {
+        let (mut conn_a, _pid_a, _) = connect_db(pg_addr, proto_version, &db);
+        let (mut conn_b, _pid_b, _) = connect_db(pg_addr, proto_version, &db);
+
+        // =====================================================================
+        // Scenario 1: Simple Query (Q) full ordered read + zero-row reads
+        // =====================================================================
+        {
+            let msgs = pg16_exec_simple(&mut conn_a, &select_all_sql);
+            assert_eq!(
+                msgs.len(),
+                (TOTAL_ROWS as usize) + 3,
+                "pg_lifecycle_15 ({proto_label}/Q/all): expected T + 240*D + C + Z"
+            );
+            assert_eq!(msgs[0].0, b'T');
+            assert_eq!(
+                pg16_parse_row_desc(&msgs[0].1),
+                expected_row_desc(rows_table_oid, [0, 0, 0, 0, 0])
+            );
+            let mut q_rows = Vec::with_capacity(TOTAL_ROWS as usize);
+            for (i, msg) in msgs[1..=TOTAL_ROWS as usize].iter().enumerate() {
+                assert_eq!(msg.0, b'D', "{proto_label}/Q/all row {i}");
+                q_rows.push(pg16_parse_data_row(&msg.1));
+            }
+            assert_eq!(q_rows, expected_text_rows);
+            assert_eq!(canonical_rows_digest(&q_rows), expected_digest);
+            assert_eq!(
+                msgs[TOTAL_ROWS as usize + 1],
+                (b'C', format!("SELECT {TOTAL_ROWS}\0").into_bytes())
+            );
+            assert_eq!(msgs[TOTAL_ROWS as usize + 2], (b'Z', vec![b'I']));
+            verified_subscenarios += 1;
+
+            // Zero-row Q (predicate filter + empty table)
+            for (z_label, z_sql, z_oid) in [
+                ("filter_zero", &select_zero_filter_sql, rows_table_oid),
+                ("empty_table", &select_empty_tbl_sql, empty_table_oid),
+            ] {
+                let z_msgs = pg16_exec_simple(&mut conn_a, z_sql);
+                assert_eq!(
+                    z_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    b"TCZ",
+                    "pg_lifecycle_15 ({proto_label}/Q/{z_label}): expected T, C, Z"
+                );
+                assert_eq!(
+                    pg16_parse_row_desc(&z_msgs[0].1),
+                    expected_row_desc(z_oid, [0, 0, 0, 0, 0])
+                );
+                assert_eq!(z_msgs[1], (b'C', b"SELECT 0\0".to_vec()));
+                assert_eq!(z_msgs[2], (b'Z', vec![b'I']));
+                assert_eq!(canonical_rows_digest(&[]), empty_digest);
+                verified_subscenarios += 1;
+            }
+        }
+
+        // Prepare reusable statements on conn_a for Extended scenarios.
+        pg16_parse_raw(&mut conn_a, "s_all", &select_all_sql, &[]);
+        pg16_describe(&mut conn_a, b'S', "s_all");
+        pg16_parse_raw(&mut conn_a, "s_zero", &select_zero_filter_sql, &[]);
+        pg16_parse_raw(&mut conn_a, "s_empty", &select_empty_tbl_sql, &[]);
+        let prep = pg16_sync(&mut conn_a);
+        assert_eq!(prep.iter().map(|m| m.0).collect::<Vec<_>>(), b"1tT11Z");
+        assert_eq!(pg16_parse_param_desc(&prep[1].1), Vec::<u32>::new());
+        assert_eq!(
+            pg16_parse_row_desc(&prep[2].1),
+            expected_row_desc(rows_table_oid, [0, 0, 0, 0, 0])
+        );
+        assert_eq!(prep[5], (b'Z', vec![b'I']));
+
+        // =====================================================================
+        // Scenario 2: Extended Execute maxRows=0 (text, binary, mixed) + zero-row
+        // =====================================================================
+        for (fmt_label, fmts) in [
+            ("text", [0i16, 0, 0, 0, 0]),
+            ("binary", [1i16, 1, 1, 1, 1]),
+            ("mixed", [1i16, 0, 1, 0, 1]),
+        ] {
+            pg16_bind_raw(&mut conn_a, "p_all", "s_all", &[], &[], &fmts);
+            pg16_describe(&mut conn_a, b'P', "p_all");
+            pg16_execute(&mut conn_a, "p_all", 0);
+            pg16_flush(&mut conn_a);
+
+            assert_eq!(read(&mut conn_a), (b'2', vec![]));
+            let desc = read(&mut conn_a);
+            assert_eq!(desc.0, b'T');
+            assert_eq!(
+                pg16_parse_row_desc(&desc.1),
+                expected_row_desc(rows_table_oid, fmts)
+            );
+            let (raw_rows, term_tag, term_body) =
+                read_execute_page(&mut conn_a, &format!("{proto_label}/max0/{fmt_label}"));
+            assert_eq!(term_tag, b'C');
+            assert_eq!(term_body, format!("SELECT {TOTAL_ROWS}\0").into_bytes());
+            assert_eq!(raw_rows.len(), TOTAL_ROWS as usize);
+            let expected_raw: Vec<Vec<Option<Vec<u8>>>> = fixture_rows
+                .iter()
+                .map(|r| r.formatted_cells(fmts))
+                .collect();
+            assert_eq!(raw_rows, expected_raw);
+            let decoded: Vec<Vec<Option<Vec<u8>>>> = raw_rows
+                .iter()
+                .map(|r| decode_row_to_canonical(r, fmts))
+                .collect();
+            assert_eq!(decoded, expected_text_rows);
+            assert_eq!(canonical_rows_digest(&decoded), expected_digest);
+
+            // Exhausted portal re-Execute (maxRows = 0, 1, 17) before Sync returns
+            // zero rows and SELECT 0 without re-executing or emitting PortalSuspended.
+            for retry_limit in [0u32, 1, 17] {
+                pg16_execute(&mut conn_a, "p_all", retry_limit);
+                pg16_flush(&mut conn_a);
+                let (retry_rows, retry_tag, retry_body) = read_execute_page(
+                    &mut conn_a,
+                    &format!("{proto_label}/max0/{fmt_label}/retry_{retry_limit}"),
+                );
+                assert!(retry_rows.is_empty());
+                assert_eq!(retry_tag, b'C');
+                assert_eq!(retry_body, b"SELECT 0\0".to_vec());
+            }
+            assert_eq!(pg16_sync(&mut conn_a), vec![(b'Z', vec![b'I'])]);
+            // Idle Sync cleared p_all; portal cache must be zero.
+            let obj = service.object_accounting_snapshot();
+            assert_eq!(obj.active_portals, 0);
+            assert_eq!(obj.active_portal_cached_bytes, 0);
+            verified_subscenarios += 1;
+        }
+
+        // Zero-row Extended queries across maxRows = 0, 1, 17 (never PortalSuspended).
+        for (stmt_name, z_oid) in [("s_zero", rows_table_oid), ("s_empty", empty_table_oid)] {
+            for max_rows in [0u32, 1, 17] {
+                pg16_bind_raw(&mut conn_a, "p_z", stmt_name, &[], &[], &[0]);
+                pg16_describe(&mut conn_a, b'P', "p_z");
+                pg16_execute(&mut conn_a, "p_z", max_rows);
+                pg16_execute(&mut conn_a, "p_z", max_rows);
+                let z = pg16_sync(&mut conn_a);
+                assert_eq!(
+                    z.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    b"2TCCZ",
+                    "pg_lifecycle_15 ({proto_label}/ext_zero/{stmt_name}/max_{max_rows}): must never emit PortalSuspended"
+                );
+                assert_eq!(
+                    pg16_parse_row_desc(&z[1].1),
+                    expected_row_desc(z_oid, [0, 0, 0, 0, 0])
+                );
+                assert_eq!(z[2], (b'C', b"SELECT 0\0".to_vec()));
+                assert_eq!(z[3], (b'C', b"SELECT 0\0".to_vec()));
+                assert_eq!(z[4], (b'Z', vec![b'I']));
+                verified_subscenarios += 1;
+            }
+        }
+
+        // =====================================================================
+        // Scenario 3: Execute maxRows=1 full 240-page drain + PortalSuspended
+        // non-completion & materialized-cache evidence (explicit tx + idle Flush)
+        // =====================================================================
+        {
+            pg16_exec_simple(&mut conn_a, "BEGIN");
+            pg16_bind_raw(&mut conn_a, "p_one", "s_all", &[], &[], &[0]);
+            pg16_describe(&mut conn_a, b'P', "p_one");
+            let b_resp = pg16_sync(&mut conn_a);
+            assert_eq!(b_resp.iter().map(|m| m.0).collect::<Vec<_>>(), b"2TZ");
+            assert_eq!(
+                pg16_parse_row_desc(&b_resp[1].1),
+                expected_row_desc(rows_table_oid, [0, 0, 0, 0, 0])
+            );
+            assert_eq!(b_resp[2], (b'Z', vec![b'T']));
+
+            let mut collected = Vec::with_capacity(TOTAL_ROWS as usize);
+            let mut suspended_pages: usize = 0;
+            let mut completed_tag: Option<Vec<u8>> = None;
+
+            for step in 0..(TOTAL_ROWS as usize + 1) {
+                pg16_execute(&mut conn_a, "p_one", 1);
+                pg16_flush(&mut conn_a);
+                let (page_rows, tag, body) =
+                    read_execute_page(&mut conn_a, &format!("{proto_label}/max1/step_{step}"));
+                collected.extend(page_rows);
+                if tag == b's' {
+                    suspended_pages += 1;
+                    if step == 0 {
+                        // PortalSuspended after 1 row is NOT completion and NOT streaming:
+                        // partial prefix digest differs from full digest, and server object
+                        // accounting holds the full materialized portal buffer (> 200 KiB).
+                        assert_eq!(collected.len(), 1);
+                        assert_ne!(canonical_rows_digest(&collected), expected_digest);
+                        let snap = service.object_accounting_snapshot();
+                        assert!(snap.active_portals >= 1);
+                        assert!(
+                            snap.active_portal_cached_bytes >= expected_total_payload_bytes,
+                            "pg_lifecycle_15 ({proto_label}/max1): PortalSuspended must not be mistaken for bounded streaming; active_portal_cached_bytes={} < payload={}",
+                            snap.active_portal_cached_bytes,
+                            expected_total_payload_bytes
+                        );
+                        // Independent PG observer B and same-Server MySQL observer M
+                        // serve cleanly while conn_a holds a suspended portal.
+                        let b_check = pg16_exec_simple(
+                            &mut conn_b,
+                            &format!(
+                                "SELECT id, n, big, body, tag FROM public.{ROWS_TABLE} WHERE id = 210"
+                            ),
+                        );
+                        assert_eq!(b_check.iter().map(|m| m.0).collect::<Vec<_>>(), b"TDCZ");
+                        assert_eq!(
+                            pg16_parse_data_row(&b_check[1].1),
+                            fixture_rows[209].text_cells()
+                        );
+                        assert_mysql_healthy(&mut mysql, &format!("{proto_label}/during_max1"));
+                    }
+                } else {
+                    assert_eq!(tag, b'C');
+                    completed_tag = Some(body);
+                    break;
+                }
+            }
+            let c_tag = completed_tag.expect("maxRows=1 must terminate with CommandComplete");
+            assert_eq!(collected.len(), TOTAL_ROWS as usize);
+            assert_eq!(suspended_pages, TOTAL_ROWS as usize - 1);
+            assert_eq!(c_tag, b"SELECT 1\0".to_vec());
+            assert_eq!(collected, expected_text_rows);
+            assert_eq!(canonical_rows_digest(&collected), expected_digest);
+
+            // Sync in explicit transaction keeps exhausted portal alive; re-Execute returns SELECT 0.
+            assert_eq!(pg16_sync(&mut conn_a), vec![(b'Z', vec![b'T'])]);
+            pg16_execute(&mut conn_a, "p_one", 1);
+            pg16_execute(&mut conn_a, "p_one", 0);
+            let retry_after_sync = pg16_sync(&mut conn_a);
+            assert_eq!(
+                retry_after_sync,
+                vec![
+                    (b'C', b"SELECT 0\0".to_vec()),
+                    (b'C', b"SELECT 0\0".to_vec()),
+                    (b'Z', vec![b'T']),
+                ]
+            );
+            pg16_close(&mut conn_a, b'P', "p_one");
+            assert_eq!(
+                pg16_sync(&mut conn_a),
+                vec![(b'3', vec![]), (b'Z', vec![b'T'])]
+            );
+            pg16_exec_simple(&mut conn_a, "ROLLBACK");
+            let after_close = service.object_accounting_snapshot();
+            assert_eq!(after_close.active_portals, 0);
+            assert_eq!(after_close.active_portal_cached_bytes, 0);
+            verified_subscenarios += 1;
+        }
+
+        // =====================================================================
+        // Scenario 4: Fixed positive maxRows (non-divisor 17, exact divisor 24,
+        // > total 500, mixed binary sequence 50->1->37->0, interleaved portals,
+        // and abandoned suspended portal cleared on idle Sync)
+        // =====================================================================
+        for (page_label, limit, expected_suspends, expected_final_c) in [
+            ("non_divisor_17", 17u32, 14usize, b"SELECT 2\0".as_slice()),
+            ("exact_divisor_24", 24u32, 9usize, b"SELECT 24\0".as_slice()),
+            ("gt_total_500", 500u32, 0usize, b"SELECT 240\0".as_slice()),
+        ] {
+            // Run in idle mode using Flush across pages and single Sync at the end.
+            pg16_bind_raw(&mut conn_a, "p_fix", "s_all", &[], &[], &[0]);
+            pg16_flush(&mut conn_a);
+            assert_eq!(read(&mut conn_a), (b'2', vec![]));
+
+            let mut collected = Vec::with_capacity(TOTAL_ROWS as usize);
+            let mut suspends = 0usize;
+            let final_c = loop {
+                pg16_execute(&mut conn_a, "p_fix", limit);
+                pg16_flush(&mut conn_a);
+                let (page_rows, tag, body) = read_execute_page(
+                    &mut conn_a,
+                    &format!("{proto_label}/{page_label}"),
+                );
+                if tag == b's' {
+                    assert_eq!(
+                        page_rows.len(),
+                        limit as usize,
+                        "{proto_label}/{page_label}: suspended page must match maxRows"
+                    );
+                    suspends += 1;
+                    collected.extend(page_rows);
+                } else {
+                    assert_eq!(tag, b'C');
+                    collected.extend(page_rows);
+                    break body;
+                }
+            };
+            assert_eq!(suspends, expected_suspends);
+            assert_eq!(final_c, expected_final_c);
+            assert_eq!(collected, expected_text_rows);
+            assert_eq!(canonical_rows_digest(&collected), expected_digest);
+
+            // Exhausted re-Execute before Sync returns SELECT 0.
+            pg16_execute(&mut conn_a, "p_fix", limit);
+            pg16_execute(&mut conn_a, "p_fix", 0);
+            let end = pg16_sync(&mut conn_a);
+            assert_eq!(
+                end,
+                vec![
+                    (b'C', b"SELECT 0\0".to_vec()),
+                    (b'C', b"SELECT 0\0".to_vec()),
+                    (b'Z', vec![b'I']),
+                ]
+            );
+            assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+            verified_subscenarios += 1;
+        }
+
+        // Mixed maxRows sequence (50 -> 1 -> 37 -> 0) in binary format.
+        {
+            let bin_fmts = [1i16, 1, 1, 1, 1];
+            pg16_bind_raw(&mut conn_a, "p_mix", "s_all", &[], &[], &bin_fmts);
+            pg16_describe(&mut conn_a, b'P', "p_mix");
+            pg16_flush(&mut conn_a);
+            assert_eq!(read(&mut conn_a), (b'2', vec![]));
+            let desc = read(&mut conn_a);
+            assert_eq!(desc.0, b'T');
+            assert_eq!(
+                pg16_parse_row_desc(&desc.1),
+                expected_row_desc(rows_table_oid, bin_fmts)
+            );
+
+            let mut raw_all = Vec::with_capacity(TOTAL_ROWS as usize);
+            for (limit, expected_len, expected_tag, expected_c) in [
+                (50u32, 50usize, b's', None),
+                (1u32, 1usize, b's', None),
+                (37u32, 37usize, b's', None),
+                (0u32, 152usize, b'C', Some(b"SELECT 152\0".as_slice())),
+            ] {
+                pg16_execute(&mut conn_a, "p_mix", limit);
+                pg16_flush(&mut conn_a);
+                let (rows, tag, body) = read_execute_page(
+                    &mut conn_a,
+                    &format!("{proto_label}/mixed_bin/limit_{limit}"),
+                );
+                assert_eq!(rows.len(), expected_len);
+                assert_eq!(tag, expected_tag);
+                if let Some(c) = expected_c {
+                    assert_eq!(body, c);
+                }
+                raw_all.extend(rows);
+            }
+            let expected_bin: Vec<Vec<Option<Vec<u8>>>> = fixture_rows
+                .iter()
+                .map(|r| r.formatted_cells(bin_fmts))
+                .collect();
+            assert_eq!(raw_all, expected_bin);
+            let decoded: Vec<Vec<Option<Vec<u8>>>> = raw_all
+                .iter()
+                .map(|r| decode_row_to_canonical(r, bin_fmts))
+                .collect();
+            assert_eq!(canonical_rows_digest(&decoded), expected_digest);
+            assert_eq!(pg16_sync(&mut conn_a), vec![(b'Z', vec![b'I'])]);
+            verified_subscenarios += 1;
+        }
+
+        // Two interleaved portals on the same prepared statement (text maxRows=13 vs binary maxRows=19).
+        {
+            let text_fmts = [0i16, 0, 0, 0, 0];
+            let bin_fmts = [1i16, 1, 1, 1, 1];
+            pg16_exec_simple(&mut conn_a, "BEGIN");
+            pg16_bind_raw(&mut conn_a, "p_txt", "s_all", &[], &[], &text_fmts);
+            pg16_bind_raw(&mut conn_a, "p_bin", "s_all", &[], &[], &bin_fmts);
+            assert_eq!(
+                pg16_sync(&mut conn_a),
+                vec![(b'2', vec![]), (b'2', vec![]), (b'Z', vec![b'T'])]
+            );
+            assert!(service.object_accounting_snapshot().active_portals >= 2);
+
+            let mut rows_txt = Vec::with_capacity(TOTAL_ROWS as usize);
+            let mut rows_bin = Vec::with_capacity(TOTAL_ROWS as usize);
+            let mut done_txt = false;
+            let mut done_bin = false;
+            while !done_txt || !done_bin {
+                if !done_txt {
+                    pg16_execute(&mut conn_a, "p_txt", 13);
+                    pg16_flush(&mut conn_a);
+                    let (page, tag, body) =
+                        read_execute_page(&mut conn_a, &format!("{proto_label}/interleave/txt"));
+                    let page_len = page.len();
+                    rows_txt.extend(page);
+                    if tag == b'C' {
+                        assert_eq!(body, format!("SELECT {page_len}\0").into_bytes());
+                        done_txt = true;
+                    }
+                }
+                if !done_bin {
+                    pg16_execute(&mut conn_a, "p_bin", 19);
+                    pg16_flush(&mut conn_a);
+                    let (page, tag, body) =
+                        read_execute_page(&mut conn_a, &format!("{proto_label}/interleave/bin"));
+                    let page_len = page.len();
+                    for r in &page {
+                        rows_bin.push(decode_row_to_canonical(r, bin_fmts));
+                    }
+                    if tag == b'C' {
+                        assert_eq!(body, format!("SELECT {page_len}\0").into_bytes());
+                        done_bin = true;
+                    }
+                }
+            }
+            assert_eq!(rows_txt, expected_text_rows);
+            assert_eq!(rows_bin, expected_text_rows);
+            assert_eq!(canonical_rows_digest(&rows_txt), expected_digest);
+            assert_eq!(canonical_rows_digest(&rows_bin), expected_digest);
+            pg16_exec_simple(&mut conn_a, "COMMIT");
+            assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+            assert_eq!(
+                service.object_accounting_snapshot().active_portal_cached_bytes,
+                0
+            );
+            verified_subscenarios += 1;
+        }
+
+        // Suspended portal abandoned on idle Sync: PortalSuspended is NOT completion,
+        // portal is destroyed on Sync, and cached bytes return to zero immediately.
+        {
+            pg16_bind_raw(&mut conn_a, "p_abandon", "s_all", &[], &[], &[0]);
+            pg16_execute(&mut conn_a, "p_abandon", 1);
+            let ab = pg16_sync(&mut conn_a);
+            assert_eq!(ab.iter().map(|m| m.0).collect::<Vec<_>>(), b"2DsZ");
+            assert!(!ab.iter().any(|m| m.0 == b'C'));
+            assert_eq!(pg16_parse_data_row(&ab[1].1), expected_text_rows[0]);
+            assert_eq!(ab[3], (b'Z', vec![b'I']));
+            assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+            assert_eq!(
+                service.object_accounting_snapshot().active_portal_cached_bytes,
+                0
+            );
+            pg16_describe(&mut conn_a, b'P', "p_abandon");
+            let gone = pg16_sync(&mut conn_a);
+            assert_eq!(gone[0].0, b'E');
+            assert_eq!(pg16_parse_error(&gone[0].1).0, "34000");
+            assert_eq!(gone[1], (b'Z', vec![b'I']));
+            verified_subscenarios += 1;
+        }
+
+        // =====================================================================
+        // Scenario 5: Exhausted portal re-Execute must NEVER re-execute side effects
+        // (non-RETURNING UPDATE, paginated RETURNING UPDATE, implicit INSERT)
+        // =====================================================================
+        {
+            // 5a: Non-RETURNING UPDATE in explicit transaction
+            pg16_parse_raw(
+                &mut conn_a,
+                "s_upd",
+                &format!("UPDATE public.{EFFECTS_TABLE} SET v = v + 1 WHERE id = 1"),
+                &[],
+            );
+            assert_eq!(
+                pg16_sync(&mut conn_a),
+                vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+            );
+            pg16_exec_simple(&mut conn_a, "BEGIN");
+            pg16_bind_raw(&mut conn_a, "p_upd", "s_upd", &[], &[], &[]);
+            pg16_execute(&mut conn_a, "p_upd", 1);
+            pg16_execute(&mut conn_a, "p_upd", 1);
+            pg16_execute(&mut conn_a, "p_upd", 0);
+            pg16_execute(&mut conn_a, "p_upd", 5);
+            let upd = pg16_sync(&mut conn_a);
+            assert_eq!(
+                upd,
+                vec![
+                    (b'2', vec![]),
+                    (b'C', b"UPDATE 1\0".to_vec()),
+                    (b'C', b"UPDATE 1\0".to_vec()),
+                    (b'C', b"UPDATE 1\0".to_vec()),
+                    (b'C', b"UPDATE 1\0".to_vec()),
+                    (b'Z', vec![b'T']),
+                ]
+            );
+            let a_after = pg16_exec_simple(
+                &mut conn_a,
+                &format!("SELECT v FROM public.{EFFECTS_TABLE} WHERE id = 1"),
+            );
+            assert_eq!(
+                pg16_parse_data_row(&a_after.iter().find(|m| m.0 == b'D').unwrap().1),
+                vec![Some(b"11".to_vec())],
+                "pg_lifecycle_15 ({proto_label}/5a): exhausted UPDATE portal must execute side effect strictly once"
+            );
+            // Observer B and MySQL M still see baseline 10 before COMMIT.
+            let b_before = pg16_exec_simple(&mut conn_b, &select_effects_sql);
+            let b_rows: Vec<_> = b_before
+                .iter()
+                .filter(|m| m.0 == b'D')
+                .map(|m| pg16_parse_data_row(&m.1))
+                .collect();
+            assert_eq!(b_rows, expected_effects_baseline);
+            assert_mysql_effects(&mut mysql, &expected_effects_baseline, &format!("{proto_label}/5a_uncommitted"));
+            pg16_exec_simple(&mut conn_a, "ROLLBACK");
+            assert_mysql_effects(&mut mysql, &expected_effects_baseline, &format!("{proto_label}/5a_rolled_back"));
+            verified_subscenarios += 1;
+
+            // 5b: RETURNING UPDATE paginated with maxRows=1, maxRows=2, drained, and retried
+            pg16_parse_raw(
+                &mut conn_a,
+                "s_ret",
+                &format!(
+                    "UPDATE public.{EFFECTS_TABLE} SET v = v + 100 WHERE id <= 3 RETURNING id, v, note"
+                ),
+                &[],
+            );
+            assert_eq!(
+                pg16_sync(&mut conn_a),
+                vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+            );
+            pg16_exec_simple(&mut conn_a, "BEGIN");
+            pg16_bind_raw(&mut conn_a, "p_ret", "s_ret", &[], &[], &[0, 0, 0]);
+            pg16_describe(&mut conn_a, b'P', "p_ret");
+            pg16_flush(&mut conn_a);
+            assert_eq!(read(&mut conn_a), (b'2', vec![]));
+            let ret_desc = read(&mut conn_a);
+            assert_eq!(ret_desc.0, b'T');
+            let ret_fields = pg16_parse_row_desc(&ret_desc.1);
+            assert_eq!(
+                ret_fields
+                    .iter()
+                    .map(|f| (f.name.as_str(), f.type_oid, f.typmod))
+                    .collect::<Vec<_>>(),
+                vec![("id", 23, -1), ("v", 23, -1), ("note", 25, -1)]
+            );
+
+            let mut ret_rows = Vec::new();
+            pg16_execute(&mut conn_a, "p_ret", 1);
+            pg16_flush(&mut conn_a);
+            let (r1, t1, _) =
+                read_execute_page(&mut conn_a, &format!("{proto_label}/5b/page1"));
+            assert_eq!(r1.len(), 1);
+            assert_eq!(t1, b's');
+            ret_rows.extend(r1);
+
+            pg16_execute(&mut conn_a, "p_ret", 2);
+            pg16_flush(&mut conn_a);
+            let (r2, t2, _) =
+                read_execute_page(&mut conn_a, &format!("{proto_label}/5b/page2"));
+            assert_eq!(r2.len(), 2);
+            // Exact-size RETURNING fetch suspends; next Execute discovers EOF with UPDATE 0.
+            assert_eq!(t2, b's');
+            ret_rows.extend(r2);
+
+            pg16_execute(&mut conn_a, "p_ret", 2);
+            pg16_flush(&mut conn_a);
+            let (r3, t3, b3) =
+                read_execute_page(&mut conn_a, &format!("{proto_label}/5b/eof"));
+            assert!(r3.is_empty());
+            assert_eq!(t3, b'C');
+            assert_eq!(b3, b"UPDATE 0\0".to_vec());
+
+            // Exhausted retries after Sync must never re-run the UPDATE.
+            assert_eq!(pg16_sync(&mut conn_a), vec![(b'Z', vec![b'T'])]);
+            pg16_execute(&mut conn_a, "p_ret", 0);
+            pg16_execute(&mut conn_a, "p_ret", 1);
+            assert_eq!(
+                pg16_sync(&mut conn_a),
+                vec![
+                    (b'C', b"UPDATE 0\0".to_vec()),
+                    (b'C', b"UPDATE 0\0".to_vec()),
+                    (b'Z', vec![b'T']),
+                ]
+            );
+            ret_rows.sort_by_key(|row| {
+                std::str::from_utf8(row[0].as_ref().unwrap())
+                    .unwrap()
+                    .parse::<i32>()
+                    .unwrap()
+            });
+            assert_eq!(ret_rows, expected_effects_plus100);
+            pg16_exec_simple(&mut conn_a, "COMMIT");
+
+            let b_committed = pg16_exec_simple(&mut conn_b, &select_effects_sql);
+            let b_committed_rows: Vec<_> = b_committed
+                .iter()
+                .filter(|m| m.0 == b'D')
+                .map(|m| pg16_parse_data_row(&m.1))
+                .collect();
+            assert_eq!(b_committed_rows, expected_effects_plus100);
+            assert_mysql_effects(
+                &mut mysql,
+                &expected_effects_plus100,
+                &format!("{proto_label}/5b_committed"),
+            );
+
+            // Restore baseline values for next protocol round.
+            pg16_exec_simple(
+                &mut conn_a,
+                &format!("UPDATE public.{EFFECTS_TABLE} SET v = v - 100 WHERE id <= 3"),
+            );
+            assert_mysql_effects(
+                &mut mysql,
+                &expected_effects_baseline,
+                &format!("{proto_label}/5b_restored"),
+            );
+            verified_subscenarios += 1;
+
+            // 5c: Implicit-transaction INSERT (no BEGIN) re-Execute before Sync must
+            // NOT hit duplicate-key 23505 or insert twice; commits strictly once at Sync.
+            pg16_parse_raw(
+                &mut conn_a,
+                "s_ins",
+                &format!(
+                    "INSERT INTO public.{EFFECTS_TABLE} (id, v, note) VALUES (99, 990, 'once')"
+                ),
+                &[],
+            );
+            assert_eq!(
+                pg16_sync(&mut conn_a),
+                vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+            );
+            pg16_bind_raw(&mut conn_a, "p_ins", "s_ins", &[], &[], &[]);
+            pg16_execute(&mut conn_a, "p_ins", 1);
+            pg16_flush(&mut conn_a);
+            assert_eq!(read(&mut conn_a), (b'2', vec![]));
+            assert_eq!(read(&mut conn_a), (b'C', b"INSERT 0 1\0".to_vec()));
+            // Uncommitted before Sync: observer B still sees only baseline 3 rows.
+            let b_pre_sync = pg16_exec_simple(&mut conn_b, &select_effects_sql);
+            assert_eq!(b_pre_sync.iter().filter(|m| m.0 == b'D').count(), 3);
+            pg16_execute(&mut conn_a, "p_ins", 0);
+            pg16_execute(&mut conn_a, "p_ins", 1);
+            assert_eq!(
+                pg16_sync(&mut conn_a),
+                vec![
+                    (b'C', b"INSERT 0 1\0".to_vec()),
+                    (b'C', b"INSERT 0 1\0".to_vec()),
+                    (b'Z', vec![b'I']),
+                ]
+            );
+            let b_post_sync = pg16_exec_simple(
+                &mut conn_b,
+                &format!("SELECT id, v, note FROM public.{EFFECTS_TABLE} WHERE id = 99"),
+            );
+            assert_eq!(
+                pg16_parse_data_row(&b_post_sync.iter().find(|m| m.0 == b'D').unwrap().1),
+                vec![
+                    Some(b"99".to_vec()),
+                    Some(b"990".to_vec()),
+                    Some(b"once".to_vec()),
+                ]
+            );
+            pg16_exec_simple(
+                &mut conn_a,
+                &format!("DELETE FROM public.{EFFECTS_TABLE} WHERE id = 99"),
+            );
+            assert_mysql_effects(
+                &mut mysql,
+                &expected_effects_baseline,
+                &format!("{proto_label}/5c_cleaned"),
+            );
+            verified_subscenarios += 1;
+        }
+
+        // =====================================================================
+        // Scenario 6: Invalid pagination inputs & recovery (negative maxRows,
+        // unknown portal) in idle and explicit transaction with queued write guard
+        // =====================================================================
+        {
+            // Idle negative maxRows (-1) rejects 08P01 and discards queued UPDATE until Sync.
+            pg16_bind_raw(&mut conn_a, "p_bad", "s_all", &[], &[], &[0]);
+            pg16_execute(&mut conn_a, "p_bad", (-1i32) as u32);
+            pg16_bind_raw(&mut conn_a, "p_skip_upd", "s_upd", &[], &[], &[]);
+            pg16_execute(&mut conn_a, "p_skip_upd", 0);
+            let bad_idle = pg16_sync(&mut conn_a);
+            assert_eq!(bad_idle.iter().map(|m| m.0).collect::<Vec<_>>(), b"2EZ");
+            assert_eq!(pg16_parse_error(&bad_idle[1].1).0, "08P01");
+            assert_eq!(bad_idle[2], (b'Z', vec![b'I']));
+            assert_mysql_effects(
+                &mut mysql,
+                &expected_effects_baseline,
+                &format!("{proto_label}/6_neg_idle"),
+            );
+
+            // Explicit transaction negative maxRows -> E -> 25P02 -> ROLLBACK -> I.
+            pg16_exec_simple(&mut conn_a, "BEGIN");
+            pg16_bind_raw(&mut conn_a, "p_bad_tx", "s_all", &[], &[], &[0]);
+            pg16_execute(&mut conn_a, "p_bad_tx", (-1i32) as u32);
+            let bad_tx = pg16_sync(&mut conn_a);
+            assert_eq!(bad_tx.iter().map(|m| m.0).collect::<Vec<_>>(), b"2EZ");
+            assert_eq!(pg16_parse_error(&bad_tx[1].1).0, "08P01");
+            assert_eq!(bad_tx[2], (b'Z', vec![b'E']));
+            let in_aborted = query(&mut conn_a, "SELECT 1");
+            assert_eq!(in_aborted[0].0, b'E');
+            assert_eq!(pg16_parse_error(&in_aborted[0].1).0, "25P02");
+            assert_eq!(in_aborted.last(), Some(&(b'Z', vec![b'E'])));
+            pg16_exec_simple(&mut conn_a, "ROLLBACK");
+
+            // Unknown portal Execute rejects 34000 and recovers on Sync.
+            pg16_execute(&mut conn_a, "no_such_portal_15", 1);
+            let missing = pg16_sync(&mut conn_a);
+            assert_eq!(missing.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
+            assert_eq!(pg16_parse_error(&missing[0].1).0, "34000");
+            assert_eq!(missing[1], (b'Z', vec![b'I']));
+
+            // Post-recovery real query succeeds cleanly.
+            let ok_after = pg16_exec_simple(
+                &mut conn_a,
+                &format!("SELECT id FROM public.{ROWS_TABLE} WHERE id = 240"),
+            );
+            assert_eq!(ok_after.iter().map(|m| m.0).collect::<Vec<_>>(), b"TDCZ");
+            assert_eq!(
+                pg16_parse_data_row(&ok_after[1].1),
+                vec![Some(b"240".to_vec())]
+            );
+            verified_subscenarios += 1;
+        }
+
+        // Close all prepared statements on conn_a and confirm object accounting clears.
+        for stmt in ["s_all", "s_zero", "s_empty", "s_upd", "s_ret", "s_ins"] {
+            pg16_close(&mut conn_a, b'S', stmt);
+        }
+        let close_all = pg16_sync(&mut conn_a);
+        assert_eq!(
+            close_all.iter().map(|m| m.0).collect::<Vec<_>>(),
+            b"333333Z"
+        );
+        let after_obj = service.object_accounting_snapshot();
+        assert_eq!(after_obj.active_statements, 0);
+        assert_eq!(after_obj.active_portals, 0);
+        assert_eq!(after_obj.active_statement_bytes, 0);
+        assert_eq!(after_obj.active_portal_cached_bytes, 0);
+        assert!(after_obj.peak_portals >= 2);
+        assert!(after_obj.peak_portal_cached_bytes >= expected_total_payload_bytes);
+
+        pg16_terminate(conn_a);
+        pg16_terminate(conn_b);
+        wait_pg_converged(&service, &format!("{proto_label}_after_terminate"));
+        assert_mysql_healthy(&mut mysql, &format!("{proto_label}_after_terminate"));
+    }
+
+    assert_eq!(
+        verified_subscenarios, 46,
+        "expected 46 distinct verified sub-scenarios across v3.0 and v3.2"
+    );
+
+    // Drop test tables outside transaction via a fresh PG connection, confirm 42P01,
+    // and verify full autonomous resource convergence before closing the dual server.
+    {
+        let (mut cleaner, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        for tbl in [ROWS_TABLE, EMPTY_TABLE, EFFECTS_TABLE] {
+            pg16_exec_simple(&mut cleaner, &format!("DROP TABLE public.{tbl}"));
+            let gone = query(&mut cleaner, &format!("SELECT 1 FROM public.{tbl}"));
+            assert_eq!(gone[0].0, b'E');
+            assert_eq!(pg16_parse_error(&gone[0].1).0, "42P01");
+            assert_eq!(gone.last(), Some(&(b'Z', vec![b'I'])));
+        }
+        pg16_terminate(cleaner);
+    }
+    wait_pg_converged(&service, "final_before_server_close");
+
+    assert_eq!(
+        mysql_query(&mut mysql, "SELECT 1"),
+        vec![vec![Some(b"1".to_vec())]]
+    );
+    mysql_packet(&mut mysql, 0, &[0x01]); // COM_QUIT
+    drop(mysql);
+    drop(cleanup);
+}
+
+#[test]
+fn pg_lifecycle_20() {
+    use crate::pg_client_integration_test::{
+        mysql_handshake, mysql_packet, mysql_query, start_client_server,
+    };
+    use crate::pg_conn::{
+        FrontendPhase, MAX_MESSAGE, PG_FROZEN_ADMISSION_BUDGET_SPEC, PgInputBudget,
+        PgLifecycleResourceSnapshot, read_message_with_buffer,
+    };
+    use crate::pg_protocol::{PROTOCOL_VERSION, PROTOCOL_VERSION_30};
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    const TABLE: &str = "pg_lifecycle_20_probe";
+    const IO_TIMEOUT: Duration = Duration::from_secs(20);
+    const CONVERGENCE_TIMEOUT: Duration =
+        Duration::from_millis(PG_FROZEN_ADMISSION_BUDGET_SPEC.resource_reclaim_deadline_ms);
+    const SENTINEL_SQL_SECRET: &str = "PG20_SECRET_SQL_DO_NOT_LEAK";
+    const SENTINEL_PARAM_SECRET: &str = "PG20_SECRET_PARAM_DO_NOT_LEAK";
+
+    let spec = PG_FROZEN_ADMISSION_BUDGET_SPEC;
+    assert_eq!(spec.policy_version, "pg18-lifecycle-task17-v1");
+    assert_eq!(spec.max_wire_message_bytes, MAX_MESSAGE);
+    assert_eq!(spec.max_sql_text_bytes, 512 * 1024);
+    assert_eq!(spec.max_single_param_bytes, 256 * 1024);
+    assert_eq!(spec.max_bind_total_param_bytes, 512 * 1024);
+    assert_eq!(spec.max_bind_param_count, 1_024);
+    assert_eq!(spec.resource_reclaim_deadline_ms, 5_000);
+
+    let default_budget = PgInputBudget::default();
+    assert_eq!(default_budget.max_sql_text_bytes, spec.max_sql_text_bytes);
+    assert_eq!(
+        default_budget.max_single_param_bytes,
+        spec.max_single_param_bytes
+    );
+    assert_eq!(
+        default_budget.max_bind_total_param_bytes,
+        spec.max_bind_total_param_bytes
+    );
+    assert_eq!(
+        default_budget.max_bind_param_count,
+        spec.max_bind_param_count
+    );
+
+    fn read_large(socket: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut header = [0u8; 5];
+        socket.read_exact(&mut header).unwrap();
+        let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        assert!(
+            (4..=MAX_MESSAGE * 4).contains(&length),
+            "pg_lifecycle_20: unexpected backend frame length {length}"
+        );
+        let mut body = vec![0u8; length - 4];
+        socket.read_exact(&mut body).unwrap();
+        (header[0], body)
+    }
+
+    fn read_until_ready_large(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        let mut messages = Vec::new();
+        loop {
+            let msg = read_large(socket);
+            let done = msg.0 == b'Z';
+            messages.push(msg);
+            if done {
+                return messages;
+            }
+        }
+    }
+
+    fn query_large(socket: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+        let mut body = Vec::with_capacity(sql.len() + 1);
+        body.extend_from_slice(sql.as_bytes());
+        body.push(0);
+        send(socket, b'Q', &body);
+        read_until_ready_large(socket)
+    }
+
+    fn exec_simple_ok(socket: &mut TcpStream, sql: &str, label: &str) -> Vec<(u8, Vec<u8>)> {
+        let msgs = query_large(socket, sql);
+        assert!(
+            !msgs.iter().any(|m| m.0 == b'E'),
+            "pg_lifecycle_20 ({label}): unexpected error: {msgs:?}"
+        );
+        msgs
+    }
+
+    fn sync_large(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        send(socket, b'S', &[]);
+        read_until_ready_large(socket)
+    }
+
+    fn connect_db(
+        addr: std::net::SocketAddr,
+        version: u32,
+        db: &str,
+    ) -> (TcpStream, u32, Vec<u8>) {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        socket.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+        let body = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0",
+            db.as_bytes(),
+            b"\0\0",
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let startup = read_until_ready_large(&mut socket);
+        assert!(
+            !startup.iter().any(|m| m.0 == b'E'),
+            "pg_lifecycle_20: startup failed for version {version:#x}: {startup:?}"
+        );
+        assert_eq!(startup.last(), Some(&(b'Z', vec![b'I'])));
+        let key = startup
+            .iter()
+            .find(|m| m.0 == b'K')
+            .expect("missing BackendKeyData")
+            .1
+            .clone();
+        let expected_secret_len = if version == PROTOCOL_VERSION_30 { 4 } else { 32 };
+        assert_eq!(key.len(), 4 + expected_secret_len);
+        let pid = u32::from_be_bytes(key[..4].try_into().unwrap());
+        (socket, pid, key)
+    }
+
+    fn pad_sql_ascii_to_bytes(base_sql: &str, target_bytes: usize) -> String {
+        let prefix = format!("{base_sql} /*");
+        let suffix = "*/";
+        assert!(
+            target_bytes >= prefix.len() + suffix.len(),
+            "target_bytes {target_bytes} too small for `{base_sql}`"
+        );
+        let pad_len = target_bytes - prefix.len() - suffix.len();
+        let mut out = String::with_capacity(target_bytes);
+        out.push_str(&prefix);
+        for _ in 0..pad_len {
+            out.push('a');
+        }
+        out.push_str(suffix);
+        assert_eq!(out.len(), target_bytes);
+        out
+    }
+
+    fn pad_sql_utf8_multibyte_to_bytes(base_sql: &str, target_bytes: usize) -> String {
+        let prefix = format!("{base_sql} /*");
+        let suffix = "*/";
+        assert!(
+            target_bytes >= prefix.len() + suffix.len(),
+            "target_bytes {target_bytes} too small for `{base_sql}`"
+        );
+        let pad_bytes = target_bytes - prefix.len() - suffix.len();
+        let cjk_count = pad_bytes / 3;
+        let rem = pad_bytes % 3;
+        let mut out = String::with_capacity(target_bytes);
+        out.push_str(&prefix);
+        for _ in 0..cjk_count {
+            out.push('中');
+        }
+        for _ in 0..rem {
+            out.push('x');
+        }
+        out.push_str(suffix);
+        assert_eq!(out.len(), target_bytes);
+        assert!(
+            out.chars().count() < target_bytes / 2,
+            "multibyte SQL must have far fewer chars than bytes"
+        );
+        out
+    }
+
+    fn make_ascii_payload(prefix: &str, target_bytes: usize) -> String {
+        let suffix = "_END";
+        assert!(target_bytes >= prefix.len() + suffix.len());
+        let mut out = String::with_capacity(target_bytes);
+        out.push_str(prefix);
+        let fill = target_bytes - prefix.len() - suffix.len();
+        for _ in 0..fill {
+            out.push('p');
+        }
+        out.push_str(suffix);
+        assert_eq!(out.len(), target_bytes);
+        out
+    }
+
+    fn make_utf8_multibyte_payload(target_bytes: usize) -> String {
+        let emoji_count = target_bytes / 4;
+        let rem = target_bytes % 4;
+        let mut out = String::with_capacity(target_bytes);
+        for _ in 0..emoji_count {
+            out.push('😀');
+        }
+        match rem {
+            0 => {}
+            1 => out.push('a'),
+            2 => out.push('é'),
+            3 => out.push('中'),
+            _ => unreachable!(),
+        }
+        assert_eq!(out.len(), target_bytes);
+        if target_bytes >= 16 {
+            assert!(
+                out.chars().count() * 3 < target_bytes,
+                "4-byte UTF-8 payload must have far fewer chars ({}) than bytes ({target_bytes})",
+                out.chars().count()
+            );
+        }
+        out
+    }
+
+    fn make_binary_payload(target_bytes: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(target_bytes);
+        for i in 0..target_bytes {
+            out.push((i % 251) as u8);
+        }
+        if target_bytes >= 4 {
+            out[0] = 0x00;
+            out[1] = 0xff;
+            out[target_bytes - 2] = 0xfe;
+            out[target_bytes - 1] = 0x00;
+        }
+        assert_eq!(out.len(), target_bytes);
+        out
+    }
+
+    fn assert_error_no_leak(
+        frame: &(u8, Vec<u8>),
+        expected_code: &str,
+        expected_substr: &str,
+        label: &str,
+    ) {
+        assert_eq!(
+            frame.0, b'E',
+            "pg_lifecycle_20 ({label}): expected ErrorResponse, got {frame:?}"
+        );
+        let (code, message) = pg16_parse_error(&frame.1);
+        assert_eq!(
+            code, expected_code,
+            "pg_lifecycle_20 ({label}): expected SQLSTATE {expected_code}, got {code} (`{message}`)"
+        );
+        assert!(
+            message.contains(expected_substr),
+            "pg_lifecycle_20 ({label}): expected `{expected_substr}` in `{message}`"
+        );
+        assert!(
+            !message.contains(SENTINEL_SQL_SECRET) && !message.contains(SENTINEL_PARAM_SECRET),
+            "pg_lifecycle_20 ({label}): error leaked sensitive input payload: `{message}`"
+        );
+    }
+
+    fn wait_pg_converged(
+        service: &PgService,
+        expected_active: usize,
+        label: &str,
+    ) -> PgLifecycleResourceSnapshot {
+        let deadline = Instant::now() + CONVERGENCE_TIMEOUT;
+        loop {
+            let snap = service.lifecycle_resource_snapshot();
+            if snap.active == expected_active
+                && snap.sockets == expected_active
+                && snap.workers == expected_active
+                && snap.running_workers == expected_active
+                && snap.finished_worker_handles == 0
+                && snap.pending_join_workers == 0
+                && snap.open_contexts == expected_active
+                && snap.allocated_connection_ids == expected_active
+                && snap.admission.active_unauthenticated_connections == 0
+                && snap.admission.active_authenticated_connections == expected_active
+                && snap.admission.active_executing_queries == 0
+                && snap.admission.active_inflight_commands == 0
+                && snap.admission.active_inflight_bytes == 0
+                && (expected_active > 0
+                    || (snap.objects.active_statements == 0
+                        && snap.objects.active_retired_statements == 0
+                        && snap.objects.active_portals == 0
+                        && snap.objects.active_streaming_portals == 0
+                        && snap.objects.active_statement_bytes == 0
+                        && snap.objects.active_portal_cached_bytes == 0))
+            {
+                return snap;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "pg_lifecycle_20 ({label}): PG resources did not converge to active={expected_active} within {:?}: {snap:?}",
+                    CONVERGENCE_TIMEOUT
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    struct InputBudgetGuard<'a>(&'a PgService);
+    impl<'a> InputBudgetGuard<'a> {
+        fn install(service: &'a PgService, budget: PgInputBudget) -> Self {
+            service.set_input_budget_for_test(Some(budget));
+            assert_eq!(service.input_budget(), budget);
+            Self(service)
+        }
+    }
+    impl Drop for InputBudgetGuard<'_> {
+        fn drop(&mut self) {
+            self.0.set_input_budget_for_test(None);
+        }
+    }
+
+    let mut verified_subscenarios = 0usize;
+
+    // =========================================================================
+    // Scenario 1: Pre-Allocation Outer Wire Framing Boundary (L=3, L=MAX+1,
+    //   0xffffffff) via `read_message_with_buffer` — Allocator Must Never Run
+    // =========================================================================
+    {
+        for tag in [b'Q', b'P', b'B'] {
+            for bad_len in [0u32, 3u32, (MAX_MESSAGE + 1) as u32, u32::MAX] {
+                let mut hdr = [0u8; 5];
+                hdr[0] = tag;
+                hdr[1..].copy_from_slice(&bad_len.to_be_bytes());
+                let alloc_calls = AtomicUsize::new(0);
+                let mut reader = hdr.as_slice().chain(io::repeat(0x41).take(16));
+                let err = read_message_with_buffer(&mut reader, FrontendPhase::Ready, |size| {
+                    alloc_calls.fetch_add(1, Ordering::AcqRel);
+                    vec![0u8; size]
+                })
+                .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(
+                    alloc_calls.load(Ordering::Acquire),
+                    0,
+                    "outer framing reject (tag={}, len={bad_len}) must not allocate body",
+                    tag as char
+                );
+            }
+        }
+        // Legal outer frame bounds: L = 4 (empty body) and L = MAX_MESSAGE (1 MiB)
+        for valid_len in [4usize, MAX_MESSAGE - 1, MAX_MESSAGE] {
+            let body_len = valid_len - 4;
+            let mut hdr = [0u8; 5];
+            hdr[0] = b'B';
+            hdr[1..].copy_from_slice(&(valid_len as u32).to_be_bytes());
+            let alloc_calls = AtomicUsize::new(0);
+            let mut reader = hdr.as_slice().chain(io::repeat(0x42).take(body_len as u64));
+            let (tag, body) =
+                read_message_with_buffer(&mut reader, FrontendPhase::Ready, |size| {
+                    alloc_calls.fetch_add(1, Ordering::AcqRel);
+                    vec![0u8; size]
+                })
+                .unwrap();
+            assert_eq!(tag, b'B');
+            assert_eq!(body.len(), body_len);
+            assert_eq!(alloc_calls.load(Ordering::Acquire), 1);
+        }
+        verified_subscenarios += 1;
+    }
+
+    // =========================================================================
+    // Real Dual-Listener Canonical Server Setup (PG + MySQL on shared Domain)
+    // =========================================================================
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = start_client_server(domain.clone(), Some(0));
+    struct CloseServer<'a>(&'a crate::server::Server);
+    impl Drop for CloseServer<'_> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _close = CloseServer(&server);
+    let pg_addr = server.postgres_listener_addr().unwrap();
+    let mysql_addr = server.listener_addr().unwrap();
+    let service = server.postgres_service_for_test();
+    assert_eq!(service.input_budget(), PgInputBudget::default());
+
+    let db = format!(
+        "pg_lifecycle_20_db_{}_{}",
+        std::process::id(),
+        pg_addr.port()
+    );
+    native.execute(&format!("CREATE DATABASE {db}")).unwrap();
+
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let cleanup = Cleanup(|| {
+        service.set_input_budget_for_test(None);
+        server.close();
+        let drop_db = native.execute(&format!("DROP DATABASE IF EXISTS {db}"));
+        if !std::thread::panicking() {
+            drop_db.unwrap();
+            assert!(service.is_stopped_for_test());
+            assert!(server.is_shutdown());
+            let snap = service.lifecycle_resource_snapshot();
+            assert_eq!(snap.active, 0);
+            assert_eq!(snap.sockets, 0);
+            assert_eq!(snap.workers, 0);
+            assert_eq!(snap.running_workers, 0);
+            assert_eq!(snap.finished_worker_handles, 0);
+            assert_eq!(snap.pending_join_workers, 0);
+            assert_eq!(snap.completed_workers, snap.spawned_workers);
+            assert_eq!(snap.joined_workers, snap.spawned_workers);
+            assert_eq!(snap.open_contexts, 0);
+            assert_eq!(snap.allocated_connection_ids, 0);
+            assert_eq!(snap.objects.active_statements, 0);
+            assert_eq!(snap.objects.active_retired_statements, 0);
+            assert_eq!(snap.objects.active_portals, 0);
+            assert_eq!(snap.objects.active_streaming_portals, 0);
+            assert_eq!(snap.objects.active_statement_bytes, 0);
+            assert_eq!(snap.objects.active_portal_cached_bytes, 0);
+            assert_eq!(snap.admission.active_unauthenticated_connections, 0);
+            assert_eq!(snap.admission.active_authenticated_connections, 0);
+            assert_eq!(snap.admission.active_executing_queries, 0);
+            assert_eq!(snap.admission.active_inflight_commands, 0);
+            assert_eq!(snap.admission.active_inflight_bytes, 0);
+            assert!(
+                TcpStream::connect_timeout(&pg_addr, Duration::from_secs(1)).is_err(),
+                "pg_lifecycle_20: PG listener remained open after shutdown"
+            );
+            assert!(
+                TcpStream::connect_timeout(&mysql_addr, Duration::from_secs(1)).is_err(),
+                "pg_lifecycle_20: MySQL listener remained open after shutdown"
+            );
+        }
+    });
+
+    wait_pg_converged(&service, 0, "initial_zero_baseline");
+
+    // Seed baseline fixture table with real values, NULL, empty string, and UTF-8 multibyte.
+    {
+        let (mut setup, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        exec_simple_ok(
+            &mut setup,
+            &format!("CREATE TABLE public.{TABLE} (id INT PRIMARY KEY, n INT, body TEXT)"),
+            "create_table",
+        );
+        pg16_parse_raw(
+            &mut setup,
+            "s_seed",
+            &format!("INSERT INTO public.{TABLE} (id, n, body) VALUES ($1, $2, $3)"),
+            &[23, 23, 25],
+        );
+        assert_eq!(
+            sync_large(&mut setup),
+            vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+        let seed_rows: [(i32, Option<i32>, Option<&str>); 4] = [
+            (1, Some(10), Some("alpha")),
+            (2, None, None),
+            (3, Some(0), Some("")),
+            (4, Some(-42), Some("中文-café-😀")),
+        ];
+        for (id, n, body) in seed_rows {
+            let id_s = id.to_string();
+            let n_s = n.map(|v| v.to_string());
+            pg16_bind_raw(
+                &mut setup,
+                "",
+                "s_seed",
+                &[],
+                &[
+                    Some(id_s.as_bytes()),
+                    n_s.as_deref().map(str::as_bytes),
+                    body.map(str::as_bytes),
+                ],
+                &[],
+            );
+            pg16_execute(&mut setup, "", 0);
+            let res = sync_large(&mut setup);
+            assert_eq!(
+                res,
+                vec![
+                    (b'2', vec![]),
+                    (b'C', b"INSERT 0 1\0".to_vec()),
+                    (b'Z', vec![b'I']),
+                ]
+            );
+        }
+        pg16_close(&mut setup, b'S', "s_seed");
+        assert_eq!(
+            sync_large(&mut setup),
+            vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+        pg16_terminate(setup);
+    }
+    wait_pg_converged(&service, 0, "after_seed");
+
+    let table_oid = crate::pg_oid::table_oid(
+        domain
+            .info_schema()
+            .TableByName(
+                &astersql_infoschema::CiString::new(&db),
+                &astersql_infoschema::CiString::new(TABLE),
+            )
+            .unwrap()
+            .Meta()
+            .id,
+    )
+    .unwrap();
+
+    let expected_s0: Vec<Vec<Option<Vec<u8>>>> = vec![
+        vec![
+            Some(b"1".to_vec()),
+            Some(b"10".to_vec()),
+            Some(b"alpha".to_vec()),
+        ],
+        vec![Some(b"2".to_vec()), None, None],
+        vec![Some(b"3".to_vec()), Some(b"0".to_vec()), Some(Vec::new())],
+        vec![
+            Some(b"4".to_vec()),
+            Some(b"-42".to_vec()),
+            Some("中文-café-😀".as_bytes().to_vec()),
+        ],
+    ];
+    let expected_s0_desc = vec![
+        Pg16Field {
+            name: "id".to_owned(),
+            table_oid,
+            attnum: 1,
+            type_oid: 23,
+            typlen: 4,
+            typmod: -1,
+            format: 0,
+        },
+        Pg16Field {
+            name: "n".to_owned(),
+            table_oid,
+            attnum: 2,
+            type_oid: 23,
+            typlen: 4,
+            typmod: -1,
+            format: 0,
+        },
+        Pg16Field {
+            name: "body".to_owned(),
+            table_oid,
+            attnum: 3,
+            type_oid: 25,
+            typlen: -1,
+            typmod: -1,
+            format: 0,
+        },
+    ];
+
+    let select_all_sql = format!("SELECT id, n, body FROM public.{TABLE} ORDER BY id");
+    let mysql_all_sql = format!("SELECT id, n, body FROM {db}.{TABLE} ORDER BY id");
+
+    let mut mysql = TcpStream::connect(mysql_addr).unwrap();
+    mysql.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    mysql.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    mysql_handshake(&mut mysql);
+
+    let assert_mysql_s0 = |sock: &mut TcpStream, label: &str| {
+        assert_eq!(
+            mysql_query(sock, &mysql_all_sql),
+            expected_s0,
+            "pg_lifecycle_20 ({label}): MySQL table state diverged from S0"
+        );
+    };
+    let assert_pg_s0 = |sock: &mut TcpStream, label: &str| {
+        let msgs = exec_simple_ok(sock, &select_all_sql, label);
+        let desc = pg16_parse_row_desc(&msgs[0].1);
+        assert_eq!(
+            desc, expected_s0_desc,
+            "pg_lifecycle_20 ({label}): RowDescription mismatch"
+        );
+        let rows: Vec<Vec<Option<Vec<u8>>>> = msgs
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| pg16_parse_data_row(&m.1))
+            .collect();
+        assert_eq!(rows, expected_s0, "pg_lifecycle_20 ({label}): rows mismatch");
+        assert_eq!(msgs.last(), Some(&(b'Z', vec![b'I'])));
+    };
+
+    assert_mysql_s0(&mut mysql, "initial_mysql");
+
+    // Live TCP outer wire frame L+1 (MAX_MESSAGE + 1) header-only pre-alloc reject.
+    {
+        let (mut raw_over, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        let mut hdr = [0u8; 5];
+        hdr[0] = b'B';
+        hdr[1..].copy_from_slice(&((MAX_MESSAGE + 1) as u32).to_be_bytes());
+        raw_over.write_all(&hdr).unwrap();
+        raw_over.flush().unwrap();
+        let frame = read_large(&mut raw_over);
+        assert_error_no_leak(&frame, "08P01", "invalid message length", "tcp_outer_l_plus_1");
+        let mut eof_buf = [0u8; 1];
+        assert_eq!(raw_over.read(&mut eof_buf).unwrap(), 0);
+        drop(raw_over);
+        wait_pg_converged(&service, 0, "after_tcp_outer_l_plus_1");
+        assert_mysql_s0(&mut mysql, "after_tcp_outer_l_plus_1");
+        verified_subscenarios += 1;
+    }
+
+    // Run full task-20 boundary suite across both Protocol 3.0 and Protocol 3.2.
+    for (proto_label, version) in [("v30", PROTOCOL_VERSION_30), ("v32", PROTOCOL_VERSION)] {
+        service.reset_admission_input_peaks_for_test();
+        service.reset_object_accounting_peaks_for_test();
+
+        let (mut conn_a, _, _) = connect_db(pg_addr, version, &db);
+        let (mut conn_b, _, _) = connect_db(pg_addr, version, &db);
+        assert_pg_s0(&mut conn_b, &format!("{proto_label}/initial_b"));
+
+        // =====================================================================
+        // Scenario 2: Simple Query (Q) SQL Text Budget (512 KiB)
+        //   Empty "", ASCII L-1/L/L+1, UTF-8 multibyte L-1/L/L+1, write guard,
+        //   explicit tx T -> E -> 25P02 -> ROLLBACK -> I, and recovery.
+        // =====================================================================
+        {
+            let empty_msgs = query_large(&mut conn_a, "");
+            assert_eq!(
+                empty_msgs,
+                vec![(b'I', vec![]), (b'Z', vec![b'I'])],
+                "{proto_label}/q_empty"
+            );
+
+            for (kind, sql) in [
+                (
+                    "ascii_l_minus_1",
+                    pad_sql_ascii_to_bytes(&select_all_sql, spec.max_sql_text_bytes - 1),
+                ),
+                (
+                    "ascii_l",
+                    pad_sql_ascii_to_bytes(&select_all_sql, spec.max_sql_text_bytes),
+                ),
+                (
+                    "utf8_l_minus_1",
+                    pad_sql_utf8_multibyte_to_bytes(&select_all_sql, spec.max_sql_text_bytes - 1),
+                ),
+                (
+                    "utf8_l",
+                    pad_sql_utf8_multibyte_to_bytes(&select_all_sql, spec.max_sql_text_bytes),
+                ),
+            ] {
+                let label = format!("{proto_label}/q_{kind}");
+                let msgs = exec_simple_ok(&mut conn_a, &sql, &label);
+                let rows: Vec<Vec<Option<Vec<u8>>>> = msgs
+                    .iter()
+                    .filter(|m| m.0 == b'D')
+                    .map(|m| pg16_parse_data_row(&m.1))
+                    .collect();
+                assert_eq!(rows, expected_s0, "{label}: rows mismatch");
+                assert_eq!(msgs.last(), Some(&(b'Z', vec![b'I'])));
+            }
+
+            let snap_before_q_over = service.admission_input_snapshot();
+            assert_eq!(snap_before_q_over.peak_sql_text_bytes, spec.max_sql_text_bytes);
+
+            // L+1 ASCII write query (with sentinel) + L+1 UTF-8 multibyte query
+            let over_write_base = format!(
+                "INSERT INTO public.{TABLE} (id, n, body) VALUES (901, 1, '{SENTINEL_SQL_SECRET}')"
+            );
+            let q_over_ascii =
+                pad_sql_ascii_to_bytes(&over_write_base, spec.max_sql_text_bytes + 1);
+            let q_over_utf8 = pad_sql_utf8_multibyte_to_bytes(
+                &over_write_base,
+                spec.max_sql_text_bytes + 1,
+            );
+            for (kind, sql) in [("ascii_l_plus_1", q_over_ascii), ("utf8_l_plus_1", q_over_utf8)] {
+                let label = format!("{proto_label}/q_{kind}");
+                let before_rej = service.admission_input_snapshot().total_rejected_sql_text_budget;
+                let msgs = query_large(&mut conn_a, &sql);
+                assert_eq!(msgs.len(), 2, "{label}: expected [E, Z(I)], got {msgs:?}");
+                assert_error_no_leak(&msgs[0], "54000", "SQL text exceeds", &label);
+                assert_eq!(msgs[1], (b'Z', vec![b'I']));
+                let after = service.admission_input_snapshot();
+                assert_eq!(after.total_rejected_sql_text_budget, before_rej + 1);
+                assert_eq!(after.peak_sql_text_bytes, spec.max_sql_text_bytes);
+                assert_pg_s0(&mut conn_b, &format!("{label}/b_no_write"));
+                assert_mysql_s0(&mut mysql, &format!("{label}/m_no_write"));
+                assert_pg_s0(&mut conn_a, &format!("{label}/a_recovered"));
+            }
+
+            // Explicit transaction: stage INSERT, hit Q L+1 -> E -> 25P02 -> ROLLBACK -> I.
+            exec_simple_ok(&mut conn_a, "BEGIN", &format!("{proto_label}/q_tx_begin"));
+            let ins_stage = exec_simple_ok(
+                &mut conn_a,
+                &format!("INSERT INTO public.{TABLE} (id, n, body) VALUES (902, 2, 'stage')"),
+                &format!("{proto_label}/q_tx_stage"),
+            );
+            assert_eq!(ins_stage.last(), Some(&(b'Z', vec![b'T'])));
+            let q_over_tx =
+                pad_sql_ascii_to_bytes(&select_all_sql, spec.max_sql_text_bytes + 1);
+            let tx_err = query_large(&mut conn_a, &q_over_tx);
+            assert_eq!(tx_err.len(), 2);
+            assert_error_no_leak(&tx_err[0], "54000", "SQL text exceeds", &format!("{proto_label}/q_tx_over"));
+            assert_eq!(tx_err[1], (b'Z', vec![b'E']));
+            let aborted = query_large(&mut conn_a, "SELECT 1");
+            assert_error_no_leak(&aborted[0], "25P02", "aborted", &format!("{proto_label}/q_tx_25p02"));
+            assert_eq!(aborted.last(), Some(&(b'Z', vec![b'E'])));
+            let rb = exec_simple_ok(&mut conn_a, "ROLLBACK", &format!("{proto_label}/q_tx_rb"));
+            assert_eq!(rb.last(), Some(&(b'Z', vec![b'I'])));
+            assert_pg_s0(&mut conn_b, &format!("{proto_label}/q_tx_b_s0"));
+            assert_mysql_s0(&mut mysql, &format!("{proto_label}/q_tx_m_s0"));
+            assert_pg_s0(&mut conn_a, &format!("{proto_label}/q_tx_a_recovered"));
+            verified_subscenarios += 1;
+        }
+
+        // =====================================================================
+        // Scenario 3: Extended Parse (P) SQL Text Budget (512 KiB)
+        //   Empty "", ASCII & UTF-8 multibyte L-1/L/L+1, queued write discard,
+        //   no half-registered statement/portal, Sync recovery.
+        // =====================================================================
+        {
+            pg16_parse_raw(&mut conn_a, "s_empty_p", "", &[]);
+            pg16_bind_raw(&mut conn_a, "p_empty_p", "s_empty_p", &[], &[], &[]);
+            pg16_describe(&mut conn_a, b'P', "p_empty_p");
+            pg16_execute(&mut conn_a, "p_empty_p", 0);
+            pg16_close(&mut conn_a, b'S', "s_empty_p");
+            let empty_p = sync_large(&mut conn_a);
+            assert_eq!(
+                empty_p.iter().map(|m| m.0).collect::<Vec<_>>(),
+                b"12nI3Z",
+                "{proto_label}/parse_empty"
+            );
+            assert_eq!(empty_p.last(), Some(&(b'Z', vec![b'I'])));
+
+            for (kind, sql) in [
+                (
+                    "ascii_l_minus_1",
+                    pad_sql_ascii_to_bytes(&select_all_sql, spec.max_sql_text_bytes - 1),
+                ),
+                (
+                    "ascii_l",
+                    pad_sql_ascii_to_bytes(&select_all_sql, spec.max_sql_text_bytes),
+                ),
+                (
+                    "utf8_l_minus_1",
+                    pad_sql_utf8_multibyte_to_bytes(&select_all_sql, spec.max_sql_text_bytes - 1),
+                ),
+                (
+                    "utf8_l",
+                    pad_sql_utf8_multibyte_to_bytes(&select_all_sql, spec.max_sql_text_bytes),
+                ),
+            ] {
+                let label = format!("{proto_label}/parse_{kind}");
+                let sname = format!("s_p_{kind}");
+                let pname = format!("p_p_{kind}");
+                pg16_parse_raw(&mut conn_a, &sname, &sql, &[]);
+                pg16_bind_raw(&mut conn_a, &pname, &sname, &[], &[], &[]);
+                pg16_execute(&mut conn_a, &pname, 0);
+                let msgs = sync_large(&mut conn_a);
+                assert_eq!(msgs[0], (b'1', vec![]), "{label}: ParseComplete");
+                assert_eq!(msgs[1], (b'2', vec![]), "{label}: BindComplete");
+                let rows: Vec<Vec<Option<Vec<u8>>>> = msgs
+                    .iter()
+                    .filter(|m| m.0 == b'D')
+                    .map(|m| pg16_parse_data_row(&m.1))
+                    .collect();
+                assert_eq!(rows, expected_s0, "{label}: rows mismatch");
+                assert_eq!(msgs.last(), Some(&(b'Z', vec![b'I'])));
+
+                pg16_close(&mut conn_a, b'S', &sname);
+                assert_eq!(
+                    sync_large(&mut conn_a),
+                    vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+                );
+                assert_eq!(service.object_accounting_snapshot().active_statements, 0);
+                assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+            }
+
+            // Parse L+1 (ASCII + UTF-8 multibyte) with queued Bind/Execute/INSERT discarded until Sync.
+            let over_p_base = format!(
+                "INSERT INTO public.{TABLE} (id, n, body) VALUES (903, 3, '{SENTINEL_SQL_SECRET}')"
+            );
+            for (kind, sql) in [
+                (
+                    "ascii_l_plus_1",
+                    pad_sql_ascii_to_bytes(&over_p_base, spec.max_sql_text_bytes + 1),
+                ),
+                (
+                    "utf8_l_plus_1",
+                    pad_sql_utf8_multibyte_to_bytes(&over_p_base, spec.max_sql_text_bytes + 1),
+                ),
+            ] {
+                let label = format!("{proto_label}/parse_{kind}");
+                let before_rej = service.admission_input_snapshot().total_rejected_sql_text_budget;
+                pg16_parse_raw(&mut conn_a, "s_over_p", &sql, &[]);
+                pg16_bind_raw(&mut conn_a, "p_over_p", "s_over_p", &[], &[], &[]);
+                pg16_execute(&mut conn_a, "p_over_p", 0);
+                pg16_parse_raw(
+                    &mut conn_a,
+                    "s_skip_after_p",
+                    &format!("INSERT INTO public.{TABLE} (id, n, body) VALUES (904, 4, 'skip')"),
+                    &[],
+                );
+                pg16_bind_raw(&mut conn_a, "p_skip_after_p", "s_skip_after_p", &[], &[], &[]);
+                pg16_execute(&mut conn_a, "p_skip_after_p", 0);
+                let msgs = sync_large(&mut conn_a);
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    b"EZ",
+                    "{label}: queued frames must be discarded until Sync"
+                );
+                assert_error_no_leak(&msgs[0], "54000", "SQL text exceeds", &label);
+                assert_eq!(msgs[1], (b'Z', vec![b'I']));
+                assert_eq!(
+                    service.admission_input_snapshot().total_rejected_sql_text_budget,
+                    before_rej + 1
+                );
+                assert_eq!(service.object_accounting_snapshot().active_statements, 0);
+                assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+
+                // Prove neither statement nor portal was half-registered.
+                for (kind_code, obj, expected_err) in [
+                    (b'S', "s_over_p", "26000"),
+                    (b'S', "s_skip_after_p", "26000"),
+                    (b'P', "p_over_p", "34000"),
+                ] {
+                    pg16_describe(&mut conn_a, kind_code, obj);
+                    let desc_err = sync_large(&mut conn_a);
+                    assert_eq!(desc_err.len(), 2);
+                    assert_eq!(pg16_parse_error(&desc_err[0].1).0, expected_err);
+                    assert_eq!(desc_err[1], (b'Z', vec![b'I']));
+                }
+                assert_pg_s0(&mut conn_b, &format!("{label}/b_no_write"));
+                assert_mysql_s0(&mut mysql, &format!("{label}/m_no_write"));
+            }
+            verified_subscenarios += 1;
+        }
+
+        // Prepare reusable statements for Bind single-param, total-param, and mismatch tests.
+        pg16_parse_raw(
+            &mut conn_a,
+            "s_single_text",
+            "SELECT $1::text AS payload, $2::int4 AS tag",
+            &[25, 23],
+        );
+        pg16_parse_raw(
+            &mut conn_a,
+            "s_single_bin",
+            "SELECT $1::bytea AS raw_bin, $2::text AS note",
+            &[17, 25],
+        );
+        pg16_parse_raw(
+            &mut conn_a,
+            "s_ins",
+            &format!("INSERT INTO public.{TABLE} (id, n, body) VALUES ($1, $2, $3)"),
+            &[23, 23, 25],
+        );
+        pg16_parse_raw(
+            &mut conn_a,
+            "s_multi",
+            "SELECT $1::text AS a, $2::text AS b, $3::text AS c, $4::text AS d, $5::text AS e",
+            &[25, 25, 25, 25, 25],
+        );
+        assert_eq!(
+            sync_large(&mut conn_a)
+                .iter()
+                .map(|m| m.0)
+                .collect::<Vec<_>>(),
+            b"1111Z"
+        );
+
+        // =====================================================================
+        // Scenario 4: Extended Bind (B) Single-Parameter Budget (256 KiB)
+        //   NULL, "", ASCII L-1/L/L+1, UTF-8 multibyte L-1/L/L+1, binary bytea
+        //   L-1/L/L+1, invalid UTF-8 pre-decode proof, queued write discard,
+        //   implicit extended tx rollback, and post-Sync legal Bind recovery.
+        // =====================================================================
+        {
+            // Control: NULL and empty string "" distinct roundtrip + RowDescription OIDs.
+            pg16_bind_raw(
+                &mut conn_a,
+                "p_null_empty",
+                "s_single_text",
+                &[0, 0],
+                &[Some(b""), None],
+                &[0, 0],
+            );
+            pg16_describe(&mut conn_a, b'P', "p_null_empty");
+            pg16_execute(&mut conn_a, "p_null_empty", 0);
+            let ne_msgs = sync_large(&mut conn_a);
+            assert_eq!(ne_msgs.iter().map(|m| m.0).collect::<Vec<_>>(), b"2TDCZ");
+            let ne_desc = pg16_parse_row_desc(&ne_msgs[1].1);
+            assert_eq!(ne_desc.len(), 2);
+            assert_eq!((ne_desc[0].type_oid, ne_desc[1].type_oid), (25, 23));
+            assert_eq!(
+                pg16_parse_data_row(&ne_msgs[2].1),
+                vec![Some(Vec::new()), None],
+                "{proto_label}/single_empty_and_null"
+            );
+
+            // Text single param at L-1 (262_143) and L (262_144): ASCII & UTF-8 multibyte.
+            for (kind, payload, tag_val) in [
+                (
+                    "ascii_l_minus_1",
+                    make_ascii_payload("S1M_", spec.max_single_param_bytes - 1),
+                    Some(b"101".as_slice()),
+                ),
+                (
+                    "ascii_l",
+                    make_ascii_payload("S1E_", spec.max_single_param_bytes),
+                    None,
+                ),
+                (
+                    "utf8_l_minus_1",
+                    make_utf8_multibyte_payload(spec.max_single_param_bytes - 1),
+                    Some(b"102".as_slice()),
+                ),
+                (
+                    "utf8_l",
+                    make_utf8_multibyte_payload(spec.max_single_param_bytes),
+                    None,
+                ),
+            ] {
+                let label = format!("{proto_label}/bind_single_{kind}");
+                pg16_bind_raw(
+                    &mut conn_a,
+                    "",
+                    "s_single_text",
+                    &[0, 0],
+                    &[Some(payload.as_bytes()), tag_val],
+                    &[0, 0],
+                );
+                pg16_execute(&mut conn_a, "", 0);
+                let msgs = sync_large(&mut conn_a);
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    b"2DCZ",
+                    "{label}: unexpected messages"
+                );
+                let row = pg16_parse_data_row(&msgs[1].1);
+                assert_eq!(row[0].as_deref(), Some(payload.as_bytes()), "{label}: text");
+                assert_eq!(row[1].as_deref(), tag_val, "{label}: tag/NULL");
+            }
+
+            // Binary bytea single param at L-1 (262_143) and L (262_144) + empty text param "".
+            for (kind, payload) in [
+                (
+                    "bin_l_minus_1",
+                    make_binary_payload(spec.max_single_param_bytes - 1),
+                ),
+                ("bin_l", make_binary_payload(spec.max_single_param_bytes)),
+            ] {
+                let label = format!("{proto_label}/bind_single_{kind}");
+                pg16_bind_raw(
+                    &mut conn_a,
+                    "",
+                    "s_single_bin",
+                    &[1, 0],
+                    &[Some(payload.as_slice()), Some(b"")],
+                    &[1, 0],
+                );
+                pg16_execute(&mut conn_a, "", 0);
+                let msgs = sync_large(&mut conn_a);
+                assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), b"2DCZ");
+                let row = pg16_parse_data_row(&msgs[1].1);
+                assert_eq!(row[0].as_deref(), Some(payload.as_slice()), "{label}: bytea");
+                assert_eq!(row[1].as_deref(), Some(b"".as_slice()), "{label}: empty text");
+            }
+
+            assert_eq!(
+                service.admission_input_snapshot().peak_single_param_bytes,
+                spec.max_single_param_bytes
+            );
+
+            // L+1 (262_145) rejections:
+            // (a) ASCII with secret sentinel on INSERT + queued valid INSERT -> 54000, no portal, no write.
+            let over_ascii = make_ascii_payload(
+                &format!("{SENTINEL_PARAM_SECRET}_"),
+                spec.max_single_param_bytes + 1,
+            );
+            {
+                let label = format!("{proto_label}/bind_single_ascii_l_plus_1");
+                let before_rej = service
+                    .admission_input_snapshot()
+                    .total_rejected_single_param_budget;
+                pg16_bind_raw(
+                    &mut conn_a,
+                    "p_over_single",
+                    "s_ins",
+                    &[0, 0, 0],
+                    &[Some(b"910"), Some(b"1"), Some(over_ascii.as_bytes())],
+                    &[],
+                );
+                pg16_execute(&mut conn_a, "p_over_single", 0);
+                pg16_bind_raw(
+                    &mut conn_a,
+                    "p_skip_single",
+                    "s_ins",
+                    &[0, 0, 0],
+                    &[Some(b"911"), Some(b"2"), Some(b"must_not_run")],
+                    &[],
+                );
+                pg16_execute(&mut conn_a, "p_skip_single", 0);
+                let msgs = sync_large(&mut conn_a);
+                assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
+                assert_error_no_leak(&msgs[0], "54000", "single bind parameter exceeds", &label);
+                assert_eq!(msgs[1], (b'Z', vec![b'I']));
+                let after = service.admission_input_snapshot();
+                assert_eq!(after.total_rejected_single_param_budget, before_rej + 1);
+                assert_eq!(after.peak_single_param_bytes, spec.max_single_param_bytes);
+                assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+
+                for pname in ["p_over_single", "p_skip_single"] {
+                    pg16_describe(&mut conn_a, b'P', pname);
+                    let d = sync_large(&mut conn_a);
+                    assert_eq!(pg16_parse_error(&d[0].1).0, "34000");
+                    assert_eq!(d[1], (b'Z', vec![b'I']));
+                }
+                assert_pg_s0(&mut conn_b, &format!("{label}/b_no_write"));
+                assert_mysql_s0(&mut mysql, &format!("{label}/m_no_write"));
+            }
+
+            // (b) UTF-8 multibyte L+1 (262_145 bytes, only 65_537 chars << 262_144) -> 54000.
+            {
+                let label = format!("{proto_label}/bind_single_utf8_l_plus_1");
+                let over_utf8 = make_utf8_multibyte_payload(spec.max_single_param_bytes + 1);
+                let before_rej = service
+                    .admission_input_snapshot()
+                    .total_rejected_single_param_budget;
+                pg16_bind_raw(
+                    &mut conn_a,
+                    "p_over_utf8",
+                    "s_single_text",
+                    &[0, 0],
+                    &[Some(over_utf8.as_bytes()), None],
+                    &[0, 0],
+                );
+                let msgs = sync_large(&mut conn_a);
+                assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
+                assert_error_no_leak(&msgs[0], "54000", "single bind parameter exceeds", &label);
+                assert_eq!(
+                    service
+                        .admission_input_snapshot()
+                        .total_rejected_single_param_budget,
+                    before_rej + 1
+                );
+            }
+
+            // (c) Pre-decode proof: invalid UTF-8 [0xff; 262_145] MUST reject as 54000
+            //     (BEFORE UTF-8 decode), while [0xff, 0xfe] within budget rejects as 22021.
+            {
+                let small_bad_utf8 = [0xffu8, 0xfe];
+                pg16_bind_raw(
+                    &mut conn_a,
+                    "p_bad_utf8_small",
+                    "s_single_text",
+                    &[0, 0],
+                    &[Some(&small_bad_utf8), None],
+                    &[0, 0],
+                );
+                let small_msgs = sync_large(&mut conn_a);
+                assert_eq!(small_msgs.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
+                assert_error_no_leak(
+                    &small_msgs[0],
+                    "22021",
+                    "not UTF-8",
+                    &format!("{proto_label}/small_invalid_utf8"),
+                );
+
+                let over_bad_utf8 = vec![0xffu8; spec.max_single_param_bytes + 1];
+                let before_rej = service
+                    .admission_input_snapshot()
+                    .total_rejected_single_param_budget;
+                pg16_bind_raw(
+                    &mut conn_a,
+                    "p_bad_utf8_over",
+                    "s_single_text",
+                    &[0, 0],
+                    &[Some(&over_bad_utf8), None],
+                    &[0, 0],
+                );
+                let over_msgs = sync_large(&mut conn_a);
+                assert_eq!(over_msgs.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
+                assert_error_no_leak(
+                    &over_msgs[0],
+                    "54000",
+                    "single bind parameter exceeds",
+                    &format!("{proto_label}/over_invalid_utf8_pre_decode"),
+                );
+                assert_eq!(
+                    service
+                        .admission_input_snapshot()
+                        .total_rejected_single_param_budget,
+                    before_rej + 1
+                );
+            }
+
+            // (d) Binary bytea L+1 (262_145) -> 54000.
+            {
+                let over_bin = make_binary_payload(spec.max_single_param_bytes + 1);
+                let before_rej = service
+                    .admission_input_snapshot()
+                    .total_rejected_single_param_budget;
+                pg16_bind_raw(
+                    &mut conn_a,
+                    "p_over_bin",
+                    "s_single_bin",
+                    &[1, 0],
+                    &[Some(&over_bin), Some(b"")],
+                    &[1, 0],
+                );
+                let msgs = sync_large(&mut conn_a);
+                assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
+                assert_error_no_leak(
+                    &msgs[0],
+                    "54000",
+                    "single bind parameter exceeds",
+                    &format!("{proto_label}/bind_single_bin_l_plus_1"),
+                );
+                assert_eq!(
+                    service
+                        .admission_input_snapshot()
+                        .total_rejected_single_param_budget,
+                    before_rej + 1
+                );
+            }
+
+            // (e) Implicit extended transaction rollback: execute legal INSERT + Flush
+            //     (uncommitted), then oversized Bind -> 54000 + Sync rolls back prior write!
+            {
+                pg16_bind_raw(
+                    &mut conn_a,
+                    "p_imp_ok",
+                    "s_ins",
+                    &[0, 0, 0],
+                    &[Some(b"912"), Some(b"12"), Some(b"staged_implicit")],
+                    &[],
+                );
+                pg16_execute(&mut conn_a, "p_imp_ok", 0);
+                pg16_flush(&mut conn_a);
+                assert_eq!(read_large(&mut conn_a), (b'2', vec![]));
+                assert_eq!(read_large(&mut conn_a), (b'C', b"INSERT 0 1\0".to_vec()));
+                assert_pg_s0(&mut conn_b, &format!("{proto_label}/imp_pre_sync_b"));
+
+                pg16_bind_raw(
+                    &mut conn_a,
+                    "p_imp_over",
+                    "s_ins",
+                    &[0, 0, 0],
+                    &[Some(b"913"), Some(b"13"), Some(over_ascii.as_bytes())],
+                    &[],
+                );
+                pg16_execute(&mut conn_a, "p_imp_over", 0);
+                let msgs = sync_large(&mut conn_a);
+                assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
+                assert_error_no_leak(
+                    &msgs[0],
+                    "54000",
+                    "single bind parameter exceeds",
+                    &format!("{proto_label}/imp_over"),
+                );
+                assert_eq!(msgs[1], (b'Z', vec![b'I']));
+                assert_pg_s0(&mut conn_b, &format!("{proto_label}/imp_rolled_back_b"));
+                assert_mysql_s0(&mut mysql, &format!("{proto_label}/imp_rolled_back_m"));
+            }
+
+            // (f) Post-Sync legal Bind succeeds cleanly on the same connection.
+            pg16_bind_raw(
+                &mut conn_a,
+                "p_after_single_recover",
+                "s_single_text",
+                &[0, 0],
+                &[Some("恢复成功-😀".as_bytes()), Some(b"77")],
+                &[0, 0],
+            );
+            pg16_execute(&mut conn_a, "p_after_single_recover", 0);
+            let ok_msgs = sync_large(&mut conn_a);
+            assert_eq!(ok_msgs.iter().map(|m| m.0).collect::<Vec<_>>(), b"2DCZ");
+            assert_eq!(
+                pg16_parse_data_row(&ok_msgs[1].1),
+                vec![
+                    Some("恢复成功-😀".as_bytes().to_vec()),
+                    Some(b"77".to_vec()),
+                ]
+            );
+            verified_subscenarios += 1;
+        }
+
+        // =====================================================================
+        // Scenario 5: Extended Bind (B) Cumulative Total Parameter Budget (512 KiB)
+        //   Multiple individually-legal params (each <= 256 KiB) + NULL + "" + UTF-8
+        //   at L-1 (524_287), L (524_288), L+1 (524_289) in idle & explicit tx.
+        // =====================================================================
+        {
+            let p_full = make_ascii_payload("TOT_A_", spec.max_single_param_bytes);
+            let p_utf8_minus_1 = make_utf8_multibyte_payload(spec.max_single_param_bytes - 1);
+            let p_utf8_exact = make_utf8_multibyte_payload(spec.max_single_param_bytes);
+            assert_eq!(
+                p_full.len() + p_utf8_minus_1.len(),
+                spec.max_bind_total_param_bytes - 1
+            );
+            assert_eq!(
+                p_full.len() + p_utf8_exact.len(),
+                spec.max_bind_total_param_bytes
+            );
+
+            // L-1 = 524_287 (with empty "" and NULL contributing 0 bytes)
+            pg16_bind_raw(
+                &mut conn_a,
+                "",
+                "s_multi",
+                &[0, 0, 0, 0, 0],
+                &[
+                    Some(p_full.as_bytes()),
+                    Some(p_utf8_minus_1.as_bytes()),
+                    Some(b""),
+                    None,
+                    Some(b""),
+                ],
+                &[0, 0, 0, 0, 0],
+            );
+            pg16_execute(&mut conn_a, "", 0);
+            let lm1 = sync_large(&mut conn_a);
+            assert_eq!(lm1.iter().map(|m| m.0).collect::<Vec<_>>(), b"2DCZ");
+            let lm1_row = pg16_parse_data_row(&lm1[1].1);
+            assert_eq!(lm1_row[0].as_deref(), Some(p_full.as_bytes()));
+            assert_eq!(lm1_row[1].as_deref(), Some(p_utf8_minus_1.as_bytes()));
+            assert_eq!(lm1_row[2].as_deref(), Some(b"".as_slice()));
+            assert_eq!(lm1_row[3], None);
+            assert_eq!(lm1_row[4].as_deref(), Some(b"".as_slice()));
+
+            // L = 524_288 (exact cumulative ceiling, with empty "" and NULL)
+            pg16_bind_raw(
+                &mut conn_a,
+                "",
+                "s_multi",
+                &[0, 0, 0, 0, 0],
+                &[
+                    Some(p_full.as_bytes()),
+                    Some(p_utf8_exact.as_bytes()),
+                    Some(b""),
+                    None,
+                    Some(b""),
+                ],
+                &[0, 0, 0, 0, 0],
+            );
+            pg16_execute(&mut conn_a, "", 0);
+            let leq = sync_large(&mut conn_a);
+            assert_eq!(leq.iter().map(|m| m.0).collect::<Vec<_>>(), b"2DCZ");
+            let leq_row = pg16_parse_data_row(&leq[1].1);
+            assert_eq!(leq_row[0].as_deref(), Some(p_full.as_bytes()));
+            assert_eq!(leq_row[1].as_deref(), Some(p_utf8_exact.as_bytes()));
+            assert_eq!(leq_row[2].as_deref(), Some(b"".as_slice()));
+            assert_eq!(leq_row[3], None);
+            assert_eq!(leq_row[4].as_deref(), Some(b"".as_slice()));
+            assert_eq!(
+                service.admission_input_snapshot().peak_bind_total_param_bytes,
+                spec.max_bind_total_param_bytes
+            );
+
+            // L+1 = 524_289: 262_144 + 262_144 + 1 + NULL + "" (every single param <= 262_144!)
+            let before = service.admission_input_snapshot();
+            pg16_bind_raw(
+                &mut conn_a,
+                "p_tot_over",
+                "s_multi",
+                &[0, 0, 0, 0, 0],
+                &[
+                    Some(p_full.as_bytes()),
+                    Some(p_utf8_exact.as_bytes()),
+                    Some(b"x"),
+                    None,
+                    Some(b""),
+                ],
+                &[0, 0, 0, 0, 0],
+            );
+            pg16_execute(&mut conn_a, "p_tot_over", 0);
+            let over_tot = sync_large(&mut conn_a);
+            assert_eq!(over_tot.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
+            assert_error_no_leak(
+                &over_tot[0],
+                "54000",
+                "total bind parameters exceed",
+                &format!("{proto_label}/bind_total_l_plus_1"),
+            );
+            assert_eq!(over_tot[1], (b'Z', vec![b'I']));
+            let after = service.admission_input_snapshot();
+            assert_eq!(
+                after.total_rejected_bind_total_param_budget,
+                before.total_rejected_bind_total_param_budget + 1
+            );
+            assert_eq!(
+                after.total_rejected_single_param_budget,
+                before.total_rejected_single_param_budget
+            );
+            assert_eq!(
+                after.peak_bind_total_param_bytes,
+                spec.max_bind_total_param_bytes
+            );
+            pg16_describe(&mut conn_a, b'P', "p_tot_over");
+            let d = sync_large(&mut conn_a);
+            assert_eq!(pg16_parse_error(&d[0].1).0, "34000");
+            assert_eq!(d[1], (b'Z', vec![b'I']));
+
+            // Explicit tx: stage INSERT, hit cumulative Bind L+1 -> E -> 25P02 -> ROLLBACK -> I.
+            exec_simple_ok(&mut conn_a, "BEGIN", &format!("{proto_label}/tot_tx_begin"));
+            pg16_bind_raw(
+                &mut conn_a,
+                "p_tot_stage",
+                "s_ins",
+                &[0, 0, 0],
+                &[Some(b"920"), Some(b"20"), Some(b"stage_tot")],
+                &[],
+            );
+            pg16_execute(&mut conn_a, "p_tot_stage", 0);
+            assert_eq!(
+                sync_large(&mut conn_a)
+                    .iter()
+                    .map(|m| m.0)
+                    .collect::<Vec<_>>(),
+                b"2CZ"
+            );
+            pg16_bind_raw(
+                &mut conn_a,
+                "p_tot_tx_over",
+                "s_multi",
+                &[0, 0, 0, 0, 0],
+                &[
+                    Some(p_full.as_bytes()),
+                    Some(p_utf8_exact.as_bytes()),
+                    Some(b"z"),
+                    None,
+                    Some(b""),
+                ],
+                &[0, 0, 0, 0, 0],
+            );
+            let tx_tot_err = sync_large(&mut conn_a);
+            assert_eq!(tx_tot_err.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
+            assert_error_no_leak(
+                &tx_tot_err[0],
+                "54000",
+                "total bind parameters exceed",
+                &format!("{proto_label}/tot_tx_over"),
+            );
+            assert_eq!(tx_tot_err[1], (b'Z', vec![b'E']));
+            let tx_aborted = query_large(&mut conn_a, "SELECT 1");
+            assert_eq!(pg16_parse_error(&tx_aborted[0].1).0, "25P02");
+            assert_eq!(tx_aborted.last(), Some(&(b'Z', vec![b'E'])));
+            let tx_rb = exec_simple_ok(&mut conn_a, "ROLLBACK", &format!("{proto_label}/tot_tx_rb"));
+            assert_eq!(tx_rb.last(), Some(&(b'Z', vec![b'I'])));
+            assert_pg_s0(&mut conn_b, &format!("{proto_label}/tot_tx_b_s0"));
+            assert_mysql_s0(&mut mysql, &format!("{proto_label}/tot_tx_m_s0"));
+            verified_subscenarios += 1;
+        }
+
+        // =====================================================================
+        // Scenario 6: Parameter Count Budget (max_bind_param_count = 1_024)
+        //   L-1 (1_023) & L (1_024) real parameterized execution with NULLs,
+        //   L+1 (1_025) rejected pre-alloc in Parse (explicit OIDs & SQL-inferred),
+        //   plus Bind-side count check via tight override guard + Sync recovery.
+        // =====================================================================
+        {
+            for count in [spec.max_bind_param_count - 1, spec.max_bind_param_count] {
+                let label = format!("{proto_label}/param_count_{count}");
+                let placeholders = (1..=count)
+                    .map(|i| format!("${i}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT id, n, body FROM public.{TABLE} WHERE id IN ({placeholders}) ORDER BY id"
+                );
+                let oids = vec![23u32; count];
+                let sname = format!("s_cnt_{count}");
+                pg16_parse_raw(&mut conn_a, &sname, &sql, &oids);
+                let mut raw_vals: Vec<Option<&[u8]>> = vec![Some(b"999999"); count];
+                raw_vals[0] = Some(b"1");
+                raw_vals[count / 2] = None;
+                raw_vals[count - 1] = Some(b"4");
+                pg16_bind_raw(&mut conn_a, "", &sname, &[], &raw_vals, &[]);
+                pg16_execute(&mut conn_a, "", 0);
+                let msgs = sync_large(&mut conn_a);
+                assert_eq!(msgs[0], (b'1', vec![]), "{label}: ParseComplete");
+                assert_eq!(msgs[1], (b'2', vec![]), "{label}: BindComplete");
+                let rows: Vec<Vec<Option<Vec<u8>>>> = msgs
+                    .iter()
+                    .filter(|m| m.0 == b'D')
+                    .map(|m| pg16_parse_data_row(&m.1))
+                    .collect();
+                assert_eq!(
+                    rows,
+                    vec![expected_s0[0].clone(), expected_s0[3].clone()],
+                    "{label}: expected rows 1 & 4 with NULL inside IN list"
+                );
+                assert_eq!(msgs.last(), Some(&(b'Z', vec![b'I'])));
+
+                pg16_close(&mut conn_a, b'S', &sname);
+                assert_eq!(
+                    sync_large(&mut conn_a),
+                    vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+                );
+            }
+            assert_eq!(
+                service.admission_input_snapshot().peak_bind_param_count,
+                spec.max_bind_param_count
+            );
+
+            // L+1 = 1_025 via explicit OIDs in Parse -> 54000 pre-alloc.
+            {
+                let over_count = spec.max_bind_param_count + 1;
+                let before_rej = service
+                    .admission_input_snapshot()
+                    .total_rejected_bind_param_count_budget;
+                let placeholders = (1..=over_count)
+                    .map(|i| format!("${i}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT id FROM public.{TABLE} WHERE id IN ({placeholders})"
+                );
+                let oids = vec![23u32; over_count];
+                pg16_parse_raw(&mut conn_a, "s_cnt_over_oid", &sql, &oids);
+                let msgs = sync_large(&mut conn_a);
+                assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
+                assert_error_no_leak(
+                    &msgs[0],
+                    "54000",
+                    "parameter count exceeds",
+                    &format!("{proto_label}/param_count_1025_explicit_oids"),
+                );
+                assert_eq!(
+                    service
+                        .admission_input_snapshot()
+                        .total_rejected_bind_param_count_budget,
+                    before_rej + 1
+                );
+                pg16_describe(&mut conn_a, b'S', "s_cnt_over_oid");
+                let d = sync_large(&mut conn_a);
+                assert_eq!(pg16_parse_error(&d[0].1).0, "26000");
+                assert_eq!(d[1], (b'Z', vec![b'I']));
+            }
+
+            // L+1 = 1_025 via SQL-inferred placeholders (0 explicit OIDs) in Parse -> 54000 pre-prepare.
+            {
+                let over_count = spec.max_bind_param_count + 1;
+                let before_rej = service
+                    .admission_input_snapshot()
+                    .total_rejected_bind_param_count_budget;
+                let placeholders = (1..=over_count)
+                    .map(|i| format!("${i}::int4"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT id FROM public.{TABLE} WHERE id IN ({placeholders})"
+                );
+                pg16_parse_raw(&mut conn_a, "s_cnt_over_sql", &sql, &[]);
+                let msgs = sync_large(&mut conn_a);
+                assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
+                assert_error_no_leak(
+                    &msgs[0],
+                    "54000",
+                    "parameter count exceeds",
+                    &format!("{proto_label}/param_count_1025_inferred"),
+                );
+                assert_eq!(
+                    service
+                        .admission_input_snapshot()
+                        .total_rejected_bind_param_count_budget,
+                    before_rej + 1
+                );
+                pg16_describe(&mut conn_a, b'S', "s_cnt_over_sql");
+                let d = sync_large(&mut conn_a);
+                assert_eq!(pg16_parse_error(&d[0].1).0, "26000");
+                assert_eq!(d[1], (b'Z', vec![b'I']));
+            }
+
+            // Bind-side max_bind_param_count defense-in-depth check on already-prepared 5-param stmt.
+            {
+                let before_rej = service
+                    .admission_input_snapshot()
+                    .total_rejected_bind_param_count_budget;
+                let tight = InputBudgetGuard::install(
+                    &service,
+                    PgInputBudget {
+                        max_bind_param_count: 4,
+                        ..PgInputBudget::default()
+                    },
+                );
+                pg16_bind_raw(
+                    &mut conn_a,
+                    "p_cnt_bind_over",
+                    "s_multi",
+                    &[],
+                    &[Some(b"a"), Some(b"b"), Some(b"c"), Some(b"d"), Some(b"e")],
+                    &[],
+                );
+                let msgs = sync_large(&mut conn_a);
+                assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
+                assert_error_no_leak(
+                    &msgs[0],
+                    "54000",
+                    "parameter count exceeds",
+                    &format!("{proto_label}/bind_param_count_over"),
+                );
+                assert_eq!(
+                    service
+                        .admission_input_snapshot()
+                        .total_rejected_bind_param_count_budget,
+                    before_rej + 1
+                );
+                drop(tight);
+                pg16_describe(&mut conn_a, b'P', "p_cnt_bind_over");
+                let d = sync_large(&mut conn_a);
+                assert_eq!(pg16_parse_error(&d[0].1).0, "34000");
+                assert_eq!(d[1], (b'Z', vec![b'I']));
+            }
+            verified_subscenarios += 1;
+        }
+
+        // =====================================================================
+        // Scenario 7: Internal Length Mismatches (08P01, Complete Legal Outer
+        //   Frame, Pre-Decode / No Portal / No Write, Sync Recovery Idle & Tx)
+        // =====================================================================
+        {
+            let mut b_neg2 = b"p_mism\0s_single_text\0\0\0\0\x02".to_vec();
+            b_neg2.extend_from_slice(&(-2i32).to_be_bytes());
+            b_neg2.extend_from_slice(&(-1i32).to_be_bytes());
+            b_neg2.extend_from_slice(&0i16.to_be_bytes());
+
+            let mut b_i32_min = b"p_mism\0s_single_text\0\0\0\0\x02".to_vec();
+            b_i32_min.extend_from_slice(&i32::MIN.to_be_bytes());
+            b_i32_min.extend_from_slice(&(-1i32).to_be_bytes());
+            b_i32_min.extend_from_slice(&0i16.to_be_bytes());
+
+            let mut b_claim_500k_trunc = b"p_mism\0s_single_text\0\0\0\0\x02".to_vec();
+            b_claim_500k_trunc.extend_from_slice(&500_000i32.to_be_bytes());
+            b_claim_500k_trunc.extend_from_slice(b"abcd");
+
+            let mut b_trailing = b"p_mism\0s_single_text\0\0\0\0\x02".to_vec();
+            b_trailing.extend_from_slice(&2i32.to_be_bytes());
+            b_trailing.extend_from_slice(b"ok");
+            b_trailing.extend_from_slice(&(-1i32).to_be_bytes());
+            b_trailing.extend_from_slice(&0i16.to_be_bytes());
+            b_trailing.push(0xAA);
+
+            let mut b_huge_pfmt_trunc = b"p_mism\0s_single_text\0".to_vec();
+            b_huge_pfmt_trunc.extend_from_slice(&32_767i16.to_be_bytes());
+
+            let mut b_wrong_pcnt = b"p_mism\0s_single_text\0\0\0\0\x01".to_vec();
+            b_wrong_pcnt.extend_from_slice(&(-1i32).to_be_bytes());
+            b_wrong_pcnt.extend_from_slice(&0i16.to_be_bytes());
+
+            let mut b_wrong_rfmt = b"p_mism\0s_single_text\0\0\0\0\x02".to_vec();
+            b_wrong_rfmt.extend_from_slice(&(-1i32).to_be_bytes());
+            b_wrong_rfmt.extend_from_slice(&(-1i32).to_be_bytes());
+            b_wrong_rfmt.extend_from_slice(&3i16.to_be_bytes());
+            b_wrong_rfmt.extend_from_slice(&0i16.to_be_bytes());
+            b_wrong_rfmt.extend_from_slice(&0i16.to_be_bytes());
+            b_wrong_rfmt.extend_from_slice(&0i16.to_be_bytes());
+
+            let mut p_trunc_oids = b"s_mism\0SELECT $1::int4, $2::int4\0".to_vec();
+            p_trunc_oids.extend_from_slice(&2i16.to_be_bytes());
+            p_trunc_oids.extend_from_slice(&[0, 0, 0, 23, 0]);
+
+            let mut p_trailing = b"s_mism\0SELECT 1\0".to_vec();
+            p_trailing.extend_from_slice(&0i16.to_be_bytes());
+            p_trailing.push(0x55);
+
+            let mismatch_cases: [(&str, u8, Vec<u8>, &str); 9] = [
+                ("bind_len_neg2", b'B', b_neg2, "invalid parameter length"),
+                ("bind_len_i32_min", b'B', b_i32_min, "invalid parameter length"),
+                (
+                    "bind_len_exceeds_body",
+                    b'B',
+                    b_claim_500k_trunc,
+                    "truncated extended message",
+                ),
+                ("bind_trailing_byte", b'B', b_trailing, "trailing message bytes"),
+                (
+                    "bind_huge_pfmt_trunc",
+                    b'B',
+                    b_huge_pfmt_trunc,
+                    "truncated extended message",
+                ),
+                ("bind_wrong_pcnt", b'B', b_wrong_pcnt, "parameter count mismatch"),
+                (
+                    "bind_wrong_rfmt",
+                    b'B',
+                    b_wrong_rfmt,
+                    "result format count mismatch",
+                ),
+                (
+                    "parse_trunc_oids",
+                    b'P',
+                    p_trunc_oids,
+                    "truncated extended message",
+                ),
+                ("parse_trailing", b'P', p_trailing, "trailing message bytes"),
+            ];
+
+            for (case_name, tag, body, expected_msg) in mismatch_cases {
+                let label = format!("{proto_label}/mismatch/{case_name}");
+                send(&mut conn_a, tag, &body);
+                // Queue a legal write after the bad frame; it must be skipped until Sync.
+                pg16_bind_raw(
+                    &mut conn_a,
+                    "p_skip_mism",
+                    "s_ins",
+                    &[0, 0, 0],
+                    &[Some(b"930"), Some(b"30"), Some(b"must_skip")],
+                    &[],
+                );
+                pg16_execute(&mut conn_a, "p_skip_mism", 0);
+                let msgs = sync_large(&mut conn_a);
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    b"EZ",
+                    "{label}: expected [E, Z(I)]"
+                );
+                assert_error_no_leak(&msgs[0], "08P01", expected_msg, &label);
+                assert_eq!(msgs[1], (b'Z', vec![b'I']));
+                assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+
+                // Verify no half-registered portal or statement and no write.
+                pg16_describe(&mut conn_a, b'P', "p_mism");
+                let dp = sync_large(&mut conn_a);
+                assert_eq!(pg16_parse_error(&dp[0].1).0, "34000");
+                assert_eq!(dp[1], (b'Z', vec![b'I']));
+                pg16_describe(&mut conn_a, b'S', "s_mism");
+                let ds = sync_large(&mut conn_a);
+                assert_eq!(pg16_parse_error(&ds[0].1).0, "26000");
+                assert_eq!(ds[1], (b'Z', vec![b'I']));
+                assert_pg_s0(&mut conn_b, &format!("{label}/b_s0"));
+            }
+
+            // Simple Query Q missing NUL and embedded NUL -> 08P01 + Z(I) recovery.
+            for (kind, raw_q) in [
+                ("q_missing_nul", b"SELECT 1".as_slice()),
+                ("q_embedded_nul", b"SELECT 1\0SELECT 2\0".as_slice()),
+            ] {
+                let label = format!("{proto_label}/mismatch/{kind}");
+                send(&mut conn_a, b'Q', raw_q);
+                let msgs = read_until_ready_large(&mut conn_a);
+                assert_eq!(msgs.len(), 2);
+                assert_error_no_leak(&msgs[0], "08P01", "UTF-8 terminated string", &label);
+                assert_eq!(msgs[1], (b'Z', vec![b'I']));
+            }
+
+            // Explicit tx internal length mismatch -> E -> 25P02 -> ROLLBACK -> I -> legal Bind!
+            exec_simple_ok(&mut conn_a, "BEGIN", &format!("{proto_label}/mism_tx_begin"));
+            pg16_bind_raw(
+                &mut conn_a,
+                "p_mism_stage",
+                "s_ins",
+                &[0, 0, 0],
+                &[Some(b"931"), Some(b"31"), Some(b"stage_mism")],
+                &[],
+            );
+            pg16_execute(&mut conn_a, "p_mism_stage", 0);
+            assert_eq!(
+                sync_large(&mut conn_a)
+                    .iter()
+                    .map(|m| m.0)
+                    .collect::<Vec<_>>(),
+                b"2CZ"
+            );
+            let mut bad_tx = b"p_mism_tx\0s_single_text\0\0\0\0\x02".to_vec();
+            bad_tx.extend_from_slice(&500_000i32.to_be_bytes());
+            bad_tx.extend_from_slice(b"xy");
+            send(&mut conn_a, b'B', &bad_tx);
+            let tx_mism = sync_large(&mut conn_a);
+            assert_eq!(tx_mism.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
+            assert_error_no_leak(
+                &tx_mism[0],
+                "08P01",
+                "truncated extended message",
+                &format!("{proto_label}/mism_tx_err"),
+            );
+            assert_eq!(tx_mism[1], (b'Z', vec![b'E']));
+            let tx_aborted = query_large(&mut conn_a, "SELECT 1");
+            assert_eq!(pg16_parse_error(&tx_aborted[0].1).0, "25P02");
+            assert_eq!(tx_aborted.last(), Some(&(b'Z', vec![b'E'])));
+            let tx_rb = exec_simple_ok(&mut conn_a, "ROLLBACK", &format!("{proto_label}/mism_tx_rb"));
+            assert_eq!(tx_rb.last(), Some(&(b'Z', vec![b'I'])));
+            assert_pg_s0(&mut conn_b, &format!("{proto_label}/mism_tx_b_s0"));
+            assert_mysql_s0(&mut mysql, &format!("{proto_label}/mism_tx_m_s0"));
+
+            // Final post-recovery real Bind + committed INSERT + cleanup DELETE verified on B & M.
+            pg16_bind_raw(
+                &mut conn_a,
+                "p_post_recover_ins",
+                "s_ins",
+                &[0, 0, 0],
+                &[Some(b"5"), Some(b"55"), Some("恢复-ok-😀".as_bytes())],
+                &[],
+            );
+            pg16_execute(&mut conn_a, "p_post_recover_ins", 0);
+            assert_eq!(
+                sync_large(&mut conn_a),
+                vec![
+                    (b'2', vec![]),
+                    (b'C', b"INSERT 0 1\0".to_vec()),
+                    (b'Z', vec![b'I']),
+                ]
+            );
+            let mut expected_plus5 = expected_s0.clone();
+            expected_plus5.push(vec![
+                Some(b"5".to_vec()),
+                Some(b"55".to_vec()),
+                Some("恢复-ok-😀".as_bytes().to_vec()),
+            ]);
+            let b_check = exec_simple_ok(
+                &mut conn_b,
+                &select_all_sql,
+                &format!("{proto_label}/post_recover_b"),
+            );
+            let b_rows: Vec<Vec<Option<Vec<u8>>>> = b_check
+                .iter()
+                .filter(|m| m.0 == b'D')
+                .map(|m| pg16_parse_data_row(&m.1))
+                .collect();
+            assert_eq!(b_rows, expected_plus5);
+            assert_eq!(mysql_query(&mut mysql, &mysql_all_sql), expected_plus5);
+
+            exec_simple_ok(
+                &mut conn_a,
+                &format!("DELETE FROM public.{TABLE} WHERE id = 5"),
+                &format!("{proto_label}/cleanup_row5"),
+            );
+            assert_pg_s0(&mut conn_b, &format!("{proto_label}/restored_b"));
+            assert_mysql_s0(&mut mysql, &format!("{proto_label}/restored_m"));
+            verified_subscenarios += 1;
+        }
+
+        // Close all prepared statements on conn_a and confirm object & admission accounting clean.
+        for sname in ["s_single_text", "s_single_bin", "s_ins", "s_multi"] {
+            pg16_close(&mut conn_a, b'S', sname);
+        }
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![
+                (b'3', vec![]),
+                (b'3', vec![]),
+                (b'3', vec![]),
+                (b'3', vec![]),
+                (b'Z', vec![b'I']),
+            ]
+        );
+        let obj = service.object_accounting_snapshot();
+        assert_eq!(obj.active_statements, 0);
+        assert_eq!(obj.active_portals, 0);
+        assert_eq!(obj.active_statement_bytes, 0);
+        assert_eq!(obj.active_portal_cached_bytes, 0);
+
+        let adm = service.admission_input_snapshot();
+        assert!(adm.total_rejected_sql_text_budget >= 5);
+        assert!(adm.total_rejected_single_param_budget >= 5);
+        assert!(adm.total_rejected_bind_total_param_budget >= 2);
+        assert!(adm.total_rejected_bind_param_count_budget >= 3);
+        assert!(adm.peak_sql_text_bytes <= spec.max_sql_text_bytes);
+        assert!(adm.peak_single_param_bytes <= spec.max_single_param_bytes);
+        assert!(adm.peak_bind_total_param_bytes <= spec.max_bind_total_param_bytes);
+        assert!(adm.peak_bind_param_count <= spec.max_bind_param_count);
+
+        pg16_terminate(conn_a);
+        pg16_terminate(conn_b);
+        wait_pg_converged(&service, 0, &format!("{proto_label}_after_terminate"));
+        assert_mysql_s0(&mut mysql, &format!("{proto_label}_after_terminate"));
+    }
+
+    assert_eq!(
+        verified_subscenarios, 14,
+        "expected 14 distinct verified sub-scenarios across pre-alloc, TCP outer frame, and v3.0/v3.2"
+    );
+
+    // Drop test table outside transaction, confirm 42P01, and verify full convergence.
+    {
+        let (mut cleaner, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        exec_simple_ok(&mut cleaner, &format!("DROP TABLE public.{TABLE}"), "drop_table");
+        let gone = query_large(&mut cleaner, &format!("SELECT 1 FROM public.{TABLE}"));
+        assert_eq!(gone[0].0, b'E');
+        assert_eq!(pg16_parse_error(&gone[0].1).0, "42P01");
+        assert_eq!(gone.last(), Some(&(b'Z', vec![b'I'])));
+        pg16_terminate(cleaner);
+    }
+    wait_pg_converged(&service, 0, "final_before_server_close");
+
+    assert_eq!(
+        mysql_query(&mut mysql, "SELECT 1"),
+        vec![vec![Some(b"1".to_vec())]]
+    );
+    mysql_packet(&mut mysql, 0, &[0x01]); // COM_QUIT
+    drop(mysql);
+    drop(cleanup);
+}
+
+#[test]
+fn pg_lifecycle_21() {
+    use crate::pg_client_integration_test::{
+        mysql_handshake, mysql_packet, mysql_query, start_client_server,
+    };
+    use crate::pg_conn::{
+        MAX_MESSAGE, PG_FROZEN_ADMISSION_BUDGET_SPEC, PG_PIPELINE_SYNC_WIRE_BYTES,
+        PG_PIPELINE_SYNC_WIRE_COMMANDS, PgAdmissionInputSnapshot, PgLifecycleResourceSnapshot,
+        PgPipelineBudget,
+    };
+    use crate::pg_protocol::{PROTOCOL_VERSION, PROTOCOL_VERSION_30};
+    use std::io::{BufRead, BufReader};
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::Barrier;
+    use std::time::Instant;
+
+    const TABLE: &str = "pg_lifecycle_21_probe";
+    const IO_TIMEOUT: Duration = Duration::from_secs(20);
+    const CONVERGENCE_TIMEOUT: Duration =
+        Duration::from_millis(PG_FROZEN_ADMISSION_BUDGET_SPEC.resource_reclaim_deadline_ms);
+    const SENTINEL_SECRET: &str = "PG21_SECRET_PAYLOAD_DO_NOT_LEAK";
+
+    let spec = PG_FROZEN_ADMISSION_BUDGET_SPEC;
+    assert_eq!(spec.policy_version, "pg18-lifecycle-task17-v1");
+    assert_eq!(spec.max_pipeline_inflight_commands, 256);
+    assert_eq!(spec.max_pipeline_inflight_bytes, 2 * 1024 * 1024);
+    assert_eq!(spec.resource_reclaim_deadline_ms, 5_000);
+    assert_eq!(PG_PIPELINE_SYNC_WIRE_COMMANDS, 1);
+    assert_eq!(PG_PIPELINE_SYNC_WIRE_BYTES, 5);
+
+    let default_pipeline_budget = PgPipelineBudget::default();
+    assert_eq!(
+        default_pipeline_budget.max_pipeline_inflight_commands,
+        spec.max_pipeline_inflight_commands
+    );
+    assert_eq!(
+        default_pipeline_budget.max_pipeline_inflight_bytes,
+        spec.max_pipeline_inflight_bytes
+    );
+
+    fn read_large(socket: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut header = [0u8; 5];
+        socket.read_exact(&mut header).unwrap();
+        let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        assert!(
+            (4..=MAX_MESSAGE * 4).contains(&length),
+            "pg_lifecycle_21: unexpected backend frame length {length}"
+        );
+        let mut body = vec![0u8; length - 4];
+        socket.read_exact(&mut body).unwrap();
+        (header[0], body)
+    }
+
+    fn read_until_ready_large(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        let mut messages = Vec::new();
+        loop {
+            let msg = read_large(socket);
+            let done = msg.0 == b'Z';
+            messages.push(msg);
+            if done {
+                return messages;
+            }
+        }
+    }
+
+    fn query_large(socket: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+        let mut body = Vec::with_capacity(sql.len() + 1);
+        body.extend_from_slice(sql.as_bytes());
+        body.push(0);
+        send(socket, b'Q', &body);
+        read_until_ready_large(socket)
+    }
+
+    fn exec_simple_ok(socket: &mut TcpStream, sql: &str, label: &str) -> Vec<(u8, Vec<u8>)> {
+        let msgs = query_large(socket, sql);
+        assert!(
+            !msgs.iter().any(|m| m.0 == b'E'),
+            "pg_lifecycle_21 ({label}): unexpected error: {msgs:?}"
+        );
+        msgs
+    }
+
+    fn sync_large(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        send(socket, b'S', &[]);
+        read_until_ready_large(socket)
+    }
+
+    fn build_bind_frame(
+        portal: &str,
+        stmt: &str,
+        param_fmts: &[i16],
+        params: &[Option<&[u8]>],
+        result_fmts: &[i16],
+    ) -> (u8, Vec<u8>) {
+        let mut body = Vec::new();
+        body.extend_from_slice(portal.as_bytes());
+        body.push(0);
+        body.extend_from_slice(stmt.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&(param_fmts.len() as i16).to_be_bytes());
+        for fmt in param_fmts {
+            body.extend_from_slice(&fmt.to_be_bytes());
+        }
+        body.extend_from_slice(&(params.len() as i16).to_be_bytes());
+        for value in params {
+            match value {
+                None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(bytes) => {
+                    body.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                    body.extend_from_slice(bytes);
+                }
+            }
+        }
+        body.extend_from_slice(&(result_fmts.len() as i16).to_be_bytes());
+        for fmt in result_fmts {
+            body.extend_from_slice(&fmt.to_be_bytes());
+        }
+        (b'B', body)
+    }
+
+    fn build_execute_frame(portal: &str, max_rows: u32) -> (u8, Vec<u8>) {
+        let mut body = Vec::with_capacity(portal.len() + 5);
+        body.extend_from_slice(portal.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&max_rows.to_be_bytes());
+        (b'E', body)
+    }
+
+    fn build_flush_frame() -> (u8, Vec<u8>) {
+        (b'H', Vec::new())
+    }
+
+    fn build_sync_frame() -> (u8, Vec<u8>) {
+        (b'S', Vec::new())
+    }
+
+    fn build_query_frame(sql: &str) -> (u8, Vec<u8>) {
+        let mut body = Vec::with_capacity(sql.len() + 1);
+        body.extend_from_slice(sql.as_bytes());
+        body.push(0);
+        (b'Q', body)
+    }
+
+    fn frame_wire_len(frame: &(u8, Vec<u8>)) -> usize {
+        frame.1.len() + 5
+    }
+
+    /// Write all frames on a cloned socket concurrently while draining backend
+    /// responses until `ReadyForQuery` (`Z`), preventing loopback TCP deadlocks
+    /// on multi-megabyte pipelines.
+    fn send_pipeline_and_read_ready(
+        socket: &mut TcpStream,
+        frames: &[(u8, Vec<u8>)],
+    ) -> Vec<(u8, Vec<u8>)> {
+        let mut writer = socket.try_clone().unwrap();
+        std::thread::scope(|scope| {
+            let write_handle = scope.spawn(move || {
+                for (tag, body) in frames {
+                    send(&mut writer, *tag, body);
+                }
+                writer.flush().unwrap();
+            });
+            let received = read_until_ready_large(socket);
+            write_handle.join().unwrap();
+            received
+        })
+    }
+
+    fn make_ascii_payload(prefix: &str, target_bytes: usize) -> String {
+        let suffix = "_END";
+        assert!(
+            target_bytes >= prefix.len() + suffix.len(),
+            "target_bytes {target_bytes} too small for prefix len {}",
+            prefix.len()
+        );
+        let mut out = String::with_capacity(target_bytes);
+        out.push_str(prefix);
+        let fill = target_bytes - prefix.len() - suffix.len();
+        for _ in 0..fill {
+            out.push('p');
+        }
+        out.push_str(suffix);
+        assert_eq!(out.len(), target_bytes);
+        out
+    }
+
+    fn connect_db(
+        addr: std::net::SocketAddr,
+        version: u32,
+        db: &str,
+    ) -> (TcpStream, u32, Vec<u8>) {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        socket.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+        let body = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0",
+            db.as_bytes(),
+            b"\0\0",
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let startup = read_until_ready_large(&mut socket);
+        assert!(
+            !startup.iter().any(|m| m.0 == b'E'),
+            "pg_lifecycle_21: startup failed for version {version:#x}: {startup:?}"
+        );
+        assert_eq!(startup.last(), Some(&(b'Z', vec![b'I'])));
+        let key = startup
+            .iter()
+            .find(|m| m.0 == b'K')
+            .expect("missing BackendKeyData")
+            .1
+            .clone();
+        let expected_secret_len = if version == PROTOCOL_VERSION_30 { 4 } else { 32 };
+        assert_eq!(key.len(), 4 + expected_secret_len);
+        let pid = u32::from_be_bytes(key[..4].try_into().unwrap());
+        (socket, pid, key)
+    }
+
+    fn assert_error_no_leak(
+        frame: &(u8, Vec<u8>),
+        expected_code: &str,
+        expected_substr: &str,
+        label: &str,
+    ) {
+        assert_eq!(
+            frame.0, b'E',
+            "pg_lifecycle_21 ({label}): expected ErrorResponse, got {frame:?}"
+        );
+        let (code, message) = pg16_parse_error(&frame.1);
+        assert_eq!(
+            code, expected_code,
+            "pg_lifecycle_21 ({label}): expected SQLSTATE {expected_code}, got {code} (`{message}`)"
+        );
+        assert!(
+            message.contains(expected_substr),
+            "pg_lifecycle_21 ({label}): expected `{expected_substr}` in `{message}`"
+        );
+        assert!(
+            !message.contains(SENTINEL_SECRET),
+            "pg_lifecycle_21 ({label}): error leaked sensitive input payload: `{message}`"
+        );
+    }
+
+    fn wait_admission_idle(service: &PgService, label: &str) -> PgAdmissionInputSnapshot {
+        let deadline = Instant::now() + CONVERGENCE_TIMEOUT;
+        loop {
+            let adm = service.admission_input_snapshot();
+            if adm.active_inflight_commands == 0
+                && adm.active_inflight_bytes == 0
+                && adm.active_executing_queries == 0
+            {
+                return adm;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "pg_lifecycle_21 ({label}): admission in-flight did not settle within {:?}: {adm:?}",
+                    CONVERGENCE_TIMEOUT
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_pg_converged(
+        service: &PgService,
+        expected_active: usize,
+        label: &str,
+    ) -> PgLifecycleResourceSnapshot {
+        let deadline = Instant::now() + CONVERGENCE_TIMEOUT;
+        loop {
+            let snap = service.lifecycle_resource_snapshot();
+            if snap.active == expected_active
+                && snap.sockets == expected_active
+                && snap.workers == expected_active
+                && snap.running_workers == expected_active
+                && snap.finished_worker_handles == 0
+                && snap.pending_join_workers == 0
+                && snap.open_contexts == expected_active
+                && snap.allocated_connection_ids == expected_active
+                && snap.admission.active_unauthenticated_connections == 0
+                && snap.admission.active_authenticated_connections == expected_active
+                && snap.admission.active_executing_queries == 0
+                && snap.admission.active_inflight_commands == 0
+                && snap.admission.active_inflight_bytes == 0
+                && (expected_active > 0
+                    || (snap.objects.active_statements == 0
+                        && snap.objects.active_retired_statements == 0
+                        && snap.objects.active_portals == 0
+                        && snap.objects.active_streaming_portals == 0
+                        && snap.objects.active_statement_bytes == 0
+                        && snap.objects.active_portal_cached_bytes == 0))
+            {
+                return snap;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "pg_lifecycle_21 ({label}): PG resources did not converge to active={expected_active} within {:?}: {snap:?}",
+                    CONVERGENCE_TIMEOUT
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    struct PipelineBudgetGuard<'a>(&'a PgService);
+    impl<'a> PipelineBudgetGuard<'a> {
+        fn install(service: &'a PgService, budget: PgPipelineBudget) -> Self {
+            service.set_pipeline_budget_for_test(Some(budget));
+            assert_eq!(service.pipeline_budget(), budget);
+            Self(service)
+        }
+    }
+    impl Drop for PipelineBudgetGuard<'_> {
+        fn drop(&mut self) {
+            self.0.set_pipeline_budget_for_test(None);
+        }
+    }
+
+    /// Build a 64-pair (`B`+`E`) pipeline on `s_sel` plus trailing `Sync` whose
+    /// cumulative wire byte length equals `target_total_wire_bytes` exactly.
+    fn build_exact_byte_select_pipeline(
+        target_total_wire_bytes: usize,
+        max_single_param_bytes: usize,
+    ) -> (Vec<(u8, Vec<u8>)>, Vec<Vec<Option<Vec<u8>>>>) {
+        let target_non_sync = target_total_wire_bytes
+            .checked_sub(PG_PIPELINE_SYNC_WIRE_BYTES)
+            .expect("target must include Sync wire overhead");
+        let mut frames: Vec<(u8, Vec<u8>)> = Vec::with_capacity(129);
+        let mut expected_rows: Vec<Vec<Option<Vec<u8>>>> = Vec::with_capacity(64);
+        let mut non_sync_bytes = 0usize;
+
+        for idx in 0..63usize {
+            let (v_opt, n_opt): (Option<String>, Option<String>) = if idx == 0 {
+                (None, None)
+            } else if idx == 1 {
+                (Some(String::new()), Some("0".to_owned()))
+            } else if idx == 2 {
+                let prefix = "中文-café-😀-";
+                let fill = 32_768 - prefix.len();
+                let mut s = String::with_capacity(32_768);
+                s.push_str(prefix);
+                for _ in 0..fill {
+                    s.push('u');
+                }
+                (Some(s), Some("-2".to_owned()))
+            } else {
+                (
+                    Some(make_ascii_payload(&format!("b{idx:02}_"), 32_768)),
+                    Some(idx.to_string()),
+                )
+            };
+            let b_frame = build_bind_frame(
+                "",
+                "s_sel",
+                &[0, 0],
+                &[
+                    v_opt.as_deref().map(str::as_bytes),
+                    n_opt.as_deref().map(str::as_bytes),
+                ],
+                &[0, 0],
+            );
+            let e_frame = build_execute_frame("", 0);
+            non_sync_bytes += frame_wire_len(&b_frame) + frame_wire_len(&e_frame);
+            expected_rows.push(vec![
+                v_opt.map(String::into_bytes),
+                n_opt.map(String::into_bytes),
+            ]);
+            frames.push(b_frame);
+            frames.push(e_frame);
+        }
+
+        // Pair 63 fills the exact remaining wire bytes down to the single byte.
+        let probe_e = build_execute_frame("", 0);
+        let probe_b_empty = build_bind_frame(
+            "",
+            "s_sel",
+            &[0, 0],
+            &[Some(b""), Some(b"63")],
+            &[0, 0],
+        );
+        let fixed_pair63_bytes = frame_wire_len(&probe_b_empty) + frame_wire_len(&probe_e);
+        assert!(
+            target_non_sync > non_sync_bytes + fixed_pair63_bytes,
+            "remaining bytes too small for pair 63"
+        );
+        let last_text_len = target_non_sync - non_sync_bytes - fixed_pair63_bytes;
+        assert!(
+            last_text_len < max_single_param_bytes,
+            "last text param {last_text_len} must stay well below single-param budget {max_single_param_bytes}"
+        );
+        let last_text = make_ascii_payload("tail63_", last_text_len);
+        let last_b = build_bind_frame(
+            "",
+            "s_sel",
+            &[0, 0],
+            &[Some(last_text.as_bytes()), Some(b"63")],
+            &[0, 0],
+        );
+        let last_e = build_execute_frame("", 0);
+        non_sync_bytes += frame_wire_len(&last_b) + frame_wire_len(&last_e);
+        expected_rows.push(vec![Some(last_text.into_bytes()), Some(b"63".to_vec())]);
+        frames.push(last_b);
+        frames.push(last_e);
+
+        let sync_frame = build_sync_frame();
+        assert_eq!(frame_wire_len(&sync_frame), PG_PIPELINE_SYNC_WIRE_BYTES);
+        assert_eq!(
+            non_sync_bytes + PG_PIPELINE_SYNC_WIRE_BYTES,
+            target_total_wire_bytes
+        );
+        frames.push(sync_frame);
+        (frames, expected_rows)
+    }
+
+    // =========================================================================
+    // Real Dual-Listener Canonical Server Setup (PG + MySQL on shared Domain)
+    // =========================================================================
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = start_client_server(domain.clone(), Some(0));
+    struct CloseServer<'a>(&'a crate::server::Server);
+    impl Drop for CloseServer<'_> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _close = CloseServer(&server);
+    let pg_addr = server.postgres_listener_addr().unwrap();
+    let mysql_addr = server.listener_addr().unwrap();
+    let service = server.postgres_service_for_test();
+    assert_eq!(service.pipeline_budget(), PgPipelineBudget::default());
+
+    let db = format!(
+        "pg_lifecycle_21_db_{}_{}",
+        std::process::id(),
+        pg_addr.port()
+    );
+    native.execute(&format!("CREATE DATABASE {db}")).unwrap();
+
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let cleanup = Cleanup(|| {
+        service.set_pipeline_budget_for_test(None);
+        server.close();
+        let drop_db = native.execute(&format!("DROP DATABASE IF EXISTS {db}"));
+        if !std::thread::panicking() {
+            drop_db.unwrap();
+            assert!(service.is_stopped_for_test());
+            assert!(server.is_shutdown());
+            let snap = service.lifecycle_resource_snapshot();
+            assert_eq!(snap.active, 0);
+            assert_eq!(snap.sockets, 0);
+            assert_eq!(snap.workers, 0);
+            assert_eq!(snap.running_workers, 0);
+            assert_eq!(snap.finished_worker_handles, 0);
+            assert_eq!(snap.pending_join_workers, 0);
+            assert_eq!(snap.completed_workers, snap.spawned_workers);
+            assert_eq!(snap.joined_workers, snap.spawned_workers);
+            assert_eq!(snap.open_contexts, 0);
+            assert_eq!(snap.allocated_connection_ids, 0);
+            assert_eq!(snap.objects.active_statements, 0);
+            assert_eq!(snap.objects.active_retired_statements, 0);
+            assert_eq!(snap.objects.active_portals, 0);
+            assert_eq!(snap.objects.active_streaming_portals, 0);
+            assert_eq!(snap.objects.active_statement_bytes, 0);
+            assert_eq!(snap.objects.active_portal_cached_bytes, 0);
+            assert_eq!(snap.admission.active_unauthenticated_connections, 0);
+            assert_eq!(snap.admission.active_authenticated_connections, 0);
+            assert_eq!(snap.admission.active_executing_queries, 0);
+            assert_eq!(snap.admission.active_inflight_commands, 0);
+            assert_eq!(snap.admission.active_inflight_bytes, 0);
+            assert!(
+                TcpStream::connect_timeout(&pg_addr, Duration::from_secs(1)).is_err(),
+                "pg_lifecycle_21: PG listener remained open after shutdown"
+            );
+            assert!(
+                TcpStream::connect_timeout(&mysql_addr, Duration::from_secs(1)).is_err(),
+                "pg_lifecycle_21: MySQL listener remained open after shutdown"
+            );
+        }
+    });
+
+    wait_pg_converged(&service, 0, "initial_zero_baseline");
+
+    // Seed fixture table with real values, NULL, empty string, and UTF-8 multibyte.
+    {
+        let (mut setup, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        exec_simple_ok(
+            &mut setup,
+            &format!("CREATE TABLE public.{TABLE} (id INT PRIMARY KEY, n INT, body TEXT)"),
+            "create_table",
+        );
+        pg16_parse_raw(
+            &mut setup,
+            "s_seed",
+            &format!("INSERT INTO public.{TABLE} (id, n, body) VALUES ($1, $2, $3)"),
+            &[23, 23, 25],
+        );
+        assert_eq!(
+            sync_large(&mut setup),
+            vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+        let seed_rows: [(i32, Option<i32>, Option<&str>); 4] = [
+            (1, Some(10), Some("alpha")),
+            (2, None, None),
+            (3, Some(0), Some("")),
+            (4, Some(-42), Some("中文-café-😀")),
+        ];
+        for (id, n, body) in seed_rows {
+            let id_s = id.to_string();
+            let n_s = n.map(|v| v.to_string());
+            pg16_bind_raw(
+                &mut setup,
+                "",
+                "s_seed",
+                &[],
+                &[
+                    Some(id_s.as_bytes()),
+                    n_s.as_deref().map(str::as_bytes),
+                    body.map(str::as_bytes),
+                ],
+                &[],
+            );
+            pg16_execute(&mut setup, "", 0);
+            assert_eq!(
+                sync_large(&mut setup),
+                vec![
+                    (b'2', vec![]),
+                    (b'C', b"INSERT 0 1\0".to_vec()),
+                    (b'Z', vec![b'I']),
+                ]
+            );
+        }
+        pg16_close(&mut setup, b'S', "s_seed");
+        assert_eq!(
+            sync_large(&mut setup),
+            vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+        pg16_terminate(setup);
+    }
+    wait_pg_converged(&service, 0, "after_seed");
+
+    let table_oid = crate::pg_oid::table_oid(
+        domain
+            .info_schema()
+            .TableByName(
+                &astersql_infoschema::CiString::new(&db),
+                &astersql_infoschema::CiString::new(TABLE),
+            )
+            .unwrap()
+            .Meta()
+            .id,
+    )
+    .unwrap();
+
+    let expected_s0: Vec<Vec<Option<Vec<u8>>>> = vec![
+        vec![
+            Some(b"1".to_vec()),
+            Some(b"10".to_vec()),
+            Some(b"alpha".to_vec()),
+        ],
+        vec![Some(b"2".to_vec()), None, None],
+        vec![Some(b"3".to_vec()), Some(b"0".to_vec()), Some(Vec::new())],
+        vec![
+            Some(b"4".to_vec()),
+            Some(b"-42".to_vec()),
+            Some("中文-café-😀".as_bytes().to_vec()),
+        ],
+    ];
+    let expected_s0_desc = vec![
+        Pg16Field {
+            name: "id".to_owned(),
+            table_oid,
+            attnum: 1,
+            type_oid: 23,
+            typlen: 4,
+            typmod: -1,
+            format: 0,
+        },
+        Pg16Field {
+            name: "n".to_owned(),
+            table_oid,
+            attnum: 2,
+            type_oid: 23,
+            typlen: 4,
+            typmod: -1,
+            format: 0,
+        },
+        Pg16Field {
+            name: "body".to_owned(),
+            table_oid,
+            attnum: 3,
+            type_oid: 25,
+            typlen: -1,
+            typmod: -1,
+            format: 0,
+        },
+    ];
+
+    let select_all_sql = format!("SELECT id, n, body FROM public.{TABLE} ORDER BY id");
+    let mysql_all_sql = format!("SELECT id, n, body FROM {db}.{TABLE} ORDER BY id");
+    let insert_sql = format!("INSERT INTO public.{TABLE} (id, n, body) VALUES ($1, $2, $3)");
+
+    let mut mysql = TcpStream::connect(mysql_addr).unwrap();
+    mysql.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    mysql.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    mysql_handshake(&mut mysql);
+
+    let assert_mysql_s0 = |sock: &mut TcpStream, label: &str| {
+        assert_eq!(
+            mysql_query(sock, &mysql_all_sql),
+            expected_s0,
+            "pg_lifecycle_21 ({label}): MySQL table state diverged from S0"
+        );
+    };
+    let assert_pg_s0 = |sock: &mut TcpStream, label: &str| {
+        let msgs = exec_simple_ok(sock, &select_all_sql, label);
+        let desc = pg16_parse_row_desc(&msgs[0].1);
+        assert_eq!(
+            desc, expected_s0_desc,
+            "pg_lifecycle_21 ({label}): RowDescription mismatch"
+        );
+        let rows: Vec<Vec<Option<Vec<u8>>>> = msgs
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| pg16_parse_data_row(&m.1))
+            .collect();
+        assert_eq!(rows, expected_s0, "pg_lifecycle_21 ({label}): rows mismatch");
+        assert_eq!(msgs.last(), Some(&(b'Z', vec![b'I'])));
+    };
+
+    assert_mysql_s0(&mut mysql, "initial_mysql");
+    let mut verified_subscenarios = 0usize;
+
+    // =========================================================================
+    // Full Task 21 Suite across both Protocol 3.0 and Protocol 3.2
+    // =========================================================================
+    for (proto_label, version) in [("v30", PROTOCOL_VERSION_30), ("v32", PROTOCOL_VERSION)] {
+        service.reset_admission_input_peaks_for_test();
+        service.reset_object_accounting_peaks_for_test();
+
+        let (mut conn_a, _, _) = connect_db(pg_addr, version, &db);
+        let (mut conn_b, _, _) = connect_db(pg_addr, version, &db);
+        assert_pg_s0(&mut conn_b, &format!("{proto_label}/initial_b"));
+
+        pg16_parse_raw(
+            &mut conn_a,
+            "s_sel",
+            "SELECT $1::text AS v, $2::int4 AS n",
+            &[25, 23],
+        );
+        pg16_parse_raw(&mut conn_a, "s_ins", &insert_sql, &[23, 23, 25]);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'1', vec![]), (b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+
+        // ---------------------------------------------------------------------
+        // Scenario 1: Cumulative Pipeline Command Count Boundary
+        //   L-1 = 255 (127 B+E + S), L = 256 (127 B+E + H + S),
+        //   L+1 = 257 (implicit prefix write + 126 B+E + H + overflowing write
+        //   + queued write/DELETE suffix + Sync rollback & recovery).
+        // ---------------------------------------------------------------------
+        {
+            for (kind, include_flush, expected_cmds) in [
+                ("cmd_l_minus_1", false, spec.max_pipeline_inflight_commands - 1),
+                ("cmd_l", true, spec.max_pipeline_inflight_commands),
+            ] {
+                let label = format!("{proto_label}/{kind}");
+                service.reset_admission_input_peaks_for_test();
+                let mut frames = Vec::with_capacity(expected_cmds);
+                let mut expected_rows = Vec::with_capacity(127);
+                for idx in 0..127usize {
+                    let (v_opt, n_opt): (Option<String>, Option<String>) = match idx {
+                        0 => (None, None),
+                        1 => (Some(String::new()), Some("0".to_owned())),
+                        2 => (Some("中文-café-😀".to_owned()), Some("-7".to_owned())),
+                        _ => (Some(format!("c{idx:03}")), Some(idx.to_string())),
+                    };
+                    frames.push(build_bind_frame(
+                        "",
+                        "s_sel",
+                        &[0, 0],
+                        &[
+                            v_opt.as_deref().map(str::as_bytes),
+                            n_opt.as_deref().map(str::as_bytes),
+                        ],
+                        &[0, 0],
+                    ));
+                    frames.push(build_execute_frame("", 0));
+                    expected_rows.push(vec![
+                        v_opt.map(String::into_bytes),
+                        n_opt.map(String::into_bytes),
+                    ]);
+                }
+                if include_flush {
+                    frames.push(build_flush_frame());
+                }
+                frames.push(build_sync_frame());
+                assert_eq!(frames.len(), expected_cmds);
+
+                let msgs = send_pipeline_and_read_ready(&mut conn_a, &frames);
+                assert!(
+                    !msgs.iter().any(|m| m.0 == b'E'),
+                    "{label}: unexpected error: {msgs:?}"
+                );
+                assert_eq!(msgs.last(), Some(&(b'Z', vec![b'I'])));
+                let rows: Vec<Vec<Option<Vec<u8>>>> = msgs
+                    .iter()
+                    .filter(|m| m.0 == b'D')
+                    .map(|m| pg16_parse_data_row(&m.1))
+                    .collect();
+                assert_eq!(rows, expected_rows, "{label}: rows mismatch");
+
+                let adm = wait_admission_idle(&service, &label);
+                assert_eq!(
+                    adm.peak_conn_inflight_commands, expected_cmds,
+                    "{label}: peak_conn_inflight_commands mismatch: {adm:?}"
+                );
+                assert_eq!(adm.total_rejected_pipeline_inflight_commands_budget, 0);
+                assert_eq!(adm.total_rejected_pipeline_inflight_bytes_budget, 0);
+                assert!(adm.peak_conn_inflight_bytes < spec.max_pipeline_inflight_bytes);
+            }
+
+            // L+1 = 257 with implicit prefix INSERT + write/DELETE suffix after overflow.
+            {
+                let label = format!("{proto_label}/cmd_l_plus_1");
+                service.reset_admission_input_peaks_for_test();
+                let mut frames = Vec::with_capacity(262);
+                // Prefix item 0 (frames 1..=2): implicit-tx INSERT (rolled back on Sync).
+                frames.push(build_bind_frame(
+                    "",
+                    "s_ins",
+                    &[0, 0, 0],
+                    &[Some(b"901"), Some(b"1"), Some(b"prefix_cmd_implicit")],
+                    &[],
+                ));
+                frames.push(build_execute_frame("", 0));
+                // Items 1..=126 (frames 3..=254): 126 legal small reads.
+                for idx in 1..=126usize {
+                    let s = format!("r{idx:03}");
+                    let n = idx.to_string();
+                    frames.push(build_bind_frame(
+                        "",
+                        "s_sel",
+                        &[0, 0],
+                        &[Some(s.as_bytes()), Some(n.as_bytes())],
+                        &[0, 0],
+                    ));
+                    frames.push(build_execute_frame("", 0));
+                }
+                // Frame 255: legal Flush (255 + 1 Sync == 256 == L).
+                frames.push(build_flush_frame());
+                // Frame 256 (overflow: 255 + 1 + 1 == 257 > 256): write Bind with sentinel.
+                frames.push(build_bind_frame(
+                    "",
+                    "s_ins",
+                    &[0, 0, 0],
+                    &[Some(b"902"), Some(b"2"), Some(SENTINEL_SECRET.as_bytes())],
+                    &[],
+                ));
+                // Queued write suffix while failed (must be discarded without executing).
+                frames.push(build_execute_frame("", 0));
+                frames.push(build_bind_frame(
+                    "",
+                    "s_ins",
+                    &[0, 0, 0],
+                    &[Some(b"903"), Some(b"3"), Some(b"suffix_cmd_write")],
+                    &[],
+                ));
+                frames.push(build_execute_frame("", 0));
+                frames.push(build_query_frame(&format!("DELETE FROM public.{TABLE}")));
+                // Trailing valid empty Sync recovers pipeline & rolls back implicit prefix.
+                frames.push(build_sync_frame());
+
+                let msgs = send_pipeline_and_read_ready(&mut conn_a, &frames);
+                assert!(msgs.len() >= 2, "{label}: too few replies: {msgs:?}");
+                let error_frames: Vec<&(u8, Vec<u8>)> =
+                    msgs.iter().filter(|m| m.0 == b'E').collect();
+                assert_eq!(
+                    error_frames.len(),
+                    1,
+                    "{label}: expected exactly 1 ErrorResponse, got {error_frames:?}"
+                );
+                assert_error_no_leak(
+                    &msgs[msgs.len() - 2],
+                    "54000",
+                    "pipeline in-flight command count exceeds",
+                    &label,
+                );
+                assert_eq!(msgs[msgs.len() - 1], (b'Z', vec![b'I']));
+                let insert_completes = msgs
+                    .iter()
+                    .filter(|m| m.0 == b'C' && m.1 == b"INSERT 0 1\0")
+                    .count();
+                assert_eq!(
+                    insert_completes, 1,
+                    "{label}: only pre-limit implicit prefix may have run before rollback"
+                );
+                assert!(
+                    !msgs
+                        .iter()
+                        .any(|m| m.0 == b'C' && m.1.starts_with(b"DELETE")),
+                    "{label}: queued DELETE suffix must never execute"
+                );
+
+                let adm = wait_admission_idle(&service, &label);
+                assert_eq!(adm.total_rejected_pipeline_inflight_commands_budget, 1);
+                assert_eq!(adm.total_rejected_pipeline_inflight_bytes_budget, 0);
+                assert_eq!(
+                    adm.peak_conn_inflight_commands,
+                    spec.max_pipeline_inflight_commands
+                );
+                assert_pg_s0(&mut conn_b, &format!("{label}/b_s0"));
+                assert_mysql_s0(&mut mysql, &format!("{label}/m_s0"));
+                assert_pg_s0(&mut conn_a, &format!("{label}/a_recovered"));
+            }
+            verified_subscenarios += 1;
+        }
+
+        // ---------------------------------------------------------------------
+        // Scenario 2: Cumulative Pipeline Wire Bytes Boundary
+        //   Multiple individually small legal frames (~32 KiB each, <= 135 cmds):
+        //   L-1 = 2 MiB - 1, L = 2 MiB, L+1 = 2 MiB + 1 (implicit prefix write
+        //   + overflowing Bind with sentinel + queued write suffix + Sync).
+        // ---------------------------------------------------------------------
+        {
+            for (kind, target_bytes) in [
+                ("bytes_l_minus_1", spec.max_pipeline_inflight_bytes - 1),
+                ("bytes_l", spec.max_pipeline_inflight_bytes),
+            ] {
+                let label = format!("{proto_label}/{kind}");
+                service.reset_admission_input_peaks_for_test();
+                let (frames, expected_rows) = build_exact_byte_select_pipeline(
+                    target_bytes,
+                    spec.max_single_param_bytes,
+                );
+                assert!(frames.len() < spec.max_pipeline_inflight_commands);
+
+                let msgs = send_pipeline_and_read_ready(&mut conn_a, &frames);
+                assert!(
+                    !msgs.iter().any(|m| m.0 == b'E'),
+                    "{label}: unexpected error: {msgs:?}"
+                );
+                assert_eq!(msgs.last(), Some(&(b'Z', vec![b'I'])));
+                let rows: Vec<Vec<Option<Vec<u8>>>> = msgs
+                    .iter()
+                    .filter(|m| m.0 == b'D')
+                    .map(|m| pg16_parse_data_row(&m.1))
+                    .collect();
+                assert_eq!(rows, expected_rows, "{label}: rows mismatch");
+
+                let adm = wait_admission_idle(&service, &label);
+                assert_eq!(
+                    adm.peak_conn_inflight_bytes, target_bytes,
+                    "{label}: exact peak_conn_inflight_bytes mismatch: {adm:?}"
+                );
+                assert_eq!(adm.peak_conn_inflight_commands, frames.len());
+                assert_eq!(adm.total_rejected_pipeline_inflight_bytes_budget, 0);
+                assert_eq!(adm.total_rejected_pipeline_inflight_commands_budget, 0);
+            }
+
+            // L+1 = 2 MiB + 1 with implicit prefix INSERT + overflowing small Bind + write suffix.
+            {
+                let label = format!("{proto_label}/bytes_l_plus_1");
+                service.reset_admission_input_peaks_for_test();
+                let mut frames: Vec<(u8, Vec<u8>)> = Vec::with_capacity(135);
+                let mut used_non_sync = 0usize;
+
+                // Prefix item 0: implicit-tx INSERT (rolled back on Sync).
+                let pre_b = build_bind_frame(
+                    "",
+                    "s_ins",
+                    &[0, 0, 0],
+                    &[Some(b"911"), Some(b"11"), Some(b"prefix_bytes_implicit")],
+                    &[],
+                );
+                let pre_e = build_execute_frame("", 0);
+                used_non_sync += frame_wire_len(&pre_b) + frame_wire_len(&pre_e);
+                frames.push(pre_b);
+                frames.push(pre_e);
+
+                // 62 small legal reads (~32 KiB each, well under single-frame & command caps).
+                for idx in 0..62usize {
+                    let text = make_ascii_payload(&format!("s{idx:02}_"), 32_768);
+                    let num = idx.to_string();
+                    let b = build_bind_frame(
+                        "",
+                        "s_sel",
+                        &[0, 0],
+                        &[Some(text.as_bytes()), Some(num.as_bytes())],
+                        &[0, 0],
+                    );
+                    let e = build_execute_frame("", 0);
+                    used_non_sync += frame_wire_len(&b) + frame_wire_len(&e);
+                    frames.push(b);
+                    frames.push(e);
+                }
+                assert!(
+                    used_non_sync + PG_PIPELINE_SYNC_WIRE_BYTES
+                        <= spec.max_pipeline_inflight_bytes
+                );
+
+                // Compute exact overflowing Bind frame so `used + over_b + Sync == L + 1`.
+                let target_non_sync_over =
+                    spec.max_pipeline_inflight_bytes + 1 - PG_PIPELINE_SYNC_WIRE_BYTES;
+                let probe_over_b = build_bind_frame(
+                    "",
+                    "s_ins",
+                    &[0, 0, 0],
+                    &[Some(b"912"), Some(b"12"), Some(b"")],
+                    &[],
+                );
+                let over_fixed = frame_wire_len(&probe_over_b);
+                let over_body_len = target_non_sync_over - used_non_sync - over_fixed;
+                assert!(
+                    over_body_len < spec.max_single_param_bytes,
+                    "overflowing Bind body {over_body_len} must stay legal as a single param"
+                );
+                let over_body = make_ascii_payload(SENTINEL_SECRET, over_body_len);
+                let over_b = build_bind_frame(
+                    "",
+                    "s_ins",
+                    &[0, 0, 0],
+                    &[Some(b"912"), Some(b"12"), Some(over_body.as_bytes())],
+                    &[],
+                );
+                assert_eq!(
+                    used_non_sync + frame_wire_len(&over_b) + PG_PIPELINE_SYNC_WIRE_BYTES,
+                    spec.max_pipeline_inflight_bytes + 1
+                );
+                frames.push(over_b);
+                frames.push(build_execute_frame("", 0));
+                // Queued write suffix after overflow (must be discarded).
+                frames.push(build_bind_frame(
+                    "",
+                    "s_ins",
+                    &[0, 0, 0],
+                    &[Some(b"913"), Some(b"13"), Some(b"suffix_bytes_write")],
+                    &[],
+                ));
+                frames.push(build_execute_frame("", 0));
+                frames.push(build_sync_frame());
+                assert!(frames.len() < spec.max_pipeline_inflight_commands);
+
+                let msgs = send_pipeline_and_read_ready(&mut conn_a, &frames);
+                let error_frames: Vec<&(u8, Vec<u8>)> =
+                    msgs.iter().filter(|m| m.0 == b'E').collect();
+                assert_eq!(error_frames.len(), 1, "{label}: expected exactly 1 error");
+                assert_error_no_leak(
+                    &msgs[msgs.len() - 2],
+                    "54000",
+                    "pipeline in-flight byte volume exceeds",
+                    &label,
+                );
+                assert_eq!(msgs[msgs.len() - 1], (b'Z', vec![b'I']));
+                let insert_completes = msgs
+                    .iter()
+                    .filter(|m| m.0 == b'C' && m.1 == b"INSERT 0 1\0")
+                    .count();
+                assert_eq!(insert_completes, 1, "{label}: suffix INSERT must not run");
+
+                let adm = wait_admission_idle(&service, &label);
+                assert_eq!(adm.total_rejected_pipeline_inflight_bytes_budget, 1);
+                assert_eq!(adm.total_rejected_pipeline_inflight_commands_budget, 0);
+                assert!(
+                    adm.peak_conn_inflight_bytes <= spec.max_pipeline_inflight_bytes,
+                    "{label}: peak_conn_inflight_bytes exceeded ceiling: {adm:?}"
+                );
+                assert_pg_s0(&mut conn_b, &format!("{label}/b_s0"));
+                assert_mysql_s0(&mut mysql, &format!("{label}/m_s0"));
+                assert_pg_s0(&mut conn_a, &format!("{label}/a_recovered"));
+            }
+            verified_subscenarios += 1;
+        }
+
+        // ---------------------------------------------------------------------
+        // Scenario 3: Explicit Transaction (BEGIN -> stage INSERT -> pipeline
+        //   overflow (commands & bytes) -> Z('E') -> 25P02 -> ROLLBACK -> I ->
+        //   real committed write & restore).
+        // ---------------------------------------------------------------------
+        {
+            for mode in ["tx_cmd_overflow", "tx_bytes_overflow"] {
+                let label = format!("{proto_label}/{mode}");
+                service.reset_admission_input_peaks_for_test();
+                exec_simple_ok(&mut conn_a, "BEGIN", &format!("{label}/begin"));
+                pg16_bind_raw(
+                    &mut conn_a,
+                    "",
+                    "s_ins",
+                    &[0, 0, 0],
+                    &[Some(b"921"), Some(b"21"), Some(b"explicit_tx_stage")],
+                    &[],
+                );
+                pg16_execute(&mut conn_a, "", 0);
+                let staged = sync_large(&mut conn_a);
+                assert_eq!(
+                    staged.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    b"2CZ",
+                    "{label}: staged insert"
+                );
+                assert_eq!(staged.last(), Some(&(b'Z', vec![b'T'])));
+
+                let frames = if mode == "tx_cmd_overflow" {
+                    let mut f = Vec::with_capacity(260);
+                    for idx in 0..127usize {
+                        let s = format!("tx{idx:03}");
+                        let n = idx.to_string();
+                        f.push(build_bind_frame(
+                            "",
+                            "s_sel",
+                            &[0, 0],
+                            &[Some(s.as_bytes()), Some(n.as_bytes())],
+                            &[0, 0],
+                        ));
+                        f.push(build_execute_frame("", 0));
+                    }
+                    f.push(build_flush_frame());
+                    // Frame 256 overflows commands inside explicit tx.
+                    f.push(build_bind_frame(
+                        "",
+                        "s_ins",
+                        &[0, 0, 0],
+                        &[Some(b"922"), Some(b"22"), Some(SENTINEL_SECRET.as_bytes())],
+                        &[],
+                    ));
+                    f.push(build_execute_frame("", 0));
+                    f.push(build_sync_frame());
+                    f
+                } else {
+                    let mut f = Vec::with_capacity(140);
+                    for idx in 0..65usize {
+                        let text = make_ascii_payload(&format!("tb{idx:02}_"), 32_768);
+                        let n = idx.to_string();
+                        f.push(build_bind_frame(
+                            "",
+                            "s_sel",
+                            &[0, 0],
+                            &[Some(text.as_bytes()), Some(n.as_bytes())],
+                            &[0, 0],
+                        ));
+                        f.push(build_execute_frame("", 0));
+                    }
+                    f.push(build_bind_frame(
+                        "",
+                        "s_ins",
+                        &[0, 0, 0],
+                        &[Some(b"922"), Some(b"22"), Some(SENTINEL_SECRET.as_bytes())],
+                        &[],
+                    ));
+                    f.push(build_execute_frame("", 0));
+                    f.push(build_sync_frame());
+                    f
+                };
+
+                let msgs = send_pipeline_and_read_ready(&mut conn_a, &frames);
+                let expected_substr = if mode == "tx_cmd_overflow" {
+                    "pipeline in-flight command count exceeds"
+                } else {
+                    "pipeline in-flight byte volume exceeds"
+                };
+                assert_error_no_leak(
+                    &msgs[msgs.len() - 2],
+                    "54000",
+                    expected_substr,
+                    &label,
+                );
+                assert_eq!(msgs[msgs.len() - 1], (b'Z', vec![b'E']));
+
+                let adm = wait_admission_idle(&service, &label);
+                assert!(adm.peak_conn_inflight_commands <= spec.max_pipeline_inflight_commands);
+                assert!(adm.peak_conn_inflight_bytes <= spec.max_pipeline_inflight_bytes);
+
+                let aborted = query_large(&mut conn_a, "SELECT 1");
+                assert_error_no_leak(
+                    &aborted[0],
+                    "25P02",
+                    "aborted",
+                    &format!("{label}/25p02"),
+                );
+                assert_eq!(aborted.last(), Some(&(b'Z', vec![b'E'])));
+
+                let rb = exec_simple_ok(&mut conn_a, "ROLLBACK", &format!("{label}/rb"));
+                assert_eq!(rb.last(), Some(&(b'Z', vec![b'I'])));
+                assert_pg_s0(&mut conn_b, &format!("{label}/b_s0"));
+                assert_mysql_s0(&mut mysql, &format!("{label}/m_s0"));
+            }
+
+            // Post-recovery real committed write + cleanup restore verified on B & M.
+            pg16_bind_raw(
+                &mut conn_a,
+                "",
+                "s_ins",
+                &[0, 0, 0],
+                &[Some(b"5"), Some(b"55"), Some("恢复-ok-😀".as_bytes())],
+                &[],
+            );
+            pg16_execute(&mut conn_a, "", 0);
+            assert_eq!(
+                sync_large(&mut conn_a),
+                vec![
+                    (b'2', vec![]),
+                    (b'C', b"INSERT 0 1\0".to_vec()),
+                    (b'Z', vec![b'I']),
+                ]
+            );
+            let mut expected_plus5 = expected_s0.clone();
+            expected_plus5.push(vec![
+                Some(b"5".to_vec()),
+                Some(b"55".to_vec()),
+                Some("恢复-ok-😀".as_bytes().to_vec()),
+            ]);
+            let b_check = exec_simple_ok(
+                &mut conn_b,
+                &select_all_sql,
+                &format!("{proto_label}/post_tx_recover_b"),
+            );
+            let b_rows: Vec<Vec<Option<Vec<u8>>>> = b_check
+                .iter()
+                .filter(|m| m.0 == b'D')
+                .map(|m| pg16_parse_data_row(&m.1))
+                .collect();
+            assert_eq!(b_rows, expected_plus5);
+            assert_eq!(mysql_query(&mut mysql, &mysql_all_sql), expected_plus5);
+
+            exec_simple_ok(
+                &mut conn_a,
+                &format!("DELETE FROM public.{TABLE} WHERE id = 5"),
+                &format!("{proto_label}/cleanup_row5"),
+            );
+            assert_pg_s0(&mut conn_b, &format!("{proto_label}/restored_b"));
+            assert_mysql_s0(&mut mysql, &format!("{proto_label}/restored_m"));
+            verified_subscenarios += 1;
+        }
+
+        // ---------------------------------------------------------------------
+        // Scenario 4: Sync Clears Accounting — Lifetime Read Bytes Must NOT Be
+        //   Treated as Permanent In-Flight (> 4 MiB & > 770 msgs across 8 Syncs
+        //   on the SAME connection succeed with 0 rejections).
+        // ---------------------------------------------------------------------
+        {
+            let label = format!("{proto_label}/sync_clears_lifetime_bytes");
+            service.reset_admission_input_peaks_for_test();
+            for seg in 0..8usize {
+                let mut frames = Vec::with_capacity(97);
+                let mut expected_rows = Vec::with_capacity(48);
+                for idx in 0..48usize {
+                    let payload = make_ascii_payload(&format!("seg{seg}_i{idx:02}_"), 11_000);
+                    let num = idx.to_string();
+                    frames.push(build_bind_frame(
+                        "",
+                        "s_sel",
+                        &[0, 0],
+                        &[Some(payload.as_bytes()), Some(num.as_bytes())],
+                        &[0, 0],
+                    ));
+                    frames.push(build_execute_frame("", 0));
+                    expected_rows.push(vec![Some(payload.into_bytes()), Some(num.into_bytes())]);
+                }
+                frames.push(build_sync_frame());
+                assert_eq!(frames.len(), 97);
+
+                let msgs = send_pipeline_and_read_ready(&mut conn_a, &frames);
+                assert!(
+                    !msgs.iter().any(|m| m.0 == b'E'),
+                    "{label}/seg{seg}: unexpected error: {msgs:?}"
+                );
+                assert_eq!(msgs.last(), Some(&(b'Z', vec![b'I'])));
+                let rows: Vec<Vec<Option<Vec<u8>>>> = msgs
+                    .iter()
+                    .filter(|m| m.0 == b'D')
+                    .map(|m| pg16_parse_data_row(&m.1))
+                    .collect();
+                assert_eq!(rows, expected_rows, "{label}/seg{seg}: rows mismatch");
+
+                let adm_seg = wait_admission_idle(&service, &format!("{label}_seg{seg}"));
+                assert_eq!(adm_seg.active_inflight_commands, 0);
+                assert_eq!(adm_seg.active_inflight_bytes, 0);
+            }
+            let adm = wait_admission_idle(&service, &label);
+            assert!(
+                adm.total_frontend_wire_bytes > (2 * spec.max_pipeline_inflight_bytes) as u64,
+                "{label}: lifetime bytes must exceed 2x pipeline budget: {adm:?}"
+            );
+            assert!(
+                adm.total_frontend_messages > (3 * spec.max_pipeline_inflight_commands) as u64,
+                "{label}: lifetime messages must exceed 3x pipeline command budget: {adm:?}"
+            );
+            assert_eq!(adm.peak_conn_inflight_commands, 97);
+            assert!(
+                adm.peak_conn_inflight_bytes < spec.max_pipeline_inflight_bytes / 2,
+                "{label}: per-segment peak must stay bounded far below lifetime sum: {adm:?}"
+            );
+            assert_eq!(adm.total_rejected_pipeline_inflight_commands_budget, 0);
+            assert_eq!(adm.total_rejected_pipeline_inflight_bytes_budget, 0);
+            verified_subscenarios += 1;
+        }
+
+        // ---------------------------------------------------------------------
+        // Scenario 5: Unsynced EOF, Terminate After Budget Error Without Sync,
+        //   Piggybacked Simple Query `Q` Overflow, and Tight Override Guard.
+        // ---------------------------------------------------------------------
+        {
+            // 5a. Unsynced implicit write + Flush -> EOF releases in-flight & rolls back.
+            {
+                let label = format!("{proto_label}/unsynced_eof_reclaim");
+                let (mut conn_eof, _, _) = connect_db(pg_addr, version, &db);
+                pg16_parse_raw(&mut conn_eof, "s_eof_ins", &insert_sql, &[23, 23, 25]);
+                assert_eq!(
+                    sync_large(&mut conn_eof),
+                    vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+                );
+                pg16_bind_raw(
+                    &mut conn_eof,
+                    "",
+                    "s_eof_ins",
+                    &[0, 0, 0],
+                    &[Some(b"931"), Some(b"31"), Some(b"unsynced_eof_write")],
+                    &[],
+                );
+                pg16_execute(&mut conn_eof, "", 0);
+                pg16_flush(&mut conn_eof);
+                assert_eq!(read_large(&mut conn_eof), (b'2', vec![]));
+                assert_eq!(read_large(&mut conn_eof), (b'C', b"INSERT 0 1\0".to_vec()));
+                let mid = service.admission_input_snapshot();
+                assert!(mid.active_inflight_commands >= 3, "{label}: {mid:?}");
+                assert!(mid.active_inflight_bytes > 0, "{label}: {mid:?}");
+                drop(conn_eof);
+                wait_pg_converged(&service, 2, &label);
+                assert_pg_s0(&mut conn_b, &format!("{label}/b_s0"));
+                assert_mysql_s0(&mut mysql, &format!("{label}/m_s0"));
+            }
+
+            // 5b. Budget error without Sync -> Terminate (`X`) releases in-flight cleanly.
+            {
+                let label = format!("{proto_label}/terminate_after_budget_error");
+                let _tight = PipelineBudgetGuard::install(
+                    &service,
+                    PgPipelineBudget {
+                        max_pipeline_inflight_commands: 6,
+                        max_pipeline_inflight_bytes: 16 * 1024,
+                    },
+                );
+                let (mut conn_term, _, _) = connect_db(pg_addr, version, &db);
+                pg16_parse_raw(
+                    &mut conn_term,
+                    "s_term_sel",
+                    "SELECT $1::text AS v",
+                    &[25],
+                );
+                assert_eq!(
+                    sync_large(&mut conn_term),
+                    vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+                );
+                // 2 B+E pairs + H = 5 frames (5 + 1 Sync = 6 == L); next B overflows (7 > 6).
+                for idx in 0..2usize {
+                    let s = format!("t{idx}");
+                    pg16_bind_raw(&mut conn_term, "", "s_term_sel", &[0], &[Some(s.as_bytes())], &[0]);
+                    pg16_execute(&mut conn_term, "", 0);
+                }
+                pg16_flush(&mut conn_term);
+                pg16_bind_raw(
+                    &mut conn_term,
+                    "",
+                    "s_term_sel",
+                    &[0],
+                    &[Some(SENTINEL_SECRET.as_bytes())],
+                    &[0],
+                );
+                // Read prefix replies + ErrorResponse(54000) without sending Sync.
+                let mut saw_err = false;
+                for _ in 0..8 {
+                    let frame = read_large(&mut conn_term);
+                    if frame.0 == b'E' {
+                        assert_error_no_leak(
+                            &frame,
+                            "54000",
+                            "pipeline in-flight command count exceeds",
+                            &label,
+                        );
+                        saw_err = true;
+                        break;
+                    }
+                }
+                assert!(saw_err, "{label}: expected 54000 error before Terminate");
+                let mid = service.admission_input_snapshot();
+                assert_eq!(mid.active_inflight_commands, 5, "{label}: {mid:?}");
+                pg16_terminate(conn_term);
+                wait_pg_converged(&service, 2, &label);
+            }
+
+            // 5c. Piggybacked Simple Query `Q` on unsynced pipeline overflowing byte budget.
+            {
+                let label = format!("{proto_label}/piggybacked_q_bytes_overflow");
+                service.reset_admission_input_peaks_for_test();
+                let (mut frames, _) = build_exact_byte_select_pipeline(
+                    spec.max_pipeline_inflight_bytes - 1,
+                    spec.max_single_param_bytes,
+                );
+                // Remove trailing Sync so the 2 MiB - 6 pipeline stays unsynced,
+                // then piggyback a write `Q` that crosses 2 MiB.
+                frames.pop();
+                let q_write = build_query_frame(&format!(
+                    "INSERT INTO public.{TABLE} (id, n, body) VALUES (933, 33, '{SENTINEL_SECRET}')"
+                ));
+                frames.push(q_write);
+
+                let msgs = send_pipeline_and_read_ready(&mut conn_a, &frames);
+                assert_error_no_leak(
+                    &msgs[msgs.len() - 2],
+                    "54000",
+                    "pipeline in-flight byte volume exceeds",
+                    &label,
+                );
+                assert_eq!(msgs[msgs.len() - 1], (b'Z', vec![b'I']));
+                let adm = wait_admission_idle(&service, &label);
+                assert_eq!(adm.total_rejected_pipeline_inflight_bytes_budget, 1);
+                assert!(adm.peak_conn_inflight_bytes <= spec.max_pipeline_inflight_bytes);
+                assert_pg_s0(&mut conn_b, &format!("{label}/b_s0"));
+                assert_mysql_s0(&mut mysql, &format!("{label}/m_s0"));
+                assert_pg_s0(&mut conn_a, &format!("{label}/a_recovered"));
+            }
+            verified_subscenarios += 1;
+        }
+
+        pg16_close(&mut conn_a, b'S', "s_sel");
+        pg16_close(&mut conn_a, b'S', "s_ins");
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'3', vec![]), (b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+        let obj = service.object_accounting_snapshot();
+        assert_eq!(obj.active_statements, 0);
+        assert_eq!(obj.active_portals, 0);
+        assert_eq!(obj.active_statement_bytes, 0);
+        assert_eq!(obj.active_portal_cached_bytes, 0);
+
+        pg16_terminate(conn_a);
+        pg16_terminate(conn_b);
+        wait_pg_converged(&service, 0, &format!("{proto_label}_after_terminate"));
+        assert_mysql_s0(&mut mysql, &format!("{proto_label}_after_terminate"));
+    }
+
+    // =========================================================================
+    // Scenario 6: Fixed-Rate & Concurrency Boundedness (4 Simultaneous Workers
+    //   Across v3.0 & v3.2 + Observer B Holding S0 Throughout)
+    // =========================================================================
+    {
+        const CONCURRENCY: usize = 4;
+        const ROUNDS: usize = 4;
+        service.reset_admission_input_peaks_for_test();
+        service.reset_object_accounting_peaks_for_test();
+
+        let (mut obs_b, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        let barrier = Arc::new(Barrier::new(CONCURRENCY));
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(CONCURRENCY);
+            for worker_id in 0..CONCURRENCY {
+                let b_ref = Arc::clone(&barrier);
+                let db_ref = db.as_str();
+                let ins_ref = insert_sql.as_str();
+                let handle = scope.spawn(move || {
+                    let ver = if worker_id % 2 == 0 {
+                        PROTOCOL_VERSION_30
+                    } else {
+                        PROTOCOL_VERSION
+                    };
+                    let (mut sock, _, _) = connect_db(pg_addr, ver, db_ref);
+                    pg16_parse_raw(
+                        &mut sock,
+                        "s_sel",
+                        "SELECT $1::text AS v, $2::int4 AS n",
+                        &[25, 23],
+                    );
+                    pg16_parse_raw(&mut sock, "s_ins", ins_ref, &[23, 23, 25]);
+                    assert_eq!(
+                        sync_large(&mut sock),
+                        vec![(b'1', vec![]), (b'1', vec![]), (b'Z', vec![b'I'])]
+                    );
+
+                    for round in 0..ROUNDS {
+                        b_ref.wait();
+                        if round % 2 == 0 {
+                            // Fixed-rate legal batch: 32 B+E pairs (~256 KiB, 65 cmds).
+                            let mut frames = Vec::with_capacity(65);
+                            for idx in 0..32usize {
+                                let p = make_ascii_payload(
+                                    &format!("w{worker_id}_r{round}_i{idx:02}_"),
+                                    8_192,
+                                );
+                                let n = idx.to_string();
+                                frames.push(build_bind_frame(
+                                    "",
+                                    "s_sel",
+                                    &[0, 0],
+                                    &[Some(p.as_bytes()), Some(n.as_bytes())],
+                                    &[0, 0],
+                                ));
+                                frames.push(build_execute_frame("", 0));
+                            }
+                            frames.push(build_sync_frame());
+                            let msgs = send_pipeline_and_read_ready(&mut sock, &frames);
+                            assert!(
+                                !msgs.iter().any(|m| m.0 == b'E'),
+                                "worker {worker_id} round {round}: unexpected error: {msgs:?}"
+                            );
+                            assert_eq!(msgs.last(), Some(&(b'Z', vec![b'I'])));
+                            assert_eq!(msgs.iter().filter(|m| m.0 == b'D').count(), 32);
+                        } else if worker_id % 2 == 0 {
+                            // Command overflow batch with write suffix + Sync recovery.
+                            let mut frames = Vec::with_capacity(260);
+                            for idx in 0..127usize {
+                                let s = format!("wc{worker_id}_{idx:03}");
+                                let n = idx.to_string();
+                                frames.push(build_bind_frame(
+                                    "",
+                                    "s_sel",
+                                    &[0, 0],
+                                    &[Some(s.as_bytes()), Some(n.as_bytes())],
+                                    &[0, 0],
+                                ));
+                                frames.push(build_execute_frame("", 0));
+                            }
+                            frames.push(build_flush_frame());
+                            let bad_id = format!("{}", 950 + worker_id * 10 + round);
+                            frames.push(build_bind_frame(
+                                "",
+                                "s_ins",
+                                &[0, 0, 0],
+                                &[
+                                    Some(bad_id.as_bytes()),
+                                    Some(b"99"),
+                                    Some(SENTINEL_SECRET.as_bytes()),
+                                ],
+                                &[],
+                            ));
+                            frames.push(build_execute_frame("", 0));
+                            frames.push(build_sync_frame());
+                            let msgs = send_pipeline_and_read_ready(&mut sock, &frames);
+                            assert_error_no_leak(
+                                &msgs[msgs.len() - 2],
+                                "54000",
+                                "pipeline in-flight command count exceeds",
+                                &format!("concurrent_w{worker_id}_r{round}"),
+                            );
+                            assert_eq!(msgs[msgs.len() - 1], (b'Z', vec![b'I']));
+                        } else {
+                            // Byte overflow batch with write suffix + Sync recovery.
+                            let mut frames = Vec::with_capacity(140);
+                            for idx in 0..65usize {
+                                let p = make_ascii_payload(
+                                    &format!("wb{worker_id}_r{round}_{idx:02}_"),
+                                    32_768,
+                                );
+                                let n = idx.to_string();
+                                frames.push(build_bind_frame(
+                                    "",
+                                    "s_sel",
+                                    &[0, 0],
+                                    &[Some(p.as_bytes()), Some(n.as_bytes())],
+                                    &[0, 0],
+                                ));
+                                frames.push(build_execute_frame("", 0));
+                            }
+                            let bad_id = format!("{}", 950 + worker_id * 10 + round);
+                            frames.push(build_bind_frame(
+                                "",
+                                "s_ins",
+                                &[0, 0, 0],
+                                &[
+                                    Some(bad_id.as_bytes()),
+                                    Some(b"99"),
+                                    Some(SENTINEL_SECRET.as_bytes()),
+                                ],
+                                &[],
+                            ));
+                            frames.push(build_execute_frame("", 0));
+                            frames.push(build_sync_frame());
+                            let msgs = send_pipeline_and_read_ready(&mut sock, &frames);
+                            assert_error_no_leak(
+                                &msgs[msgs.len() - 2],
+                                "54000",
+                                "pipeline in-flight byte volume exceeds",
+                                &format!("concurrent_w{worker_id}_r{round}"),
+                            );
+                            assert_eq!(msgs[msgs.len() - 1], (b'Z', vec![b'I']));
+                        }
+                    }
+
+                    pg16_close(&mut sock, b'S', "s_sel");
+                    pg16_close(&mut sock, b'S', "s_ins");
+                    assert_eq!(
+                        sync_large(&mut sock),
+                        vec![(b'3', vec![]), (b'3', vec![]), (b'Z', vec![b'I'])]
+                    );
+                    pg16_terminate(sock);
+                });
+                handles.push(handle);
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+
+        assert_pg_s0(&mut obs_b, "concurrent_after_obs_b");
+        assert_mysql_s0(&mut mysql, "concurrent_after_mysql");
+        let adm = wait_admission_idle(&service, "after_concurrent_workers");
+        assert!(
+            adm.peak_conn_inflight_commands <= spec.max_pipeline_inflight_commands,
+            "concurrent per-conn commands exceeded cap: {adm:?}"
+        );
+        assert!(
+            adm.peak_conn_inflight_bytes <= spec.max_pipeline_inflight_bytes,
+            "concurrent per-conn bytes exceeded cap: {adm:?}"
+        );
+        assert!(
+            adm.peak_inflight_commands <= CONCURRENCY * spec.max_pipeline_inflight_commands,
+            "concurrent global commands exceeded N * cap: {adm:?}"
+        );
+        assert!(
+            adm.peak_inflight_bytes <= CONCURRENCY * spec.max_pipeline_inflight_bytes,
+            "concurrent global bytes exceeded N * cap: {adm:?}"
+        );
+        assert_eq!(adm.total_rejected_pipeline_inflight_commands_budget, 4);
+        assert_eq!(adm.total_rejected_pipeline_inflight_bytes_budget, 4);
+
+        pg16_terminate(obs_b);
+        wait_pg_converged(&service, 0, "after_concurrent_all_closed");
+        verified_subscenarios += 1;
+    }
+
+    // =========================================================================
+    // Scenario 7: Real External libpq 18 Pipeline Client (`pg_lifecycle_21.py`)
+    //   Across Both Protocol 3.0 and Protocol 3.2
+    // =========================================================================
+    {
+        let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata")
+            .join("pg_lifecycle_21.py");
+        assert!(
+            script_path.is_file(),
+            "missing pg_lifecycle_21 script: {}",
+            script_path.display()
+        );
+
+        struct ChildGuard(Option<std::process::Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(child) = &mut self.0 {
+                    drop(child.stdin.take());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        let (mut obs_b, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        let mut child = ChildGuard(Some(
+            Command::new("python3")
+                .args(["-E"])
+                .arg(&script_path)
+                .arg(pg_addr.port().to_string())
+                .arg(&db)
+                .arg(TABLE)
+                .env("LC_ALL", "C")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("Python 3 is required to run pg_lifecycle_21.py"),
+        ));
+        let stdout_pipe = child.0.as_mut().unwrap().stdout.take().unwrap();
+        let stderr_pipe = child.0.as_mut().unwrap().stderr.take().unwrap();
+        let stderr_thread = std::thread::spawn(move || {
+            let mut buf = String::new();
+            let mut reader = stderr_pipe;
+            let _ = reader.read_to_string(&mut buf);
+            buf
+        });
+
+        let mut summary_json: Option<serde_json::Value> = None;
+        let mut stdout_lines: Vec<String> = Vec::new();
+        for line_res in BufReader::new(stdout_pipe).lines() {
+            let line = line_res.unwrap();
+            stdout_lines.push(line.clone());
+            if let Some(payload) = line.strip_prefix("PG_LIFECYCLE_21_SUMMARY ") {
+                summary_json = Some(serde_json::from_str(payload).unwrap());
+                continue;
+            }
+            if let Some(cp) = line.strip_prefix("PG_LIFECYCLE_21_CP ") {
+                let parts: Vec<&str> = cp.split_whitespace().collect();
+                match parts.as_slice() {
+                    ["before_case", _label] => {
+                        service.reset_admission_input_peaks_for_test();
+                    }
+                    ["after_legal", label] => {
+                        let adm = wait_admission_idle(&service, label);
+                        assert!(
+                            adm.peak_conn_inflight_commands >= 240
+                                && adm.peak_conn_inflight_commands
+                                    <= spec.max_pipeline_inflight_commands,
+                            "pg_lifecycle_21 ({label}): unexpected legal peak commands: {adm:?}"
+                        );
+                        assert_eq!(adm.total_rejected_pipeline_inflight_commands_budget, 0);
+                        assert_eq!(adm.total_rejected_pipeline_inflight_bytes_budget, 0);
+                        assert_pg_s0(&mut obs_b, label);
+                        assert_mysql_s0(&mut mysql, label);
+                        verified_subscenarios += 1;
+                    }
+                    ["after_cmd_overflow", label] => {
+                        let adm = wait_admission_idle(&service, label);
+                        assert_eq!(adm.total_rejected_pipeline_inflight_commands_budget, 1);
+                        assert_eq!(adm.total_rejected_pipeline_inflight_bytes_budget, 0);
+                        assert!(
+                            adm.peak_conn_inflight_commands <= spec.max_pipeline_inflight_commands,
+                            "pg_lifecycle_21 ({label}): peak commands exceeded cap: {adm:?}"
+                        );
+                        assert_pg_s0(&mut obs_b, label);
+                        assert_mysql_s0(&mut mysql, label);
+                        verified_subscenarios += 1;
+                    }
+                    ["after_bytes_overflow", label] => {
+                        let adm = wait_admission_idle(&service, label);
+                        assert_eq!(adm.total_rejected_pipeline_inflight_bytes_budget, 1);
+                        assert_eq!(adm.total_rejected_pipeline_inflight_commands_budget, 0);
+                        assert!(
+                            adm.peak_conn_inflight_bytes <= spec.max_pipeline_inflight_bytes,
+                            "pg_lifecycle_21 ({label}): peak bytes exceeded cap: {adm:?}"
+                        );
+                        assert_pg_s0(&mut obs_b, label);
+                        assert_mysql_s0(&mut mysql, label);
+                        verified_subscenarios += 1;
+                    }
+                    ["after_sync_reset", label] => {
+                        let adm = wait_admission_idle(&service, label);
+                        assert!(
+                            adm.total_frontend_wire_bytes
+                                > spec.max_pipeline_inflight_bytes as u64,
+                            "pg_lifecycle_21 ({label}): lifetime bytes must exceed single-segment cap: {adm:?}"
+                        );
+                        assert!(
+                            adm.peak_conn_inflight_bytes < spec.max_pipeline_inflight_bytes / 2,
+                            "pg_lifecycle_21 ({label}): per-segment peak must stay bounded: {adm:?}"
+                        );
+                        assert_eq!(adm.total_rejected_pipeline_inflight_commands_budget, 0);
+                        assert_eq!(adm.total_rejected_pipeline_inflight_bytes_budget, 0);
+                        assert_pg_s0(&mut obs_b, label);
+                        assert_mysql_s0(&mut mysql, label);
+                        verified_subscenarios += 1;
+                    }
+                    ["after_proto_close", proto] => {
+                        wait_pg_converged(&service, 1, &format!("after_libpq_proto_{proto}"));
+                        assert_pg_s0(&mut obs_b, &format!("after_libpq_proto_{proto}"));
+                        assert_mysql_s0(&mut mysql, &format!("after_libpq_proto_{proto}"));
+                    }
+                    other => panic!("pg_lifecycle_21: unexpected checkpoint: {other:?}"),
+                }
+                let stdin = child.0.as_mut().unwrap().stdin.as_mut().unwrap();
+                stdin.write_all(b"continue\n").unwrap();
+                stdin.flush().unwrap();
+            }
+        }
+
+        let exit_status = child.0.take().unwrap().wait().unwrap();
+        let stderr_text = stderr_thread.join().unwrap_or_default();
+        let stdout_text = stdout_lines.join("\n");
+        assert!(
+            exit_status.success(),
+            "pg_lifecycle_21.py failed with status {:?}:\nstdout:\n{stdout_text}\nstderr:\n{stderr_text}",
+            exit_status.code()
+        );
+        let summary = summary_json.expect("pg_lifecycle_21.py must emit PG_LIFECYCLE_21_SUMMARY");
+        assert!(
+            summary["libpq_version"].as_u64().unwrap_or(0) >= 180_000,
+            "libpq 18+ required: {summary}"
+        );
+        assert_eq!(summary["cases"].as_u64(), Some(8), "expected 8 libpq cases");
+
+        pg16_terminate(obs_b);
+        wait_pg_converged(&service, 0, "after_libpq_suite");
+    }
+
+    assert_eq!(
+        verified_subscenarios, 19,
+        "expected 19 verified sub-scenarios across v3.0/v3.2 raw wire, concurrency, and libpq 18"
+    );
+
+    // Drop test table outside transaction, confirm 42P01, and verify full convergence.
+    {
+        let (mut cleaner, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        exec_simple_ok(
+            &mut cleaner,
+            &format!("DROP TABLE public.{TABLE}"),
+            "drop_table",
+        );
+        let gone = query_large(&mut cleaner, &format!("SELECT 1 FROM public.{TABLE}"));
+        assert_eq!(gone[0].0, b'E');
+        assert_eq!(pg16_parse_error(&gone[0].1).0, "42P01");
+        assert_eq!(gone.last(), Some(&(b'Z', vec![b'I'])));
+        pg16_terminate(cleaner);
+    }
+    wait_pg_converged(&service, 0, "final_before_server_close");
+
+    assert_eq!(
+        mysql_query(&mut mysql, "SELECT 1"),
+        vec![vec![Some(b"1".to_vec())]]
+    );
+    mysql_packet(&mut mysql, 0, &[0x01]); // COM_QUIT
+    drop(mysql);
+    drop(cleanup);
+}
+
+#[test]
+fn pg_lifecycle_22() {
+    use crate::pg_client_integration_test::{
+        mysql_handshake, mysql_packet, mysql_query, start_client_server,
+    };
+    use crate::pg_conn::{
+        MAX_MESSAGE, PG_FROZEN_ADMISSION_BUDGET_SPEC, PgLifecycleResourceSnapshot,
+    };
+    use crate::pg_extended::PgStatementBudget;
+    use crate::pg_protocol::{PROTOCOL_VERSION, PROTOCOL_VERSION_30};
+    use std::time::Instant;
+
+    const TABLE: &str = "pg_lifecycle_22_probe";
+    const IO_TIMEOUT: Duration = Duration::from_secs(20);
+    const CONVERGENCE_TIMEOUT: Duration =
+        Duration::from_millis(PG_FROZEN_ADMISSION_BUDGET_SPEC.resource_reclaim_deadline_ms);
+    const SENTINEL_SQL_SECRET: &str = "PG22_SECRET_STMT_SQL_DO_NOT_LEAK";
+
+    let spec = PG_FROZEN_ADMISSION_BUDGET_SPEC;
+    assert_eq!(spec.policy_version, "pg18-lifecycle-task17-v1");
+    assert_eq!(spec.max_statements_per_conn, 128);
+    assert_eq!(spec.max_statement_cache_bytes_per_conn, 8 * 1024 * 1024);
+    assert!(spec.max_statement_cache_bytes_per_conn <= spec.max_global_object_cache_bytes);
+    assert_eq!(spec.resource_reclaim_deadline_ms, 5_000);
+
+    let default_budget = PgStatementBudget::default();
+    assert_eq!(
+        default_budget.max_statements_per_conn,
+        spec.max_statements_per_conn
+    );
+    assert_eq!(
+        default_budget.max_statement_cache_bytes_per_conn,
+        spec.max_statement_cache_bytes_per_conn
+    );
+
+    fn read_large(socket: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut header = [0u8; 5];
+        socket.read_exact(&mut header).unwrap();
+        let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        assert!(
+            (4..=MAX_MESSAGE * 4).contains(&length),
+            "pg_lifecycle_22: unexpected backend frame length {length}"
+        );
+        let mut body = vec![0u8; length - 4];
+        socket.read_exact(&mut body).unwrap();
+        (header[0], body)
+    }
+
+    fn read_until_ready_large(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        let mut messages = Vec::new();
+        loop {
+            let msg = read_large(socket);
+            let done = msg.0 == b'Z';
+            messages.push(msg);
+            if done {
+                return messages;
+            }
+        }
+    }
+
+    fn query_large(socket: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+        let mut body = Vec::with_capacity(sql.len() + 1);
+        body.extend_from_slice(sql.as_bytes());
+        body.push(0);
+        send(socket, b'Q', &body);
+        read_until_ready_large(socket)
+    }
+
+    fn exec_simple_ok(socket: &mut TcpStream, sql: &str, label: &str) -> Vec<(u8, Vec<u8>)> {
+        let msgs = query_large(socket, sql);
+        assert!(
+            !msgs.iter().any(|m| m.0 == b'E'),
+            "pg_lifecycle_22 ({label}): unexpected error: {msgs:?}"
+        );
+        msgs
+    }
+
+    fn sync_large(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        send(socket, b'S', &[]);
+        read_until_ready_large(socket)
+    }
+
+    fn pad_sql_ascii_to_bytes(base_sql: &str, target_bytes: usize) -> String {
+        let prefix = format!("{base_sql} /*");
+        let suffix = "*/";
+        assert!(
+            target_bytes >= prefix.len() + suffix.len(),
+            "pg_lifecycle_22: target_bytes {target_bytes} too small for `{base_sql}`"
+        );
+        let pad_len = target_bytes - prefix.len() - suffix.len();
+        let mut out = String::with_capacity(target_bytes);
+        out.push_str(&prefix);
+        for _ in 0..pad_len {
+            out.push('a');
+        }
+        out.push_str(suffix);
+        assert_eq!(out.len(), target_bytes);
+        out
+    }
+
+    fn pad_sql_with_secret_to_bytes(base_sql: &str, secret: &str, target_bytes: usize) -> String {
+        let prefix = format!("{base_sql} /*{secret}:");
+        let suffix = "*/";
+        assert!(
+            target_bytes >= prefix.len() + suffix.len(),
+            "pg_lifecycle_22: target_bytes {target_bytes} too small for secret SQL"
+        );
+        let pad_len = target_bytes - prefix.len() - suffix.len();
+        let mut out = String::with_capacity(target_bytes);
+        out.push_str(&prefix);
+        for _ in 0..pad_len {
+            out.push('z');
+        }
+        out.push_str(suffix);
+        assert_eq!(out.len(), target_bytes);
+        out
+    }
+
+    fn connect_db(
+        addr: std::net::SocketAddr,
+        version: u32,
+        db: &str,
+    ) -> (TcpStream, u32, Vec<u8>) {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        socket.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+        let body = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0",
+            db.as_bytes(),
+            b"\0\0",
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let startup = read_until_ready_large(&mut socket);
+        assert!(
+            !startup.iter().any(|m| m.0 == b'E'),
+            "pg_lifecycle_22: startup failed for version {version:#x}: {startup:?}"
+        );
+        assert_eq!(startup.last(), Some(&(b'Z', vec![b'I'])));
+        let key = startup
+            .iter()
+            .find(|m| m.0 == b'K')
+            .expect("missing BackendKeyData")
+            .1
+            .clone();
+        let expected_secret_len = if version == PROTOCOL_VERSION_30 { 4 } else { 32 };
+        assert_eq!(key.len(), 4 + expected_secret_len);
+        let pid = u32::from_be_bytes(key[..4].try_into().unwrap());
+        (socket, pid, key)
+    }
+
+    fn assert_error_no_leak(
+        frame: &(u8, Vec<u8>),
+        expected_code: &str,
+        expected_substr: &str,
+        label: &str,
+    ) {
+        assert_eq!(
+            frame.0, b'E',
+            "pg_lifecycle_22 ({label}): expected ErrorResponse, got {frame:?}"
+        );
+        let (code, message) = pg16_parse_error(&frame.1);
+        assert_eq!(
+            code, expected_code,
+            "pg_lifecycle_22 ({label}): expected SQLSTATE {expected_code}, got {code} (`{message}`)"
+        );
+        assert!(
+            message.contains(expected_substr),
+            "pg_lifecycle_22 ({label}): expected `{expected_substr}` in `{message}`"
+        );
+        assert!(
+            !message.contains(SENTINEL_SQL_SECRET),
+            "pg_lifecycle_22 ({label}): error leaked sensitive SQL payload: `{message}`"
+        );
+    }
+
+    fn wait_pg_converged(
+        service: &PgService,
+        expected_active: usize,
+        label: &str,
+    ) -> PgLifecycleResourceSnapshot {
+        let deadline = Instant::now() + CONVERGENCE_TIMEOUT;
+        loop {
+            let snap = service.lifecycle_resource_snapshot();
+            if snap.active == expected_active
+                && snap.sockets == expected_active
+                && snap.workers == expected_active
+                && snap.running_workers == expected_active
+                && snap.finished_worker_handles == 0
+                && snap.pending_join_workers == 0
+                && snap.open_contexts == expected_active
+                && snap.allocated_connection_ids == expected_active
+                && snap.admission.active_unauthenticated_connections == 0
+                && snap.admission.active_authenticated_connections == expected_active
+                && snap.admission.active_executing_queries == 0
+                && snap.admission.active_inflight_commands == 0
+                && snap.admission.active_inflight_bytes == 0
+                && (expected_active > 0
+                    || (snap.objects.active_statements == 0
+                        && snap.objects.active_retired_statements == 0
+                        && snap.objects.active_portals == 0
+                        && snap.objects.active_streaming_portals == 0
+                        && snap.objects.active_statement_bytes == 0
+                        && snap.objects.active_portal_cached_bytes == 0
+                        && snap.objects.active_total_object_bytes == 0))
+            {
+                return snap;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "pg_lifecycle_22 ({label}): PG resources did not converge to active={expected_active} within {:?}: {snap:?}",
+                    CONVERGENCE_TIMEOUT
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    struct StatementBudgetGuard<'a>(&'a PgService);
+    impl<'a> StatementBudgetGuard<'a> {
+        fn install(service: &'a PgService, budget: PgStatementBudget) -> Self {
+            service.set_statement_budget_for_test(Some(budget));
+            assert_eq!(service.statement_budget(), budget);
+            Self(service)
+        }
+    }
+    impl Drop for StatementBudgetGuard<'_> {
+        fn drop(&mut self) {
+            self.0.set_statement_budget_for_test(None);
+        }
+    }
+
+    let mut verified_subscenarios = 0usize;
+
+    // =========================================================================
+    // Real Dual-Listener Canonical Server Setup (PG + MySQL on shared Domain)
+    // =========================================================================
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = start_client_server(domain.clone(), Some(0));
+    struct CloseServer<'a>(&'a crate::server::Server);
+    impl Drop for CloseServer<'_> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _close = CloseServer(&server);
+    let pg_addr = server.postgres_listener_addr().unwrap();
+    let mysql_addr = server.listener_addr().unwrap();
+    let service = server.postgres_service_for_test();
+    assert_eq!(service.statement_budget(), PgStatementBudget::default());
+
+    let db = format!(
+        "pg_lifecycle_22_db_{}_{}",
+        std::process::id(),
+        pg_addr.port()
+    );
+    native.execute(&format!("CREATE DATABASE {db}")).unwrap();
+
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let cleanup = Cleanup(|| {
+        service.set_statement_budget_for_test(None);
+        server.close();
+        let drop_db = native.execute(&format!("DROP DATABASE IF EXISTS {db}"));
+        if !std::thread::panicking() {
+            drop_db.unwrap();
+            assert!(service.is_stopped_for_test());
+            assert!(server.is_shutdown());
+            let snap = service.lifecycle_resource_snapshot();
+            assert_eq!(snap.active, 0);
+            assert_eq!(snap.sockets, 0);
+            assert_eq!(snap.workers, 0);
+            assert_eq!(snap.running_workers, 0);
+            assert_eq!(snap.finished_worker_handles, 0);
+            assert_eq!(snap.pending_join_workers, 0);
+            assert_eq!(snap.completed_workers, snap.spawned_workers);
+            assert_eq!(snap.joined_workers, snap.spawned_workers);
+            assert_eq!(snap.open_contexts, 0);
+            assert_eq!(snap.allocated_connection_ids, 0);
+            assert_eq!(snap.objects.active_statements, 0);
+            assert_eq!(snap.objects.active_retired_statements, 0);
+            assert_eq!(snap.objects.active_portals, 0);
+            assert_eq!(snap.objects.active_streaming_portals, 0);
+            assert_eq!(snap.objects.active_statement_bytes, 0);
+            assert_eq!(snap.objects.active_portal_cached_bytes, 0);
+            assert_eq!(snap.objects.active_total_object_bytes, 0);
+            assert_eq!(snap.admission.active_unauthenticated_connections, 0);
+            assert_eq!(snap.admission.active_authenticated_connections, 0);
+            assert_eq!(snap.admission.active_executing_queries, 0);
+            assert_eq!(snap.admission.active_inflight_commands, 0);
+            assert_eq!(snap.admission.active_inflight_bytes, 0);
+            assert!(
+                TcpStream::connect_timeout(&pg_addr, Duration::from_secs(1)).is_err(),
+                "pg_lifecycle_22: PG listener remained open after shutdown"
+            );
+            assert!(
+                TcpStream::connect_timeout(&mysql_addr, Duration::from_secs(1)).is_err(),
+                "pg_lifecycle_22: MySQL listener remained open after shutdown"
+            );
+        }
+    });
+
+    wait_pg_converged(&service, 0, "initial_zero_baseline");
+
+    // Seed baseline fixture table with real values, NULL, empty string, and UTF-8 multibyte.
+    {
+        let (mut setup, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        exec_simple_ok(
+            &mut setup,
+            &format!("CREATE TABLE public.{TABLE} (id INT PRIMARY KEY, n INT, body TEXT)"),
+            "create_table",
+        );
+        pg16_parse_raw(
+            &mut setup,
+            "s_seed",
+            &format!("INSERT INTO public.{TABLE} (id, n, body) VALUES ($1, $2, $3)"),
+            &[23, 23, 25],
+        );
+        assert_eq!(
+            sync_large(&mut setup),
+            vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+        let seed_rows: [(i32, Option<i32>, Option<&str>); 4] = [
+            (1, Some(10), Some("alpha")),
+            (2, None, None),
+            (3, Some(0), Some("")),
+            (4, Some(-42), Some("中文-café-😀")),
+        ];
+        for (id, n, body) in seed_rows {
+            let id_s = id.to_string();
+            let n_s = n.map(|v| v.to_string());
+            pg16_bind_raw(
+                &mut setup,
+                "",
+                "s_seed",
+                &[],
+                &[
+                    Some(id_s.as_bytes()),
+                    n_s.as_deref().map(str::as_bytes),
+                    body.map(str::as_bytes),
+                ],
+                &[],
+            );
+            pg16_execute(&mut setup, "", 0);
+            let res = sync_large(&mut setup);
+            assert_eq!(
+                res,
+                vec![
+                    (b'2', vec![]),
+                    (b'C', b"INSERT 0 1\0".to_vec()),
+                    (b'Z', vec![b'I']),
+                ]
+            );
+        }
+        pg16_close(&mut setup, b'S', "s_seed");
+        assert_eq!(
+            sync_large(&mut setup),
+            vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+        pg16_terminate(setup);
+    }
+    wait_pg_converged(&service, 0, "after_seed");
+
+    let table_oid = crate::pg_oid::table_oid(
+        domain
+            .info_schema()
+            .TableByName(
+                &astersql_infoschema::CiString::new(&db),
+                &astersql_infoschema::CiString::new(TABLE),
+            )
+            .unwrap()
+            .Meta()
+            .id,
+    )
+    .unwrap();
+
+    let expected_s0: Vec<Vec<Option<Vec<u8>>>> = vec![
+        vec![
+            Some(b"1".to_vec()),
+            Some(b"10".to_vec()),
+            Some(b"alpha".to_vec()),
+        ],
+        vec![Some(b"2".to_vec()), None, None],
+        vec![Some(b"3".to_vec()), Some(b"0".to_vec()), Some(Vec::new())],
+        vec![
+            Some(b"4".to_vec()),
+            Some(b"-42".to_vec()),
+            Some("中文-café-😀".as_bytes().to_vec()),
+        ],
+    ];
+    let expected_s0_desc = vec![
+        Pg16Field {
+            name: "id".to_owned(),
+            table_oid,
+            attnum: 1,
+            type_oid: 23,
+            typlen: 4,
+            typmod: -1,
+            format: 0,
+        },
+        Pg16Field {
+            name: "n".to_owned(),
+            table_oid,
+            attnum: 2,
+            type_oid: 23,
+            typlen: 4,
+            typmod: -1,
+            format: 0,
+        },
+        Pg16Field {
+            name: "body".to_owned(),
+            table_oid,
+            attnum: 3,
+            type_oid: 25,
+            typlen: -1,
+            typmod: -1,
+            format: 0,
+        },
+    ];
+
+    let select_all_sql = format!("SELECT id, n, body FROM public.{TABLE} ORDER BY id");
+    let select_by_id_sql = format!("SELECT id, n, body FROM public.{TABLE} WHERE id = $1");
+    let mysql_all_sql = format!("SELECT id, n, body FROM {db}.{TABLE} ORDER BY id");
+
+    let mut mysql = TcpStream::connect(mysql_addr).unwrap();
+    mysql.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    mysql.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    mysql_handshake(&mut mysql);
+
+    let assert_mysql_s0 = |sock: &mut TcpStream, label: &str| {
+        assert_eq!(
+            mysql_query(sock, &mysql_all_sql),
+            expected_s0,
+            "pg_lifecycle_22 ({label}): MySQL table state diverged from S0"
+        );
+    };
+    let assert_pg_s0 = |sock: &mut TcpStream, label: &str| {
+        let msgs = exec_simple_ok(sock, &select_all_sql, label);
+        let desc = pg16_parse_row_desc(&msgs[0].1);
+        assert_eq!(
+            desc, expected_s0_desc,
+            "pg_lifecycle_22 ({label}): RowDescription mismatch"
+        );
+        let rows: Vec<Vec<Option<Vec<u8>>>> = msgs
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| pg16_parse_data_row(&m.1))
+            .collect();
+        assert_eq!(rows, expected_s0, "pg_lifecycle_22 ({label}): rows mismatch");
+        assert_eq!(msgs.last(), Some(&(b'Z', vec![b'I'])));
+    };
+
+    assert_mysql_s0(&mut mysql, "initial_mysql");
+
+    // =========================================================================
+    // Scenario 1: Default Frozen Statement Count Quota (L = 128)
+    //   Exact L-1 / L / L+1, Duplicate 42P05 Precedence & No Double-Charge,
+    //   Unnamed Replacement, Close / DEALLOCATE / Simple-Q Reset & Re-Parse
+    //   Across Both Protocol 3.0 and Protocol 3.2
+    // =========================================================================
+    for (proto_label, version) in [("v30", PROTOCOL_VERSION_30), ("v32", PROTOCOL_VERSION)] {
+        service.reset_object_accounting_peaks_for_test();
+        let (mut conn_a, _, _) = connect_db(pg_addr, version, &db);
+        let (mut obs_b, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        let limit = spec.max_statements_per_conn;
+        assert_eq!(limit, 128);
+
+        // Parse L - 1 = 127 named statements in batches of 32 (well under pipeline cap).
+        let mut created = 0usize;
+        while created < limit - 1 {
+            let batch_end = (created + 32).min(limit - 1);
+            for i in created..batch_end {
+                let name = format!("s_cnt_{i}");
+                let sql = format!("{select_by_id_sql} /* idx={i} */");
+                pg16_parse_raw(&mut conn_a, &name, &sql, &[23]);
+            }
+            let msgs = sync_large(&mut conn_a);
+            let expected_completes = batch_end - created;
+            assert_eq!(msgs.len(), expected_completes + 1);
+            assert!(
+                msgs[..expected_completes]
+                    .iter()
+                    .all(|m| *m == (b'1', vec![])),
+                "pg_lifecycle_22 ({proto_label}): batch Parse failed: {msgs:?}"
+            );
+            assert_eq!(msgs.last(), Some(&(b'Z', vec![b'I'])));
+            created = batch_end;
+        }
+        let snap_l_minus_1 = service.object_accounting_snapshot();
+        assert_eq!(snap_l_minus_1.active_statements, limit - 1);
+        assert_eq!(snap_l_minus_1.peak_conn_statements, limit - 1);
+        assert!(snap_l_minus_1.active_statement_bytes > 0);
+        assert_eq!(snap_l_minus_1.total_rejected_statement_count_budget, 0);
+        assert_eq!(
+            snap_l_minus_1.total_rejected_statement_cache_bytes_budget,
+            0
+        );
+
+        // Parse exact L = 128th named statement.
+        let last_name = format!("s_cnt_{}", limit - 1);
+        let last_sql = format!("{select_by_id_sql} /* idx={} */", limit - 1);
+        pg16_parse_raw(&mut conn_a, &last_name, &last_sql, &[23]);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+        let snap_l = service.object_accounting_snapshot();
+        assert_eq!(snap_l.active_statements, limit);
+        assert_eq!(snap_l.peak_conn_statements, limit);
+        assert!(snap_l.active_statement_bytes > snap_l_minus_1.active_statement_bytes);
+        let last_stmt_bytes = snap_l.active_statement_bytes - snap_l_minus_1.active_statement_bytes;
+        assert_eq!(snap_l.total_rejected_statement_count_budget, 0);
+
+        // Duplicate named Parse at exact L must fail with 42P05 (not 54000),
+        // must NOT double-charge, and must keep the original statement intact.
+        pg16_parse_raw(
+            &mut conn_a,
+            "s_cnt_0",
+            &format!("SELECT 1 /* {SENTINEL_SQL_SECRET} */"),
+            &[],
+        );
+        let dup_msgs = sync_large(&mut conn_a);
+        assert_eq!(dup_msgs.len(), 2);
+        assert_error_no_leak(
+            &dup_msgs[0],
+            "42P05",
+            "prepared statement already exists",
+            &format!("{proto_label}/dup_at_l"),
+        );
+        assert_eq!(dup_msgs[1], (b'Z', vec![b'I']));
+        let snap_after_dup = service.object_accounting_snapshot();
+        assert_eq!(snap_after_dup.active_statements, limit);
+        assert_eq!(
+            snap_after_dup.active_statement_bytes,
+            snap_l.active_statement_bytes
+        );
+        assert_eq!(snap_after_dup.total_rejected_statement_count_budget, 0);
+
+        // Verify original s_cnt_0 still executes with real NULL and UTF-8 rows.
+        for (id_arg, expected_row) in [(b"2".as_slice(), &expected_s0[1]), (b"4".as_slice(), &expected_s0[3])] {
+            pg16_bind_raw(&mut conn_a, "", "s_cnt_0", &[0], &[Some(id_arg)], &[0]);
+            pg16_describe(&mut conn_a, b'P', "");
+            pg16_execute(&mut conn_a, "", 0);
+            let exec_msgs = sync_large(&mut conn_a);
+            assert_eq!(exec_msgs[0], (b'2', vec![]));
+            assert_eq!(exec_msgs[1].0, b'T');
+            assert_eq!(pg16_parse_row_desc(&exec_msgs[1].1), expected_s0_desc);
+            assert_eq!(exec_msgs[2].0, b'D');
+            assert_eq!(&pg16_parse_data_row(&exec_msgs[2].1), expected_row);
+            assert_eq!(exec_msgs[3], (b'C', b"SELECT 1\0".to_vec()));
+            assert_eq!(exec_msgs[4], (b'Z', vec![b'I']));
+        }
+
+        // L + 1 named Parse must fail pre-register with 54000, discard trailing
+        // pipelined write statements until Sync, and leave accounting unchanged.
+        pg16_parse_raw(
+            &mut conn_a,
+            "s_cnt_overflow",
+            &format!("SELECT 1 /* {SENTINEL_SQL_SECRET} */"),
+            &[],
+        );
+        pg16_parse_raw(
+            &mut conn_a,
+            "s_cnt_discarded_write",
+            &format!("INSERT INTO public.{TABLE} (id, n, body) VALUES (999, 999, 'bad')"),
+            &[],
+        );
+        let over_msgs = sync_large(&mut conn_a);
+        assert_eq!(over_msgs.len(), 2);
+        assert_error_no_leak(
+            &over_msgs[0],
+            "54000",
+            "prepared statement count exceeds maximum budget",
+            &format!("{proto_label}/named_l_plus_1"),
+        );
+        assert_eq!(over_msgs[1], (b'Z', vec![b'I']));
+        let snap_after_over = service.object_accounting_snapshot();
+        assert_eq!(snap_after_over.active_statements, limit);
+        assert_eq!(snap_after_over.peak_conn_statements, limit);
+        assert_eq!(
+            snap_after_over.active_statement_bytes,
+            snap_l.active_statement_bytes
+        );
+        assert_eq!(snap_after_over.total_rejected_statement_count_budget, 1);
+
+        // Confirm neither s_cnt_overflow nor s_cnt_discarded_write was registered.
+        for absent in ["s_cnt_overflow", "s_cnt_discarded_write"] {
+            pg16_describe(&mut conn_a, b'S', absent);
+            let d_msgs = sync_large(&mut conn_a);
+            assert_eq!(d_msgs.len(), 2);
+            assert_error_no_leak(
+                &d_msgs[0],
+                "26000",
+                "unknown prepared statement",
+                &format!("{proto_label}/absent_{absent}"),
+            );
+            assert_eq!(d_msgs[1], (b'Z', vec![b'I']));
+        }
+
+        // L + 1 for a NEW unnamed statement when all L slots are named must also fail 54000.
+        pg16_parse_raw(
+            &mut conn_a,
+            "",
+            &format!("SELECT 1::int4 /* {SENTINEL_SQL_SECRET} */"),
+            &[],
+        );
+        let unnamed_over = sync_large(&mut conn_a);
+        assert_eq!(unnamed_over.len(), 2);
+        assert_error_no_leak(
+            &unnamed_over[0],
+            "54000",
+            "prepared statement count exceeds maximum budget",
+            &format!("{proto_label}/unnamed_new_l_plus_1"),
+        );
+        assert_eq!(unnamed_over[1], (b'Z', vec![b'I']));
+        let snap_after_unnamed_over = service.object_accounting_snapshot();
+        assert_eq!(snap_after_unnamed_over.active_statements, limit);
+        assert_eq!(
+            snap_after_unnamed_over.active_statement_bytes,
+            snap_l.active_statement_bytes
+        );
+        assert_eq!(
+            snap_after_unnamed_over.total_rejected_statement_count_budget,
+            2
+        );
+
+        // Close 1 named statement -> exact symmetric release of count and bytes.
+        pg16_close(&mut conn_a, b'S', &last_name);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+        let snap_after_close_one = service.object_accounting_snapshot();
+        assert_eq!(snap_after_close_one.active_statements, limit - 1);
+        assert_eq!(
+            snap_after_close_one.active_statement_bytes,
+            snap_l.active_statement_bytes - last_stmt_bytes
+        );
+        assert_eq!(
+            snap_after_close_one.active_statement_bytes,
+            snap_l_minus_1.active_statement_bytes
+        );
+
+        // Parse unnamed "" into slot L (128), then REPLACE "" at full L without
+        // incrementing count, verifying symmetric byte delta for longer & shorter SQL.
+        let unnamed_sql_1 = "SELECT 11::int4 AS v /* pad_short */";
+        pg16_parse_raw(&mut conn_a, "", unnamed_sql_1, &[]);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+        let snap_u1 = service.object_accounting_snapshot();
+        assert_eq!(snap_u1.active_statements, limit);
+        let u1_bytes = snap_u1.active_statement_bytes - snap_after_close_one.active_statement_bytes;
+
+        let unnamed_sql_2 = format!("SELECT 22::int4 AS v /* {} */", "u".repeat(128));
+        pg16_parse_raw(&mut conn_a, "", &unnamed_sql_2, &[]);
+        pg16_bind_raw(&mut conn_a, "", "", &[], &[], &[0]);
+        pg16_execute(&mut conn_a, "", 0);
+        let rep_msgs = sync_large(&mut conn_a);
+        assert_eq!(rep_msgs[0], (b'1', vec![]));
+        assert_eq!(rep_msgs[1], (b'2', vec![]));
+        assert_eq!(
+            pg16_parse_data_row(&rep_msgs[2].1),
+            vec![Some(b"22".to_vec())]
+        );
+        assert_eq!(rep_msgs[3], (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(rep_msgs[4], (b'Z', vec![b'I']));
+        let snap_u2 = service.object_accounting_snapshot();
+        assert_eq!(snap_u2.active_statements, limit);
+        assert_eq!(snap_u2.peak_conn_statements, limit);
+        let expected_u2_bytes =
+            snap_u1.active_statement_bytes - unnamed_sql_1.len() + unnamed_sql_2.len();
+        assert_eq!(snap_u2.active_statement_bytes, expected_u2_bytes);
+
+        let unnamed_sql_3 = "SELECT 33::int4 AS v";
+        pg16_parse_raw(&mut conn_a, "", unnamed_sql_3, &[]);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+        let snap_u3 = service.object_accounting_snapshot();
+        assert_eq!(snap_u3.active_statements, limit);
+        assert!(snap_u3.active_statement_bytes < snap_u2.active_statement_bytes);
+        assert_eq!(
+            snap_u3.active_statement_bytes,
+            snap_u1.active_statement_bytes - unnamed_sql_1.len() + unnamed_sql_3.len()
+        );
+        assert!(u1_bytes > unnamed_sql_1.len());
+
+        // Closing a non-existent statement succeeds (PG Close semantics) with no underflow.
+        pg16_close(&mut conn_a, b'S', "does_not_exist_stmt");
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+        let snap_after_noop_close = service.object_accounting_snapshot();
+        assert_eq!(snap_after_noop_close.active_statements, limit);
+        assert_eq!(
+            snap_after_noop_close.active_statement_bytes,
+            snap_u3.active_statement_bytes
+        );
+
+        // Simple Query resets unnamed "" while keeping all 127 named statements intact.
+        exec_simple_ok(&mut conn_a, "SELECT 1", &format!("{proto_label}/simple_reset_unnamed"));
+        let snap_after_simple = service.object_accounting_snapshot();
+        assert_eq!(snap_after_simple.active_statements, limit - 1);
+        assert_eq!(
+            snap_after_simple.active_statement_bytes,
+            snap_l_minus_1.active_statement_bytes
+        );
+
+        // Re-Parse the previously closed named statement and execute it.
+        pg16_parse_raw(&mut conn_a, &last_name, &last_sql, &[23]);
+        pg16_bind_raw(&mut conn_a, "", &last_name, &[0], &[Some(b"1")], &[0]);
+        pg16_describe(&mut conn_a, b'P', "");
+        pg16_execute(&mut conn_a, "", 0);
+        let reparse_msgs = sync_large(&mut conn_a);
+        assert_eq!(reparse_msgs[0], (b'1', vec![]));
+        assert_eq!(reparse_msgs[1], (b'2', vec![]));
+        assert_eq!(pg16_parse_row_desc(&reparse_msgs[2].1), expected_s0_desc);
+        assert_eq!(pg16_parse_data_row(&reparse_msgs[3].1), expected_s0[0]);
+        assert_eq!(reparse_msgs[4], (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(reparse_msgs[5], (b'Z', vec![b'I']));
+        let snap_reparsed = service.object_accounting_snapshot();
+        assert_eq!(snap_reparsed.active_statements, limit);
+        assert_eq!(
+            snap_reparsed.active_statement_bytes,
+            snap_l.active_statement_bytes
+        );
+
+        // SQL DEALLOCATE / DEALLOCATE PREPARE release symmetrically and allow re-Parse.
+        let dealloc_1 = exec_simple_ok(
+            &mut conn_a,
+            &format!("DEALLOCATE {last_name}"),
+            &format!("{proto_label}/deallocate_1"),
+        );
+        assert_eq!(dealloc_1[0], (b'C', b"DEALLOCATE\0".to_vec()));
+        assert_eq!(service.object_accounting_snapshot().active_statements, limit - 1);
+
+        let second_last_name = format!("s_cnt_{}", limit - 2);
+        let dealloc_2 = exec_simple_ok(
+            &mut conn_a,
+            &format!("DEALLOCATE PREPARE {second_last_name}"),
+            &format!("{proto_label}/deallocate_2"),
+        );
+        assert_eq!(dealloc_2[0], (b'C', b"DEALLOCATE\0".to_vec()));
+        assert_eq!(service.object_accounting_snapshot().active_statements, limit - 2);
+
+        pg16_parse_raw(&mut conn_a, &second_last_name, &select_by_id_sql, &[23]);
+        pg16_parse_raw(&mut conn_a, &last_name, &select_by_id_sql, &[23]);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'1', vec![]), (b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+        assert_eq!(service.object_accounting_snapshot().active_statements, limit);
+
+        // Close all L statements symmetrically in batches of 32 -> exact zero.
+        let mut closed = 0usize;
+        while closed < limit {
+            let batch_end = (closed + 32).min(limit);
+            for i in closed..batch_end {
+                pg16_close(&mut conn_a, b'S', &format!("s_cnt_{i}"));
+            }
+            let msgs = sync_large(&mut conn_a);
+            let n = batch_end - closed;
+            assert_eq!(msgs.len(), n + 1);
+            assert!(msgs[..n].iter().all(|m| *m == (b'3', vec![])));
+            assert_eq!(msgs.last(), Some(&(b'Z', vec![b'I'])));
+            closed = batch_end;
+        }
+        let snap_zero = service.object_accounting_snapshot();
+        assert_eq!(snap_zero.active_statements, 0);
+        assert_eq!(snap_zero.active_retired_statements, 0);
+        assert_eq!(snap_zero.active_statement_bytes, 0);
+        assert_eq!(snap_zero.active_total_object_bytes, 0);
+
+        // Verify another Parse succeeds after draining all statements.
+        pg16_parse_raw(&mut conn_a, "s_after_drain", &select_by_id_sql, &[23]);
+        pg16_bind_raw(&mut conn_a, "", "s_after_drain", &[0], &[Some(b"3")], &[0]);
+        pg16_execute(&mut conn_a, "", 0);
+        let after_drain = sync_large(&mut conn_a);
+        assert_eq!(after_drain[0], (b'1', vec![]));
+        assert_eq!(after_drain[1], (b'2', vec![]));
+        assert_eq!(pg16_parse_data_row(&after_drain[2].1), expected_s0[2]);
+        assert_eq!(after_drain[3], (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(after_drain[4], (b'Z', vec![b'I']));
+        assert_eq!(service.object_accounting_snapshot().active_statements, 1);
+
+        assert_pg_s0(&mut obs_b, &format!("{proto_label}/obs_b_after_count"));
+        assert_mysql_s0(&mut mysql, &format!("{proto_label}/mysql_after_count"));
+
+        // Terminate without explicit Close -> Drop for Extended releases symmetrically.
+        pg16_terminate(conn_a);
+        pg16_terminate(obs_b);
+        wait_pg_converged(&service, 0, &format!("{proto_label}/after_count_suite"));
+        verified_subscenarios += 1;
+    }
+
+    // =========================================================================
+    // Scenario 2A: Default Frozen Statement Cache Byte Quota (L_bytes = 8 MiB)
+    //   Exact L-1 / L / L+1 (Pre-Prepare & Post-Prepare Pre-Register),
+    //   Unnamed Replacement Byte Overflow Keeps Previous Unnamed Intact,
+    //   Symmetric Release & Re-Parse Across Protocol 3.0 and Protocol 3.2
+    // =========================================================================
+    for (proto_label, version) in [("v30", PROTOCOL_VERSION_30), ("v32", PROTOCOL_VERSION)] {
+        service.reset_object_accounting_peaks_for_test();
+        let (mut conn_a, _, _) = connect_db(pg_addr, version, &db);
+        let (mut obs_b, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        let byte_limit = spec.max_statement_cache_bytes_per_conn;
+        assert_eq!(byte_limit, 8 * 1024 * 1024);
+
+        // Measure exact metadata/parameter/path overhead for a parameterized table SELECT.
+        let probe_name = "s_b_exact";
+        let probe_sql = pad_sql_ascii_to_bytes(&select_by_id_sql, 256);
+        pg16_parse_raw(&mut conn_a, probe_name, &probe_sql, &[23]);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+        let probe_total = service.object_accounting_snapshot().active_statement_bytes;
+        let stmt_meta_overhead = probe_total - probe_name.len() - probe_sql.len();
+        assert!(
+            stmt_meta_overhead >= std::mem::size_of::<u32>() + std::mem::size_of::<usize>(),
+            "pg_lifecycle_22 ({proto_label}): statement cache accounting must include param/plan metadata (overhead={stmt_meta_overhead})"
+        );
+        pg16_close(&mut conn_a, b'S', probe_name);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+        assert_eq!(service.object_accounting_snapshot().active_statement_bytes, 0);
+
+        // Fill 16 statements of 500_000-byte SQL each (~8.0 MB total, 16 << 128 count limit).
+        let filler_sql_len = 500_000usize;
+        assert!(filler_sql_len < spec.max_sql_text_bytes);
+        for i in 0..16usize {
+            let name = format!("s_fill_{i:02}");
+            let sql = pad_sql_ascii_to_bytes(&select_by_id_sql, filler_sql_len);
+            pg16_parse_raw(&mut conn_a, &name, &sql, &[23]);
+            assert_eq!(
+                sync_large(&mut conn_a),
+                vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+            );
+        }
+        let base_snap = service.object_accounting_snapshot();
+        assert_eq!(base_snap.active_statements, 16);
+        let base_bytes = base_snap.active_statement_bytes;
+        assert!(
+            base_bytes < byte_limit && byte_limit - base_bytes < spec.max_sql_text_bytes,
+            "pg_lifecycle_22 ({proto_label}): unexpected remaining byte headroom: base={base_bytes}, limit={byte_limit}"
+        );
+        let remaining = byte_limit - base_bytes;
+        let exact_sql_len = remaining - probe_name.len() - stmt_meta_overhead;
+        assert!(exact_sql_len > select_by_id_sql.len() + 64);
+        assert!(exact_sql_len + 1024 < spec.max_sql_text_bytes);
+
+        // L_bytes - 1: must succeed and account exact byte_limit - 1.
+        let sql_l_minus_1 = pad_sql_ascii_to_bytes(&select_by_id_sql, exact_sql_len - 1);
+        pg16_parse_raw(&mut conn_a, probe_name, &sql_l_minus_1, &[23]);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+        let snap_bm1 = service.object_accounting_snapshot();
+        assert_eq!(snap_bm1.active_statements, 17);
+        assert_eq!(snap_bm1.active_statement_bytes, byte_limit - 1);
+        assert_eq!(snap_bm1.total_rejected_statement_cache_bytes_budget, 0);
+
+        pg16_close(&mut conn_a, b'S', probe_name);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+        assert_eq!(
+            service.object_accounting_snapshot().active_statement_bytes,
+            base_bytes
+        );
+
+        // Exact L_bytes (8 MiB): must succeed and execute real SQL with exact metadata/rows.
+        let sql_l = pad_sql_ascii_to_bytes(&select_by_id_sql, exact_sql_len);
+        pg16_parse_raw(&mut conn_a, probe_name, &sql_l, &[23]);
+        pg16_bind_raw(&mut conn_a, "", probe_name, &[0], &[Some(b"4")], &[0]);
+        pg16_describe(&mut conn_a, b'P', "");
+        pg16_execute(&mut conn_a, "", 0);
+        let l_exec = sync_large(&mut conn_a);
+        assert_eq!(l_exec[0], (b'1', vec![]));
+        assert_eq!(l_exec[1], (b'2', vec![]));
+        assert_eq!(pg16_parse_row_desc(&l_exec[2].1), expected_s0_desc);
+        assert_eq!(pg16_parse_data_row(&l_exec[3].1), expected_s0[3]);
+        assert_eq!(l_exec[4], (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(l_exec[5], (b'Z', vec![b'I']));
+        let snap_bl = service.object_accounting_snapshot();
+        assert_eq!(snap_bl.active_statements, 17);
+        assert_eq!(snap_bl.active_statement_bytes, byte_limit);
+        assert_eq!(snap_bl.peak_conn_statement_bytes, byte_limit);
+        assert_eq!(snap_bl.total_rejected_statement_cache_bytes_budget, 0);
+
+        // Even a tiny extra statement at exact L_bytes must fail 54000 without leak.
+        pg16_parse_raw(
+            &mut conn_a,
+            "s_tiny_over",
+            &format!("SELECT 1 /* {SENTINEL_SQL_SECRET} */"),
+            &[],
+        );
+        let tiny_over = sync_large(&mut conn_a);
+        assert_eq!(tiny_over.len(), 2);
+        assert_error_no_leak(
+            &tiny_over[0],
+            "54000",
+            "prepared statement cache exceeds maximum byte budget",
+            &format!("{proto_label}/tiny_over_at_8mib"),
+        );
+        assert_eq!(tiny_over[1], (b'Z', vec![b'I']));
+        assert_eq!(
+            service.object_accounting_snapshot().active_statement_bytes,
+            byte_limit
+        );
+        assert_eq!(
+            service
+                .object_accounting_snapshot()
+                .total_rejected_statement_cache_bytes_budget,
+            1
+        );
+
+        pg16_close(&mut conn_a, b'S', probe_name);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+        assert_eq!(
+            service.object_accounting_snapshot().active_statement_bytes,
+            base_bytes
+        );
+
+        // Exact L_bytes + 1 (post-prepare pre-register metadata-inclusive reject!):
+        // base_bytes + probe_name.len() + sql_len <= byte_limit, while adding
+        // stmt_meta_overhead pushes exact total to byte_limit + 1.
+        let sql_l_plus_1 =
+            pad_sql_with_secret_to_bytes(&select_by_id_sql, SENTINEL_SQL_SECRET, exact_sql_len + 1);
+        assert!(
+            base_bytes + probe_name.len() + sql_l_plus_1.len() < byte_limit,
+            "exact L+1 must exercise post-prepare pre-register check"
+        );
+        pg16_parse_raw(&mut conn_a, probe_name, &sql_l_plus_1, &[23]);
+        let bp1_msgs = sync_large(&mut conn_a);
+        assert_eq!(bp1_msgs.len(), 2);
+        assert_error_no_leak(
+            &bp1_msgs[0],
+            "54000",
+            "prepared statement cache exceeds maximum byte budget",
+            &format!("{proto_label}/exact_bytes_l_plus_1"),
+        );
+        assert_eq!(bp1_msgs[1], (b'Z', vec![b'I']));
+        let snap_bp1 = service.object_accounting_snapshot();
+        assert_eq!(snap_bp1.active_statements, 16);
+        assert_eq!(snap_bp1.active_statement_bytes, base_bytes);
+        assert_eq!(snap_bp1.total_rejected_statement_cache_bytes_budget, 2);
+
+        // Confirm rejected s_b_exact was NOT registered.
+        pg16_describe(&mut conn_a, b'S', probe_name);
+        let absent_b = sync_large(&mut conn_a);
+        assert_eq!(absent_b.len(), 2);
+        assert_error_no_leak(
+            &absent_b[0],
+            "26000",
+            "unknown prepared statement",
+            &format!("{proto_label}/exact_bytes_l_plus_1_absent"),
+        );
+
+        // Pre-prepare lower-bound reject (base + name + sql > byte_limit).
+        let sql_pre_reject = pad_sql_with_secret_to_bytes(
+            &select_by_id_sql,
+            SENTINEL_SQL_SECRET,
+            remaining + 512,
+        );
+        assert!(sql_pre_reject.len() < spec.max_sql_text_bytes);
+        pg16_parse_raw(&mut conn_a, probe_name, &sql_pre_reject, &[23]);
+        let pre_msgs = sync_large(&mut conn_a);
+        assert_eq!(pre_msgs.len(), 2);
+        assert_error_no_leak(
+            &pre_msgs[0],
+            "54000",
+            "prepared statement cache exceeds maximum byte budget",
+            &format!("{proto_label}/pre_prepare_bytes_reject"),
+        );
+        assert_eq!(pre_msgs[1], (b'Z', vec![b'I']));
+        let snap_pre = service.object_accounting_snapshot();
+        assert_eq!(snap_pre.active_statements, 16);
+        assert_eq!(snap_pre.active_statement_bytes, base_bytes);
+        assert_eq!(snap_pre.total_rejected_statement_cache_bytes_budget, 3);
+
+        // Unnamed replacement at exact byte limit:
+        // First fill unnamed "" to exact L_bytes, then try replacing "" with L_bytes + 1
+        // -> must fail 54000 while PRESERVING the existing unnamed "" intact!
+        let unnamed_exact_sql_len = remaining - stmt_meta_overhead;
+        let unnamed_exact_sql = pad_sql_ascii_to_bytes(&select_by_id_sql, unnamed_exact_sql_len);
+        pg16_parse_raw(&mut conn_a, "", &unnamed_exact_sql, &[23]);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+        assert_eq!(
+            service.object_accounting_snapshot().active_statement_bytes,
+            byte_limit
+        );
+
+        let unnamed_over_sql = pad_sql_with_secret_to_bytes(
+            &select_by_id_sql,
+            SENTINEL_SQL_SECRET,
+            unnamed_exact_sql_len + 1,
+        );
+        pg16_parse_raw(&mut conn_a, "", &unnamed_over_sql, &[23]);
+        let u_over_msgs = sync_large(&mut conn_a);
+        assert_eq!(u_over_msgs.len(), 2);
+        assert_error_no_leak(
+            &u_over_msgs[0],
+            "54000",
+            "prepared statement cache exceeds maximum byte budget",
+            &format!("{proto_label}/unnamed_replace_bytes_overflow"),
+        );
+        assert_eq!(u_over_msgs[1], (b'Z', vec![b'I']));
+        let snap_u_keep = service.object_accounting_snapshot();
+        assert_eq!(snap_u_keep.active_statements, 17);
+        assert_eq!(snap_u_keep.active_statement_bytes, byte_limit);
+        assert_eq!(snap_u_keep.total_rejected_statement_cache_bytes_budget, 4);
+
+        // Verify original unnamed "" is still intact and executable!
+        pg16_bind_raw(&mut conn_a, "", "", &[0], &[Some(b"2")], &[0]);
+        pg16_execute(&mut conn_a, "", 0);
+        let u_keep_exec = sync_large(&mut conn_a);
+        assert_eq!(u_keep_exec[0], (b'2', vec![]));
+        assert_eq!(pg16_parse_data_row(&u_keep_exec[1].1), expected_s0[1]);
+        assert_eq!(u_keep_exec[2], (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(u_keep_exec[3], (b'Z', vec![b'I']));
+
+        // Close one 500 KB filler statement -> previously rejected sql_l_plus_1 now succeeds!
+        pg16_close(&mut conn_a, b'S', "s_fill_00");
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+        assert!(service.object_accounting_snapshot().active_statement_bytes < byte_limit - 400_000);
+
+        pg16_parse_raw(&mut conn_a, probe_name, &sql_l_plus_1, &[23]);
+        pg16_bind_raw(&mut conn_a, "", probe_name, &[0], &[Some(b"1")], &[0]);
+        pg16_execute(&mut conn_a, "", 0);
+        let recovered_b = sync_large(&mut conn_a);
+        assert_eq!(recovered_b[0], (b'1', vec![]));
+        assert_eq!(recovered_b[1], (b'2', vec![]));
+        assert_eq!(pg16_parse_data_row(&recovered_b[2].1), expected_s0[0]);
+        assert_eq!(recovered_b[3], (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(recovered_b[4], (b'Z', vec![b'I']));
+
+        assert_pg_s0(&mut obs_b, &format!("{proto_label}/obs_b_after_bytes"));
+        assert_mysql_s0(&mut mysql, &format!("{proto_label}/mysql_after_bytes"));
+
+        pg16_terminate(conn_a);
+        pg16_terminate(obs_b);
+        wait_pg_converged(&service, 0, &format!("{proto_label}/after_bytes_suite"));
+        verified_subscenarios += 1;
+    }
+
+    // =========================================================================
+    // Scenario 2B & 2C: Multi-Parameter OID/Mapping/Column-Metadata Accounting
+    //   Exact L-1 / L / L+1 + Reanalysis (`SET search_path`) Cache Byte Quota
+    // =========================================================================
+    {
+        service.reset_object_accounting_peaks_for_test();
+        let (mut conn_a, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+
+        // 16-parameter IN list + 3-column result metadata.
+        let multi_name = "s_multi_params";
+        let multi_sql = format!(
+            "SELECT id, n, body FROM public.{TABLE} WHERE id IN ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ORDER BY id"
+        );
+        let multi_oids = vec![23u32; 16];
+        pg16_parse_raw(&mut conn_a, multi_name, &multi_sql, &multi_oids);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+        let measured_multi = service.object_accounting_snapshot().active_statement_bytes;
+        let expected_param_bytes = 16 * (std::mem::size_of::<u32>() + std::mem::size_of::<usize>());
+        assert!(
+            measured_multi > multi_name.len() + multi_sql.len() + expected_param_bytes,
+            "pg_lifecycle_22: multi-param statement accounting must include OIDs, mapping, path, and column metadata: measured={measured_multi}"
+        );
+        pg16_close(&mut conn_a, b'S', multi_name);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+
+        // L - 1 (budget = measured_multi + 1) -> succeeds.
+        {
+            let _guard = StatementBudgetGuard::install(
+                &service,
+                PgStatementBudget {
+                    max_statements_per_conn: 16,
+                    max_statement_cache_bytes_per_conn: measured_multi + 1,
+                },
+            );
+            pg16_parse_raw(&mut conn_a, multi_name, &multi_sql, &multi_oids);
+            assert_eq!(
+                sync_large(&mut conn_a),
+                vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+            );
+            assert_eq!(
+                service.object_accounting_snapshot().active_statement_bytes,
+                measured_multi
+            );
+            pg16_close(&mut conn_a, b'S', multi_name);
+            assert_eq!(
+                sync_large(&mut conn_a),
+                vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+            );
+        }
+
+        // Exact L (budget = measured_multi) -> succeeds and returns all 4 S0 rows.
+        {
+            let _guard = StatementBudgetGuard::install(
+                &service,
+                PgStatementBudget {
+                    max_statements_per_conn: 16,
+                    max_statement_cache_bytes_per_conn: measured_multi,
+                },
+            );
+            pg16_parse_raw(&mut conn_a, multi_name, &multi_sql, &multi_oids);
+            let bind_vals: [Option<&[u8]>; 16] = [
+                Some(b"1"),
+                Some(b"2"),
+                Some(b"3"),
+                Some(b"4"),
+                Some(b"1"),
+                Some(b"2"),
+                Some(b"3"),
+                Some(b"4"),
+                Some(b"1"),
+                Some(b"2"),
+                Some(b"3"),
+                Some(b"4"),
+                Some(b"1"),
+                Some(b"2"),
+                Some(b"3"),
+                Some(b"4"),
+            ];
+            pg16_bind_raw(&mut conn_a, "", multi_name, &[0], &bind_vals, &[0]);
+            pg16_execute(&mut conn_a, "", 0);
+            let msgs = sync_large(&mut conn_a);
+            assert_eq!(msgs[0], (b'1', vec![]));
+            assert_eq!(msgs[1], (b'2', vec![]));
+            let rows: Vec<Vec<Option<Vec<u8>>>> = msgs
+                .iter()
+                .filter(|m| m.0 == b'D')
+                .map(|m| pg16_parse_data_row(&m.1))
+                .collect();
+            assert_eq!(rows, expected_s0);
+            assert_eq!(msgs.last(), Some(&(b'Z', vec![b'I'])));
+            assert_eq!(
+                service.object_accounting_snapshot().active_statement_bytes,
+                measured_multi
+            );
+
+            // Reanalysis budget guard (2C): adding `pg_catalog` to search_path grows
+            // statement.path by 10 bytes (> measured_multi), so Bind/reanalyze must
+            // reject with 54000 without losing the previously cached statement.
+            exec_simple_ok(
+                &mut conn_a,
+                "SET search_path TO public, pg_catalog",
+                "set_search_path_expand",
+            );
+            let rej_before_reanalyze = service
+                .object_accounting_snapshot()
+                .total_rejected_statement_cache_bytes_budget;
+            pg16_bind_raw(&mut conn_a, "", multi_name, &[0], &bind_vals, &[0]);
+            let re_msgs = sync_large(&mut conn_a);
+            assert_eq!(re_msgs.len(), 2);
+            assert_error_no_leak(
+                &re_msgs[0],
+                "54000",
+                "prepared statement cache exceeds maximum byte budget",
+                "reanalyze_search_path_overflow",
+            );
+            assert_eq!(re_msgs[1], (b'Z', vec![b'I']));
+            let after_re = service.object_accounting_snapshot();
+            assert_eq!(after_re.active_statements, 1);
+            assert_eq!(after_re.active_statement_bytes, measured_multi);
+            assert_eq!(
+                after_re.total_rejected_statement_cache_bytes_budget,
+                rej_before_reanalyze + 1
+            );
+
+            // Resetting search_path restores original path length -> Bind/Execute succeeds again!
+            exec_simple_ok(
+                &mut conn_a,
+                "SET search_path TO public",
+                "set_search_path_restore",
+            );
+            pg16_bind_raw(&mut conn_a, "", multi_name, &[0], &bind_vals, &[0]);
+            pg16_execute(&mut conn_a, "", 0);
+            let ok_after_reset = sync_large(&mut conn_a);
+            assert_eq!(ok_after_reset[0], (b'2', vec![]));
+            assert_eq!(ok_after_reset.last(), Some(&(b'Z', vec![b'I'])));
+
+            pg16_close(&mut conn_a, b'S', multi_name);
+            assert_eq!(
+                sync_large(&mut conn_a),
+                vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+            );
+        }
+
+        // Exact L + 1 (budget = measured_multi - 1): SQL+name fits, but param/column
+        // metadata pushes exact bytes to budget + 1 -> post-prepare reject 54000!
+        {
+            let _guard = StatementBudgetGuard::install(
+                &service,
+                PgStatementBudget {
+                    max_statements_per_conn: 16,
+                    max_statement_cache_bytes_per_conn: measured_multi - 1,
+                },
+            );
+            let rej_before = service
+                .object_accounting_snapshot()
+                .total_rejected_statement_cache_bytes_budget;
+            pg16_parse_raw(&mut conn_a, multi_name, &multi_sql, &multi_oids);
+            let over_msgs = sync_large(&mut conn_a);
+            assert_eq!(over_msgs.len(), 2);
+            assert_error_no_leak(
+                &over_msgs[0],
+                "54000",
+                "prepared statement cache exceeds maximum byte budget",
+                "multi_param_exact_l_plus_1",
+            );
+            assert_eq!(over_msgs[1], (b'Z', vec![b'I']));
+            let after_over = service.object_accounting_snapshot();
+            assert_eq!(after_over.active_statements, 0);
+            assert_eq!(after_over.active_statement_bytes, 0);
+            assert_eq!(
+                after_over.total_rejected_statement_cache_bytes_budget,
+                rej_before + 1
+            );
+        }
+
+        pg16_terminate(conn_a);
+        wait_pg_converged(&service, 0, "after_multi_param_and_reanalyze");
+        verified_subscenarios += 1;
+    }
+
+    // =========================================================================
+    // Scenario 3: Transaction Object Contract — Sync, Explicit BEGIN / E /
+    //   ROLLBACK / COMMIT, Retired Statements Pinned by Bound Portal, and
+    //   Implicit Extended DML Transaction Rollback on Statement Quota Overflow
+    // =========================================================================
+    {
+        service.reset_object_accounting_peaks_for_test();
+        let _guard = StatementBudgetGuard::install(
+            &service,
+            PgStatementBudget {
+                max_statements_per_conn: 4,
+                max_statement_cache_bytes_per_conn: 64 * 1024,
+            },
+        );
+        let (mut conn_a, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        let (mut obs_b, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+
+        // 3A: Explicit transaction BEGIN -> Parse 4 (L) -> Execute INSERT -> Sync (Z='T')
+        //     -> Parse 5th (L+1 -> 54000, Z='E') -> ROLLBACK (Z='I') -> statements survive!
+        let begin_msgs = exec_simple_ok(&mut conn_a, "BEGIN", "tx_begin");
+        assert_eq!(begin_msgs.last(), Some(&(b'Z', vec![b'T'])));
+
+        pg16_parse_raw(
+            &mut conn_a,
+            "tx_ins",
+            &format!("INSERT INTO public.{TABLE} (id, n, body) VALUES ($1, $2, $3)"),
+            &[23, 23, 25],
+        );
+        pg16_parse_raw(&mut conn_a, "tx_sel", &select_all_sql, &[]);
+        pg16_parse_raw(&mut conn_a, "tx_cat", "SELECT current_catalog", &[]);
+        pg16_parse_raw(&mut conn_a, "tx_sess", "SHOW TimeZone", &[]);
+        let tx_parse = sync_large(&mut conn_a);
+        assert_eq!(
+            tx_parse,
+            vec![
+                (b'1', vec![]),
+                (b'1', vec![]),
+                (b'1', vec![]),
+                (b'1', vec![]),
+                (b'Z', vec![b'T']),
+            ]
+        );
+        let tx_snap_l = service.object_accounting_snapshot();
+        assert_eq!(tx_snap_l.active_statements, 4);
+        assert!(tx_snap_l.active_statement_bytes > 0);
+
+        // Execute tx_ins inside explicit transaction + Sync: statements persist across Sync.
+        pg16_bind_raw(
+            &mut conn_a,
+            "",
+            "tx_ins",
+            &[0],
+            &[Some(b"100"), Some(b"100"), Some(b"tx_uncommitted")],
+            &[],
+        );
+        pg16_execute(&mut conn_a, "", 0);
+        let tx_ins_res = sync_large(&mut conn_a);
+        assert_eq!(
+            tx_ins_res,
+            vec![
+                (b'2', vec![]),
+                (b'C', b"INSERT 0 1\0".to_vec()),
+                (b'Z', vec![b'T']),
+            ]
+        );
+        assert_eq!(service.object_accounting_snapshot().active_statements, 4);
+        assert_pg_s0(&mut obs_b, "obs_b_during_tx");
+
+        // Trigger L+1 statement count overflow inside explicit transaction -> 54000 & Z('E').
+        pg16_parse_raw(
+            &mut conn_a,
+            "tx_over",
+            &format!("SELECT 1 /* {SENTINEL_SQL_SECRET} */"),
+            &[],
+        );
+        let tx_over = sync_large(&mut conn_a);
+        assert_eq!(tx_over.len(), 2);
+        assert_error_no_leak(
+            &tx_over[0],
+            "54000",
+            "prepared statement count exceeds maximum budget",
+            "tx_parse_l_plus_1",
+        );
+        assert_eq!(tx_over[1], (b'Z', vec![b'E']));
+        let tx_snap_e = service.object_accounting_snapshot();
+        assert_eq!(tx_snap_e.active_statements, 4);
+        assert_eq!(
+            tx_snap_e.active_statement_bytes,
+            tx_snap_l.active_statement_bytes
+        );
+
+        // ROLLBACK exits aborted state (Z='I'), discards uncommitted row & portals,
+        // while preserving all 4 prepared statements (session-scoped PG contract).
+        let rb_msgs = exec_simple_ok(&mut conn_a, "ROLLBACK", "tx_rollback");
+        assert_eq!(rb_msgs.last(), Some(&(b'Z', vec![b'I'])));
+        let tx_snap_after_rb = service.object_accounting_snapshot();
+        assert_eq!(tx_snap_after_rb.active_statements, 4);
+        assert_eq!(
+            tx_snap_after_rb.active_statement_bytes,
+            tx_snap_l.active_statement_bytes
+        );
+        assert_eq!(tx_snap_after_rb.active_portals, 0);
+        assert_pg_s0(&mut obs_b, "obs_b_after_tx_rollback");
+        assert_mysql_s0(&mut mysql, "mysql_after_tx_rollback");
+
+        // Prove statement parsed before ROLLBACK still executes cleanly afterwards.
+        pg16_bind_raw(&mut conn_a, "", "tx_sel", &[], &[], &[0]);
+        pg16_execute(&mut conn_a, "", 0);
+        let after_rb_exec = sync_large(&mut conn_a);
+        let after_rb_rows: Vec<Vec<Option<Vec<u8>>>> = after_rb_exec
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| pg16_parse_data_row(&m.1))
+            .collect();
+        assert_eq!(after_rb_rows, expected_s0);
+        assert_eq!(after_rb_exec.last(), Some(&(b'Z', vec![b'I'])));
+
+        // Pin tx_sel with a suspended named portal inside a new explicit transaction,
+        // DEALLOCATE tx_sel -> statement slot freed immediately (4 -> 3) while engine
+        // handle enters retired_statements (1) until COMMIT clears portals!
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "BEGIN", "tx2_begin").last(),
+            Some(&(b'Z', vec![b'T']))
+        );
+        pg16_bind_raw(&mut conn_a, "p_pin", "tx_sel", &[], &[], &[0]);
+        pg16_execute(&mut conn_a, "p_pin", 1);
+        let pin_msgs = sync_large(&mut conn_a);
+        assert_eq!(pin_msgs[0], (b'2', vec![]));
+        assert_eq!(pg16_parse_data_row(&pin_msgs[1].1), expected_s0[0]);
+        assert_eq!(pin_msgs[2], (b's', vec![]));
+        assert_eq!(pin_msgs[3], (b'Z', vec![b'T']));
+
+        exec_simple_ok(&mut conn_a, "DEALLOCATE tx_sel", "tx2_deallocate_pinned");
+        let pinned_snap = service.object_accounting_snapshot();
+        assert_eq!(pinned_snap.active_statements, 3);
+        assert_eq!(pinned_snap.active_portals, 1);
+        assert_eq!(pinned_snap.active_retired_statements, 1);
+
+        // Because tx_sel freed its statement slot, parsing a 4th statement now succeeds!
+        pg16_parse_raw(&mut conn_a, "tx_new", &select_by_id_sql, &[23]);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'1', vec![]), (b'Z', vec![b'T'])]
+        );
+        assert_eq!(service.object_accounting_snapshot().active_statements, 4);
+        assert_eq!(
+            service.object_accounting_snapshot().active_retired_statements,
+            1
+        );
+
+        // Resume pinned portal to completion, then COMMIT -> portals & retired handle cleared,
+        // while all 4 active statements survive COMMIT.
+        pg16_execute(&mut conn_a, "p_pin", 0);
+        let pin_rest = sync_large(&mut conn_a);
+        let rest_rows: Vec<Vec<Option<Vec<u8>>>> = pin_rest
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| pg16_parse_data_row(&m.1))
+            .collect();
+        assert_eq!(rest_rows, expected_s0[1..]);
+        assert_eq!(pin_rest.last(), Some(&(b'Z', vec![b'T'])));
+
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "COMMIT", "tx2_commit").last(),
+            Some(&(b'Z', vec![b'I']))
+        );
+        let after_commit_snap = service.object_accounting_snapshot();
+        assert_eq!(after_commit_snap.active_statements, 4);
+        assert_eq!(after_commit_snap.active_portals, 0);
+        assert_eq!(after_commit_snap.active_retired_statements, 0);
+
+        // 3B: Implicit extended DML transaction aborted by statement quota overflow before Sync.
+        // We already hold L = 4 statements (tx_ins, tx_cat, tx_sess, tx_new).
+        pg16_bind_raw(
+            &mut conn_a,
+            "",
+            "tx_ins",
+            &[0],
+            &[Some(b"200"), Some(b"200"), Some(b"implicit_must_rollback")],
+            &[],
+        );
+        pg16_execute(&mut conn_a, "", 0);
+        pg16_parse_raw(
+            &mut conn_a,
+            "imp_overflow",
+            &format!("SELECT 1 /* {SENTINEL_SQL_SECRET} */"),
+            &[],
+        );
+        let imp_msgs = sync_large(&mut conn_a);
+        assert_eq!(imp_msgs.len(), 4);
+        assert_eq!(imp_msgs[0], (b'2', vec![]));
+        assert_eq!(imp_msgs[1], (b'C', b"INSERT 0 1\0".to_vec()));
+        assert_error_no_leak(
+            &imp_msgs[2],
+            "54000",
+            "prepared statement count exceeds maximum budget",
+            "implicit_tx_parse_overflow",
+        );
+        assert_eq!(imp_msgs[3], (b'Z', vec![b'I']));
+
+        // Implicit transaction must have rolled back row 200; all 4 statements persist.
+        assert_pg_s0(&mut obs_b, "obs_b_after_implicit_rollback");
+        assert_mysql_s0(&mut mysql, "mysql_after_implicit_rollback");
+        let after_imp = service.object_accounting_snapshot();
+        assert_eq!(after_imp.active_statements, 4);
+        assert_eq!(after_imp.active_portals, 0);
+
+        // Close 1 statement -> previously rejected imp_overflow now Parses and executes!
+        pg16_close(&mut conn_a, b'S', "tx_cat");
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+        pg16_parse_raw(&mut conn_a, "imp_overflow", &select_by_id_sql, &[23]);
+        pg16_bind_raw(&mut conn_a, "", "imp_overflow", &[0], &[Some(b"4")], &[0]);
+        pg16_execute(&mut conn_a, "", 0);
+        let imp_ok = sync_large(&mut conn_a);
+        assert_eq!(imp_ok[0], (b'1', vec![]));
+        assert_eq!(imp_ok[1], (b'2', vec![]));
+        assert_eq!(pg16_parse_data_row(&imp_ok[2].1), expected_s0[3]);
+        assert_eq!(imp_ok[3], (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(imp_ok[4], (b'Z', vec![b'I']));
+
+        pg16_terminate(conn_a);
+        pg16_terminate(obs_b);
+        wait_pg_converged(&service, 0, "after_txn_contract_suite");
+        verified_subscenarios += 1;
+    }
+
+    // =========================================================================
+    // Scenario 4: Per-Connection Isolation, Abrupt TCP EOF Symmetric Release,
+    //   Reconnect Re-Parse, and Multi-Round Leak-Free Convergence
+    // =========================================================================
+    {
+        service.reset_object_accounting_peaks_for_test();
+        let _guard = StatementBudgetGuard::install(
+            &service,
+            PgStatementBudget {
+                max_statements_per_conn: 8,
+                max_statement_cache_bytes_per_conn: 64 * 1024,
+            },
+        );
+
+        let (mut conn_a, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        let (mut conn_b, _, _) = connect_db(pg_addr, PROTOCOL_VERSION_30, &db);
+
+        // Both connections independently fill L = 8 statements -> global active = 16,
+        // per-connection peak = 8.
+        for i in 0..8usize {
+            let name = format!("s_iso_{i}");
+            pg16_parse_raw(&mut conn_a, &name, &select_by_id_sql, &[23]);
+            pg16_parse_raw(&mut conn_b, &name, &select_by_id_sql, &[23]);
+        }
+        assert_eq!(sync_large(&mut conn_a).last(), Some(&(b'Z', vec![b'I'])));
+        assert_eq!(sync_large(&mut conn_b).last(), Some(&(b'Z', vec![b'I'])));
+
+        let both_snap = service.object_accounting_snapshot();
+        assert_eq!(both_snap.active_statements, 16);
+        assert_eq!(both_snap.peak_conn_statements, 8);
+        assert_eq!(both_snap.active_statement_bytes % 2, 0);
+        let per_conn_bytes = both_snap.active_statement_bytes / 2;
+        assert!(per_conn_bytes > 0);
+
+        // A hitting L + 1 does not affect B or MySQL.
+        pg16_parse_raw(&mut conn_a, "s_iso_over", "SELECT 1", &[]);
+        let a_over = sync_large(&mut conn_a);
+        assert_error_no_leak(
+            &a_over[0],
+            "54000",
+            "prepared statement count exceeds maximum budget",
+            "iso_a_overflow",
+        );
+        assert_eq!(a_over[1], (b'Z', vec![b'I']));
+
+        // Abrupt TCP EOF on conn_a (no Close, no Terminate) -> symmetrically releases
+        // exactly conn_a's 8 statements and per_conn_bytes within reclaim deadline.
+        drop(conn_a);
+        let after_eof_life = wait_pg_converged(&service, 1, "after_conn_a_abrupt_eof");
+        assert_eq!(after_eof_life.objects.active_statements, 8);
+        assert_eq!(after_eof_life.objects.active_retired_statements, 0);
+        assert_eq!(after_eof_life.objects.active_statement_bytes, per_conn_bytes);
+
+        // conn_b still executes all of its statements cleanly.
+        pg16_bind_raw(&mut conn_b, "", "s_iso_0", &[0], &[Some(b"1")], &[0]);
+        pg16_execute(&mut conn_b, "", 0);
+        let b_exec = sync_large(&mut conn_b);
+        assert_eq!(b_exec[0], (b'2', vec![]));
+        assert_eq!(pg16_parse_data_row(&b_exec[1].1), expected_s0[0]);
+        assert_eq!(b_exec[2], (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(b_exec[3], (b'Z', vec![b'I']));
+        assert_mysql_s0(&mut mysql, "mysql_after_a_eof");
+
+        // Reconnect as conn_a2 and allocate a fresh full quota of 8 statements.
+        let (mut conn_a2, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        for i in 0..8usize {
+            pg16_parse_raw(&mut conn_a2, &format!("s_a2_{i}"), &select_by_id_sql, &[23]);
+        }
+        assert_eq!(sync_large(&mut conn_a2).last(), Some(&(b'Z', vec![b'I'])));
+        assert_eq!(service.object_accounting_snapshot().active_statements, 16);
+
+        pg16_terminate(conn_a2);
+        pg16_terminate(conn_b);
+        wait_pg_converged(&service, 0, "after_iso_all_closed");
+        verified_subscenarios += 1;
+
+        // Multi-round repeated create / overflow / duplicate / unnamed replace / close
+        // alternating abrupt EOF and graceful Terminate -> strict zero baseline each round.
+        for round in 0..5usize {
+            let ver = if round % 2 == 0 {
+                PROTOCOL_VERSION
+            } else {
+                PROTOCOL_VERSION_30
+            };
+            let (mut c, _, _) = connect_db(pg_addr, ver, &db);
+            for i in 0..7usize {
+                pg16_parse_raw(&mut c, &format!("r{round}_s{i}"), &select_by_id_sql, &[23]);
+            }
+            pg16_parse_raw(&mut c, "", "SELECT 1::int4", &[]);
+            assert_eq!(sync_large(&mut c).last(), Some(&(b'Z', vec![b'I'])));
+            assert_eq!(service.object_accounting_snapshot().active_statements, 8);
+
+            // Duplicate named (42P05) + unnamed replace + named overflow (54000) + huge bytes overflow (54000).
+            pg16_parse_raw(&mut c, &format!("r{round}_s0"), "SELECT 2", &[]);
+            assert_eq!(pg16_parse_error(&sync_large(&mut c)[0].1).0, "42P05");
+            pg16_parse_raw(&mut c, "", "SELECT 2::int4", &[]);
+            assert_eq!(sync_large(&mut c), vec![(b'1', vec![]), (b'Z', vec![b'I'])]);
+            pg16_parse_raw(&mut c, "r_over_cnt", "SELECT 3", &[]);
+            assert_eq!(pg16_parse_error(&sync_large(&mut c)[0].1).0, "54000");
+            pg16_parse_raw(
+                &mut c,
+                "",
+                &pad_sql_ascii_to_bytes("SELECT 4::int4", 65 * 1024),
+                &[],
+            );
+            assert_eq!(pg16_parse_error(&sync_large(&mut c)[0].1).0, "54000");
+            assert_eq!(service.object_accounting_snapshot().active_statements, 8);
+
+            if round % 2 == 1 {
+                drop(c); // abrupt EOF
+            } else {
+                pg16_terminate(c); // graceful Terminate
+            }
+            wait_pg_converged(&service, 0, &format!("after_leak_round_{round}"));
+        }
+        verified_subscenarios += 1;
+    }
+
+    assert_eq!(
+        verified_subscenarios, 8,
+        "expected 8 verified sub-scenarios covering count/bytes L-1/L/L+1, metadata/reanalyze, txn contract, and isolation/reclaim"
+    );
+
+    // Drop test table outside transaction, confirm 42P01, and verify full convergence.
+    {
+        let (mut cleaner, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        exec_simple_ok(
+            &mut cleaner,
+            &format!("DROP TABLE public.{TABLE}"),
+            "drop_table",
+        );
+        let gone = query_large(&mut cleaner, &format!("SELECT 1 FROM public.{TABLE}"));
+        assert_eq!(gone[0].0, b'E');
+        assert_eq!(pg16_parse_error(&gone[0].1).0, "42P01");
+        assert_eq!(gone.last(), Some(&(b'Z', vec![b'I'])));
+        pg16_terminate(cleaner);
+    }
+    wait_pg_converged(&service, 0, "final_before_server_close");
+
+    assert_eq!(
+        mysql_query(&mut mysql, "SELECT 1"),
+        vec![vec![Some(b"1".to_vec())]]
+    );
+    mysql_packet(&mut mysql, 0, &[0x01]); // COM_QUIT
+    drop(mysql);
+    drop(cleanup);
+}
+
+#[test]
+fn pg_lifecycle_23() {
+    use crate::pg_client_integration_test::{
+        mysql_handshake, mysql_packet, mysql_query, start_client_server,
+    };
+    use crate::pg_conn::{
+        MAX_MESSAGE, PG_FROZEN_ADMISSION_BUDGET_SPEC, PgLifecycleResourceSnapshot,
+    };
+    use crate::pg_extended::PgPortalBudget;
+    use crate::pg_protocol::{PROTOCOL_VERSION, PROTOCOL_VERSION_30};
+    use crate::pg_result::{PG_FROZEN_OUTPUT_BUDGET_SPEC, PgResultMaterializationSnapshot};
+    use std::time::Instant;
+
+    const TABLE: &str = "pg_lifecycle_23_probe";
+    const IO_TIMEOUT: Duration = Duration::from_secs(20);
+    const CONVERGENCE_TIMEOUT: Duration =
+        Duration::from_millis(PG_FROZEN_ADMISSION_BUDGET_SPEC.resource_reclaim_deadline_ms);
+    const SENTINEL_PARAM_SECRET: &str = "PG23_SECRET_PORTAL_PARAM_DO_NOT_LEAK";
+
+    let admission_spec = PG_FROZEN_ADMISSION_BUDGET_SPEC;
+    let output_spec = PG_FROZEN_OUTPUT_BUDGET_SPEC;
+    assert_eq!(admission_spec.policy_version, "pg18-lifecycle-task17-v1");
+    assert_eq!(output_spec.policy_version, "pg18-lifecycle-task16-v1");
+    assert_eq!(admission_spec.max_portals_per_conn, 64);
+    assert_eq!(
+        admission_spec.max_portals_per_conn,
+        output_spec.max_portals_per_conn
+    );
+    assert_eq!(
+        admission_spec.max_portal_cached_bytes_per_conn,
+        64 * 1024 * 1024
+    );
+    assert_eq!(
+        admission_spec.max_portal_cached_bytes_per_conn,
+        output_spec.max_portal_cached_bytes_per_conn
+    );
+    assert!(
+        admission_spec.max_portal_cached_bytes_per_conn
+            <= admission_spec.max_global_object_cache_bytes
+    );
+    assert_eq!(admission_spec.resource_reclaim_deadline_ms, 5_000);
+    assert_eq!(
+        admission_spec.resource_reclaim_deadline_ms,
+        output_spec.resource_reclaim_deadline_ms
+    );
+
+    let default_budget = PgPortalBudget::default();
+    assert_eq!(
+        default_budget.max_portals_per_conn,
+        admission_spec.max_portals_per_conn
+    );
+    assert_eq!(
+        default_budget.max_portal_cached_bytes_per_conn,
+        admission_spec.max_portal_cached_bytes_per_conn
+    );
+
+    fn read_large(socket: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut header = [0u8; 5];
+        socket.read_exact(&mut header).unwrap();
+        let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        assert!(
+            (4..=MAX_MESSAGE * 4).contains(&length),
+            "pg_lifecycle_23: unexpected backend frame length {length}"
+        );
+        let mut body = vec![0u8; length - 4];
+        socket.read_exact(&mut body).unwrap();
+        (header[0], body)
+    }
+
+    fn read_until_ready_large(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        let mut messages = Vec::new();
+        loop {
+            let msg = read_large(socket);
+            let done = msg.0 == b'Z';
+            messages.push(msg);
+            if done {
+                return messages;
+            }
+        }
+    }
+
+    fn query_large(socket: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+        let mut body = Vec::with_capacity(sql.len() + 1);
+        body.extend_from_slice(sql.as_bytes());
+        body.push(0);
+        send(socket, b'Q', &body);
+        read_until_ready_large(socket)
+    }
+
+    fn exec_simple_ok(socket: &mut TcpStream, sql: &str, label: &str) -> Vec<(u8, Vec<u8>)> {
+        let msgs = query_large(socket, sql);
+        assert!(
+            !msgs.iter().any(|m| m.0 == b'E'),
+            "pg_lifecycle_23 ({label}): unexpected error: {msgs:?}"
+        );
+        msgs
+    }
+
+    fn sync_large(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        send(socket, b'S', &[]);
+        read_until_ready_large(socket)
+    }
+
+    fn make_param_payload(len: usize, fill: u8) -> Vec<u8> {
+        vec![fill; len]
+    }
+
+    fn make_secret_param_payload(len: usize) -> Vec<u8> {
+        let secret = SENTINEL_PARAM_SECRET.as_bytes();
+        assert!(
+            len >= secret.len(),
+            "pg_lifecycle_23: payload len {len} smaller than sentinel secret"
+        );
+        let mut buf = Vec::with_capacity(len);
+        buf.extend_from_slice(secret);
+        buf.resize(len, b'x');
+        buf
+    }
+
+    fn connect_db(
+        addr: std::net::SocketAddr,
+        version: u32,
+        db: &str,
+    ) -> (TcpStream, u32, Vec<u8>) {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        socket.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+        let body = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0",
+            db.as_bytes(),
+            b"\0\0",
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let startup = read_until_ready_large(&mut socket);
+        assert!(
+            !startup.iter().any(|m| m.0 == b'E'),
+            "pg_lifecycle_23: startup failed for version {version:#x}: {startup:?}"
+        );
+        assert_eq!(startup.last(), Some(&(b'Z', vec![b'I'])));
+        let key = startup
+            .iter()
+            .find(|m| m.0 == b'K')
+            .expect("missing BackendKeyData")
+            .1
+            .clone();
+        let expected_secret_len = if version == PROTOCOL_VERSION_30 { 4 } else { 32 };
+        assert_eq!(key.len(), 4 + expected_secret_len);
+        let pid = u32::from_be_bytes(key[..4].try_into().unwrap());
+        (socket, pid, key)
+    }
+
+    fn assert_error_no_leak(
+        frame: &(u8, Vec<u8>),
+        expected_code: &str,
+        expected_substr: &str,
+        label: &str,
+    ) {
+        assert_eq!(
+            frame.0, b'E',
+            "pg_lifecycle_23 ({label}): expected ErrorResponse, got {frame:?}"
+        );
+        let (code, message) = pg16_parse_error(&frame.1);
+        assert_eq!(
+            code, expected_code,
+            "pg_lifecycle_23 ({label}): expected SQLSTATE {expected_code}, got {code} (`{message}`)"
+        );
+        assert!(
+            message.contains(expected_substr),
+            "pg_lifecycle_23 ({label}): expected `{expected_substr}` in `{message}`"
+        );
+        assert!(
+            !message.contains(SENTINEL_PARAM_SECRET),
+            "pg_lifecycle_23 ({label}): error leaked sensitive parameter payload: `{message}`"
+        );
+    }
+
+    fn wait_mat_settled(
+        service: &PgService,
+        expected_portal_cached_bytes: usize,
+        label: &str,
+    ) -> PgResultMaterializationSnapshot {
+        let deadline = Instant::now() + CONVERGENCE_TIMEOUT;
+        loop {
+            let mat = service.result_materialization_snapshot();
+            if mat.active_queries == 0
+                && mat.active_source_rows_bytes == 0
+                && mat.active_encoded_messages_bytes == 0
+                && mat.active_copied_slice_bytes == 0
+                && mat.active_pending_send_bytes == 0
+                && mat.active_portal_cached_bytes == expected_portal_cached_bytes
+                && mat.active_total_materialized_bytes == expected_portal_cached_bytes
+            {
+                return mat;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "pg_lifecycle_23 ({label}): materialization tracker did not settle to portal_cached_bytes={expected_portal_cached_bytes} within {:?}: {mat:?}",
+                    CONVERGENCE_TIMEOUT
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_pg_converged(
+        service: &PgService,
+        expected_active: usize,
+        label: &str,
+    ) -> PgLifecycleResourceSnapshot {
+        let deadline = Instant::now() + CONVERGENCE_TIMEOUT;
+        loop {
+            let snap = service.lifecycle_resource_snapshot();
+            let mat = service.result_materialization_snapshot();
+            if snap.active == expected_active
+                && snap.sockets == expected_active
+                && snap.workers == expected_active
+                && snap.running_workers == expected_active
+                && snap.finished_worker_handles == 0
+                && snap.pending_join_workers == 0
+                && snap.open_contexts == expected_active
+                && snap.allocated_connection_ids == expected_active
+                && snap.admission.active_unauthenticated_connections == 0
+                && snap.admission.active_authenticated_connections == expected_active
+                && snap.admission.active_executing_queries == 0
+                && snap.admission.active_inflight_commands == 0
+                && snap.admission.active_inflight_bytes == 0
+                && mat.active_queries == 0
+                && mat.active_source_rows_bytes == 0
+                && mat.active_encoded_messages_bytes == 0
+                && mat.active_copied_slice_bytes == 0
+                && mat.active_pending_send_bytes == 0
+                && mat.active_portal_cached_bytes == snap.objects.active_portal_cached_bytes
+                && (expected_active > 0
+                    || (snap.objects.active_statements == 0
+                        && snap.objects.active_retired_statements == 0
+                        && snap.objects.active_portals == 0
+                        && snap.objects.active_streaming_portals == 0
+                        && snap.objects.active_statement_bytes == 0
+                        && snap.objects.active_portal_cached_bytes == 0
+                        && snap.objects.active_portal_arg_bytes == 0
+                        && snap.objects.active_portal_result_bytes == 0
+                        && snap.objects.active_total_object_bytes == 0
+                        && mat.active_total_materialized_bytes == 0))
+            {
+                return snap;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "pg_lifecycle_23 ({label}): PG resources did not converge to active={expected_active} within {:?}: snap={snap:?}, mat={mat:?}",
+                    CONVERGENCE_TIMEOUT
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    struct PortalBudgetGuard<'a>(&'a PgService);
+    impl<'a> PortalBudgetGuard<'a> {
+        fn install(service: &'a PgService, budget: PgPortalBudget) -> Self {
+            service.set_portal_budget_for_test(Some(budget));
+            assert_eq!(service.portal_budget(), budget);
+            Self(service)
+        }
+    }
+    impl Drop for PortalBudgetGuard<'_> {
+        fn drop(&mut self) {
+            self.0.set_portal_budget_for_test(None);
+        }
+    }
+
+    let mut verified_subscenarios = 0usize;
+
+    // =========================================================================
+    // Real Dual-Listener Canonical Server Setup (PG + MySQL on shared Domain)
+    // =========================================================================
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = start_client_server(domain.clone(), Some(0));
+    struct CloseServer<'a>(&'a crate::server::Server);
+    impl Drop for CloseServer<'_> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _close = CloseServer(&server);
+    let pg_addr = server.postgres_listener_addr().unwrap();
+    let mysql_addr = server.listener_addr().unwrap();
+    let service = server.postgres_service_for_test();
+    assert_eq!(service.portal_budget(), PgPortalBudget::default());
+
+    let db = format!(
+        "pg_lifecycle_23_db_{}_{}",
+        std::process::id(),
+        pg_addr.port()
+    );
+    native.execute(&format!("CREATE DATABASE {db}")).unwrap();
+
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let cleanup = Cleanup(|| {
+        service.set_portal_budget_for_test(None);
+        server.close();
+        let drop_db = native.execute(&format!("DROP DATABASE IF EXISTS {db}"));
+        if !std::thread::panicking() {
+            drop_db.unwrap();
+            assert!(service.is_stopped_for_test());
+            assert!(server.is_shutdown());
+            let snap = service.lifecycle_resource_snapshot();
+            let mat = service.result_materialization_snapshot();
+            assert_eq!(snap.active, 0);
+            assert_eq!(snap.sockets, 0);
+            assert_eq!(snap.workers, 0);
+            assert_eq!(snap.running_workers, 0);
+            assert_eq!(snap.finished_worker_handles, 0);
+            assert_eq!(snap.pending_join_workers, 0);
+            assert_eq!(snap.completed_workers, snap.spawned_workers);
+            assert_eq!(snap.joined_workers, snap.spawned_workers);
+            assert_eq!(snap.open_contexts, 0);
+            assert_eq!(snap.allocated_connection_ids, 0);
+            assert_eq!(snap.objects.active_statements, 0);
+            assert_eq!(snap.objects.active_retired_statements, 0);
+            assert_eq!(snap.objects.active_portals, 0);
+            assert_eq!(snap.objects.active_streaming_portals, 0);
+            assert_eq!(snap.objects.active_statement_bytes, 0);
+            assert_eq!(snap.objects.active_portal_cached_bytes, 0);
+            assert_eq!(snap.objects.active_portal_arg_bytes, 0);
+            assert_eq!(snap.objects.active_portal_result_bytes, 0);
+            assert_eq!(snap.objects.active_total_object_bytes, 0);
+            assert_eq!(snap.admission.active_unauthenticated_connections, 0);
+            assert_eq!(snap.admission.active_authenticated_connections, 0);
+            assert_eq!(snap.admission.active_executing_queries, 0);
+            assert_eq!(snap.admission.active_inflight_commands, 0);
+            assert_eq!(snap.admission.active_inflight_bytes, 0);
+            assert_eq!(mat.active_queries, 0);
+            assert_eq!(mat.active_source_rows_bytes, 0);
+            assert_eq!(mat.active_encoded_messages_bytes, 0);
+            assert_eq!(mat.active_copied_slice_bytes, 0);
+            assert_eq!(mat.active_portal_cached_bytes, 0);
+            assert_eq!(mat.active_pending_send_bytes, 0);
+            assert_eq!(mat.active_total_materialized_bytes, 0);
+            assert!(
+                TcpStream::connect_timeout(&pg_addr, Duration::from_secs(1)).is_err(),
+                "pg_lifecycle_23: PG listener remained open after shutdown"
+            );
+            assert!(
+                TcpStream::connect_timeout(&mysql_addr, Duration::from_secs(1)).is_err(),
+                "pg_lifecycle_23: MySQL listener remained open after shutdown"
+            );
+        }
+    });
+
+    wait_pg_converged(&service, 0, "initial_zero_baseline");
+
+    // Seed baseline fixture table with real values, NULL, empty string, and UTF-8 multibyte.
+    {
+        let (mut setup, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        exec_simple_ok(
+            &mut setup,
+            &format!("CREATE TABLE public.{TABLE} (id INT PRIMARY KEY, n INT, body TEXT)"),
+            "create_table",
+        );
+        pg16_parse_raw(
+            &mut setup,
+            "s_seed",
+            &format!("INSERT INTO public.{TABLE} (id, n, body) VALUES ($1, $2, $3)"),
+            &[23, 23, 25],
+        );
+        assert_eq!(
+            sync_large(&mut setup),
+            vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+        let seed_rows: [(i32, Option<i32>, Option<&str>); 4] = [
+            (1, Some(10), Some("alpha")),
+            (2, None, None),
+            (3, Some(0), Some("")),
+            (4, Some(-42), Some("中文-café-😀")),
+        ];
+        for (id, n, body) in seed_rows {
+            let id_s = id.to_string();
+            let n_s = n.map(|v| v.to_string());
+            pg16_bind_raw(
+                &mut setup,
+                "",
+                "s_seed",
+                &[],
+                &[
+                    Some(id_s.as_bytes()),
+                    n_s.as_deref().map(str::as_bytes),
+                    body.map(str::as_bytes),
+                ],
+                &[],
+            );
+            pg16_execute(&mut setup, "", 0);
+            let res = sync_large(&mut setup);
+            assert_eq!(
+                res,
+                vec![
+                    (b'2', vec![]),
+                    (b'C', b"INSERT 0 1\0".to_vec()),
+                    (b'Z', vec![b'I']),
+                ]
+            );
+        }
+        pg16_close(&mut setup, b'S', "s_seed");
+        assert_eq!(
+            sync_large(&mut setup),
+            vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+        pg16_terminate(setup);
+    }
+    wait_pg_converged(&service, 0, "after_seed");
+
+    let table_oid = crate::pg_oid::table_oid(
+        domain
+            .info_schema()
+            .TableByName(
+                &astersql_infoschema::CiString::new(&db),
+                &astersql_infoschema::CiString::new(TABLE),
+            )
+            .unwrap()
+            .Meta()
+            .id,
+    )
+    .unwrap();
+
+    let expected_s0: Vec<Vec<Option<Vec<u8>>>> = vec![
+        vec![
+            Some(b"1".to_vec()),
+            Some(b"10".to_vec()),
+            Some(b"alpha".to_vec()),
+        ],
+        vec![Some(b"2".to_vec()), None, None],
+        vec![Some(b"3".to_vec()), Some(b"0".to_vec()), Some(Vec::new())],
+        vec![
+            Some(b"4".to_vec()),
+            Some(b"-42".to_vec()),
+            Some("中文-café-😀".as_bytes().to_vec()),
+        ],
+    ];
+    let expected_s0_binary: Vec<Vec<Option<Vec<u8>>>> = vec![
+        vec![
+            Some(1i32.to_be_bytes().to_vec()),
+            Some(10i32.to_be_bytes().to_vec()),
+            Some(b"alpha".to_vec()),
+        ],
+        vec![Some(2i32.to_be_bytes().to_vec()), None, None],
+        vec![
+            Some(3i32.to_be_bytes().to_vec()),
+            Some(0i32.to_be_bytes().to_vec()),
+            Some(Vec::new()),
+        ],
+        vec![
+            Some(4i32.to_be_bytes().to_vec()),
+            Some((-42i32).to_be_bytes().to_vec()),
+            Some("中文-café-😀".as_bytes().to_vec()),
+        ],
+    ];
+    let expected_s0_desc = vec![
+        Pg16Field {
+            name: "id".to_owned(),
+            table_oid,
+            attnum: 1,
+            type_oid: 23,
+            typlen: 4,
+            typmod: -1,
+            format: 0,
+        },
+        Pg16Field {
+            name: "n".to_owned(),
+            table_oid,
+            attnum: 2,
+            type_oid: 23,
+            typlen: 4,
+            typmod: -1,
+            format: 0,
+        },
+        Pg16Field {
+            name: "body".to_owned(),
+            table_oid,
+            attnum: 3,
+            type_oid: 25,
+            typlen: -1,
+            typmod: -1,
+            format: 0,
+        },
+    ];
+    let expected_s0_binary_desc = vec![
+        Pg16Field {
+            format: 1,
+            ..expected_s0_desc[0].clone()
+        },
+        Pg16Field {
+            format: 1,
+            ..expected_s0_desc[1].clone()
+        },
+        Pg16Field {
+            format: 1,
+            ..expected_s0_desc[2].clone()
+        },
+    ];
+
+    let select_all_sql = format!("SELECT id, n, body FROM public.{TABLE} ORDER BY id");
+    let select_by_id_sql = format!("SELECT id, n, body FROM public.{TABLE} WHERE id = $1");
+    let select_with_arg_sql =
+        format!("SELECT $1::text AS p1, id, n, body FROM public.{TABLE} WHERE id = $2");
+    let select_repeated_arg_sql = format!(
+        "SELECT $1::text AS a, $1::text AS b, $1::text AS c FROM public.{TABLE} WHERE id = $2"
+    );
+    let insert_sql = format!("INSERT INTO public.{TABLE} (id, n, body) VALUES ($1, $2, $3)");
+    let mysql_all_sql = format!("SELECT id, n, body FROM {db}.{TABLE} ORDER BY id");
+
+    let mut mysql = TcpStream::connect(mysql_addr).unwrap();
+    mysql.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    mysql.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    mysql_handshake(&mut mysql);
+
+    let assert_mysql_s0 = |sock: &mut TcpStream, label: &str| {
+        assert_eq!(
+            mysql_query(sock, &mysql_all_sql),
+            expected_s0,
+            "pg_lifecycle_23 ({label}): MySQL table state diverged from S0"
+        );
+    };
+    let assert_pg_s0 = |sock: &mut TcpStream, label: &str| {
+        let msgs = exec_simple_ok(sock, &select_all_sql, label);
+        let desc = pg16_parse_row_desc(&msgs[0].1);
+        assert_eq!(
+            desc, expected_s0_desc,
+            "pg_lifecycle_23 ({label}): RowDescription mismatch"
+        );
+        let rows: Vec<Vec<Option<Vec<u8>>>> = msgs
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| pg16_parse_data_row(&m.1))
+            .collect();
+        assert_eq!(rows, expected_s0, "pg_lifecycle_23 ({label}): rows mismatch");
+        assert_eq!(msgs.last(), Some(&(b'Z', vec![b'I'])));
+    };
+
+    assert_mysql_s0(&mut mysql, "initial_mysql");
+
+    // =========================================================================
+    // Scenario 1: Default Frozen Portal Count Quota (L = 64)
+    //   Exact L-1 / L / L+1, Sync Preserves Legal Portals Inside Explicit TX,
+    //   Duplicate 42P03 Precedence & No Double-Charge, Unnamed Replacement,
+    //   Close / Simple-Q Reset / ROLLBACK Release & Re-Bind (v3.0 + v3.2)
+    // =========================================================================
+    for (proto_label, version) in [("v30", PROTOCOL_VERSION_30), ("v32", PROTOCOL_VERSION)] {
+        service.reset_object_accounting_peaks_for_test();
+        service.reset_result_materialization_peaks_for_test();
+        let (mut conn_a, _, _) = connect_db(pg_addr, version, &db);
+        let (mut obs_b, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        let limit = admission_spec.max_portals_per_conn;
+        assert_eq!(limit, 64);
+
+        pg16_parse_raw(&mut conn_a, "s_cnt", &select_by_id_sql, &[23]);
+        pg16_parse_raw(&mut conn_a, "s_arg_cnt", &select_with_arg_sql, &[25, 23]);
+        pg16_parse_raw(&mut conn_a, "s_ins_cnt", &insert_sql, &[23, 23, 25]);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![
+                (b'1', vec![]),
+                (b'1', vec![]),
+                (b'1', vec![]),
+                (b'Z', vec![b'I']),
+            ]
+        );
+
+        // Enter explicit transaction so legal portals survive Sync (Z='T').
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "BEGIN", &format!("{proto_label}/begin_cnt")).last(),
+            Some(&(b'Z', vec![b'T']))
+        );
+
+        // Bind L - 1 = 63 named portals in batches of 32.
+        let mut created = 0usize;
+        while created < limit - 1 {
+            let batch_end = (created + 32).min(limit - 1);
+            for i in created..batch_end {
+                let pname = format!("p_cnt_{i}");
+                let id_val = ((i % 4) + 1).to_string();
+                pg16_bind_raw(
+                    &mut conn_a,
+                    &pname,
+                    "s_cnt",
+                    &[0],
+                    &[Some(id_val.as_bytes())],
+                    &[0],
+                );
+            }
+            let msgs = sync_large(&mut conn_a);
+            let expected_completes = batch_end - created;
+            assert_eq!(msgs.len(), expected_completes + 1);
+            assert!(
+                msgs[..expected_completes]
+                    .iter()
+                    .all(|m| *m == (b'2', vec![])),
+                "pg_lifecycle_23 ({proto_label}): batch Bind failed: {msgs:?}"
+            );
+            assert_eq!(msgs.last(), Some(&(b'Z', vec![b'T'])));
+            created = batch_end;
+        }
+        let snap_lm1 = service.object_accounting_snapshot();
+        assert_eq!(snap_lm1.active_portals, limit - 1);
+        assert_eq!(snap_lm1.peak_conn_portals, limit - 1);
+        assert_eq!(snap_lm1.active_portal_arg_bytes, (limit - 1) * 4);
+        assert_eq!(snap_lm1.active_portal_result_bytes, 0);
+        assert!(snap_lm1.active_portal_cached_bytes > snap_lm1.active_portal_arg_bytes);
+        assert_eq!(snap_lm1.total_rejected_portal_count_budget, 0);
+        assert_eq!(snap_lm1.total_rejected_portal_cached_bytes_budget, 0);
+        wait_mat_settled(
+            &service,
+            snap_lm1.active_portal_cached_bytes,
+            &format!("{proto_label}/mat_lm1"),
+        );
+
+        // Bind exact L = 64th named portal.
+        let last_portal = format!("p_cnt_{}", limit - 1);
+        pg16_bind_raw(&mut conn_a, &last_portal, "s_cnt", &[0], &[Some(b"4")], &[0]);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'2', vec![]), (b'Z', vec![b'T'])]
+        );
+        let snap_l = service.object_accounting_snapshot();
+        assert_eq!(snap_l.active_portals, limit);
+        assert_eq!(snap_l.peak_conn_portals, limit);
+        assert_eq!(snap_l.active_portal_arg_bytes, limit * 4);
+        let last_portal_bytes =
+            snap_l.active_portal_cached_bytes - snap_lm1.active_portal_cached_bytes;
+        assert!(last_portal_bytes > 4);
+        assert_eq!(snap_l.total_rejected_portal_count_budget, 0);
+
+        // Execute p_cnt_1 (row 2: NULLs) and p_cnt_3 (row 4: UTF-8) across Sync ->
+        // Sync does NOT delete legal portals in explicit TX.
+        for (pname, expected_row) in [("p_cnt_1", &expected_s0[1]), ("p_cnt_3", &expected_s0[3])] {
+            pg16_describe(&mut conn_a, b'P', pname);
+            pg16_execute(&mut conn_a, pname, 0);
+            let exec_msgs = sync_large(&mut conn_a);
+            assert_eq!(exec_msgs[0].0, b'T');
+            assert_eq!(pg16_parse_row_desc(&exec_msgs[0].1), expected_s0_desc);
+            assert_eq!(exec_msgs[1].0, b'D');
+            assert_eq!(&pg16_parse_data_row(&exec_msgs[1].1), expected_row);
+            assert_eq!(exec_msgs[2], (b'C', b"SELECT 1\0".to_vec()));
+            assert_eq!(exec_msgs[3], (b'Z', vec![b'T']));
+        }
+        let snap_after_exec_two = service.object_accounting_snapshot();
+        assert_eq!(snap_after_exec_two.active_portals, limit);
+        assert!(snap_after_exec_two.active_portal_result_bytes > 0);
+        assert_eq!(
+            snap_after_exec_two.active_portal_cached_bytes,
+            snap_l.active_portal_cached_bytes + snap_after_exec_two.active_portal_result_bytes
+        );
+
+        // Close 1 named portal (unexecuted last_portal) -> exact symmetric release.
+        pg16_close(&mut conn_a, b'P', &last_portal);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', vec![b'T'])]
+        );
+        let snap_after_close_one = service.object_accounting_snapshot();
+        assert_eq!(snap_after_close_one.active_portals, limit - 1);
+        assert_eq!(
+            snap_after_close_one.active_portal_cached_bytes,
+            snap_after_exec_two.active_portal_cached_bytes - last_portal_bytes
+        );
+
+        // Bind unnamed "" into slot L (64), execute it (caches result bytes), then
+        // REPLACE unnamed "" at full L with a larger arg, then with a smaller arg ->
+        // count stays L, old cached result bytes are released, new arg bytes charged!
+        let u_arg_1 = make_param_payload(32, b'a');
+        pg16_bind_raw(
+            &mut conn_a,
+            "",
+            "s_arg_cnt",
+            &[0, 0],
+            &[Some(&u_arg_1), Some(b"1")],
+            &[0],
+        );
+        pg16_execute(&mut conn_a, "", 0);
+        let u1_msgs = sync_large(&mut conn_a);
+        assert_eq!(u1_msgs[0], (b'2', vec![]));
+        assert_eq!(u1_msgs[1].0, b'D');
+        assert_eq!(
+            pg16_parse_data_row(&u1_msgs[1].1)[0].as_deref(),
+            Some(u_arg_1.as_slice())
+        );
+        assert_eq!(u1_msgs[2], (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(u1_msgs[3], (b'Z', vec![b'T']));
+        let snap_u1 = service.object_accounting_snapshot();
+        assert_eq!(snap_u1.active_portals, limit);
+        assert_eq!(snap_u1.peak_conn_portals, limit);
+        assert!(snap_u1.active_portal_result_bytes > snap_after_close_one.active_portal_result_bytes);
+
+        let u_arg_2 = make_param_payload(256, b'b');
+        pg16_bind_raw(
+            &mut conn_a,
+            "",
+            "s_arg_cnt",
+            &[0, 0],
+            &[Some(&u_arg_2), Some(b"3")],
+            &[0],
+        );
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'2', vec![]), (b'Z', vec![b'T'])]
+        );
+        let snap_u2 = service.object_accounting_snapshot();
+        assert_eq!(snap_u2.active_portals, limit);
+        assert_eq!(snap_u2.peak_conn_portals, limit);
+        // Replacing executed "" with unexecuted "" releases u1's result bytes immediately.
+        assert_eq!(
+            snap_u2.active_portal_result_bytes,
+            snap_after_close_one.active_portal_result_bytes
+        );
+        assert_eq!(
+            snap_u2.active_portal_arg_bytes,
+            snap_u1.active_portal_arg_bytes - u_arg_1.len() + u_arg_2.len()
+        );
+
+        let u_arg_3 = make_param_payload(16, b'c');
+        pg16_bind_raw(
+            &mut conn_a,
+            "",
+            "s_arg_cnt",
+            &[0, 0],
+            &[Some(&u_arg_3), Some(b"2")],
+            &[0],
+        );
+        pg16_execute(&mut conn_a, "", 0);
+        let u3_msgs = sync_large(&mut conn_a);
+        assert_eq!(u3_msgs[0], (b'2', vec![]));
+        let u3_row = pg16_parse_data_row(&u3_msgs[1].1);
+        assert_eq!(u3_row[0].as_deref(), Some(u_arg_3.as_slice()));
+        assert_eq!(u3_row[1].as_deref(), Some(b"2".as_slice()));
+        assert_eq!(u3_row[2], None);
+        assert_eq!(u3_row[3], None);
+        assert_eq!(u3_msgs[2], (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(u3_msgs[3], (b'Z', vec![b'T']));
+        let snap_u3 = service.object_accounting_snapshot();
+        assert_eq!(snap_u3.active_portals, limit);
+        assert_eq!(
+            snap_u3.active_portal_arg_bytes,
+            snap_u2.active_portal_arg_bytes - u_arg_2.len() + u_arg_3.len()
+        );
+
+        // Closing a non-existent portal succeeds (PG Close semantics) with no underflow.
+        pg16_close(&mut conn_a, b'P', "does_not_exist_portal");
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', vec![b'T'])]
+        );
+        assert_eq!(
+            service.object_accounting_snapshot().active_portal_cached_bytes,
+            snap_u3.active_portal_cached_bytes
+        );
+
+        // Simple Query inside explicit TX resets unnamed "" while keeping all 63 named portals!
+        let simple_in_tx = exec_simple_ok(
+            &mut conn_a,
+            "SELECT 1",
+            &format!("{proto_label}/simple_reset_unnamed_in_tx"),
+        );
+        assert_eq!(simple_in_tx.last(), Some(&(b'Z', vec![b'T'])));
+        let snap_after_simple = service.object_accounting_snapshot();
+        assert_eq!(snap_after_simple.active_portals, limit - 1);
+        assert_eq!(
+            snap_after_simple.active_portal_cached_bytes,
+            snap_after_close_one.active_portal_cached_bytes
+        );
+
+        // Re-Bind last_portal back to exact L = 64.
+        pg16_bind_raw(&mut conn_a, &last_portal, "s_cnt", &[0], &[Some(b"4")], &[0]);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'2', vec![]), (b'Z', vec![b'T'])]
+        );
+        let snap_full_before_dup = service.object_accounting_snapshot();
+        assert_eq!(snap_full_before_dup.active_portals, limit);
+
+        // Duplicate named Bind at exact L must fail with 42P03 (NOT 54000),
+        // must NOT double-charge, and must not leak secret payload.
+        let secret_dup_arg = make_secret_param_payload(64);
+        pg16_bind_raw(
+            &mut conn_a,
+            "p_cnt_0",
+            "s_arg_cnt",
+            &[0, 0],
+            &[Some(&secret_dup_arg), Some(b"1")],
+            &[0],
+        );
+        let dup_msgs = sync_large(&mut conn_a);
+        assert_eq!(dup_msgs.len(), 2);
+        assert_error_no_leak(
+            &dup_msgs[0],
+            "42P03",
+            "portal already exists",
+            &format!("{proto_label}/dup_portal_at_l"),
+        );
+        assert_eq!(dup_msgs[1], (b'Z', vec![b'E']));
+        let snap_after_dup = service.object_accounting_snapshot();
+        assert_eq!(snap_after_dup.active_portals, limit);
+        assert_eq!(
+            snap_after_dup.active_portal_cached_bytes,
+            snap_full_before_dup.active_portal_cached_bytes
+        );
+        assert_eq!(snap_after_dup.total_rejected_portal_count_budget, 0);
+
+        // ROLLBACK clears all 64 portals symmetrically while preserving prepared statements.
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "ROLLBACK", &format!("{proto_label}/rb_after_dup")).last(),
+            Some(&(b'Z', vec![b'I']))
+        );
+        let snap_after_rb1 = service.object_accounting_snapshot();
+        assert_eq!(snap_after_rb1.active_portals, 0);
+        assert_eq!(snap_after_rb1.active_portal_arg_bytes, 0);
+        assert_eq!(snap_after_rb1.active_portal_result_bytes, 0);
+        assert_eq!(snap_after_rb1.active_portal_cached_bytes, 0);
+        assert_eq!(snap_after_rb1.active_statements, 3);
+        wait_mat_settled(&service, 0, &format!("{proto_label}/mat_after_rb1"));
+
+        // Fresh TX: fill L = 64 named portals, then trigger named L + 1 Bind overflow
+        // followed by a pipelined write INSERT -> 54000, no leak, trailing write discarded!
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "BEGIN", &format!("{proto_label}/begin_l_plus_1")).last(),
+            Some(&(b'Z', vec![b'T']))
+        );
+        for batch_start in (0..limit).step_by(32) {
+            let batch_end = (batch_start + 32).min(limit);
+            for i in batch_start..batch_end {
+                pg16_bind_raw(
+                    &mut conn_a,
+                    &format!("p_ov_{i}"),
+                    "s_cnt",
+                    &[0],
+                    &[Some(b"1")],
+                    &[0],
+                );
+            }
+            assert_eq!(sync_large(&mut conn_a).last(), Some(&(b'Z', vec![b'T'])));
+        }
+        let snap_before_named_ov = service.object_accounting_snapshot();
+        assert_eq!(snap_before_named_ov.active_portals, limit);
+
+        let secret_ov_arg = make_secret_param_payload(96);
+        pg16_bind_raw(
+            &mut conn_a,
+            "p_ov_overflow",
+            "s_arg_cnt",
+            &[0, 0],
+            &[Some(&secret_ov_arg), Some(b"1")],
+            &[0],
+        );
+        pg16_bind_raw(
+            &mut conn_a,
+            "p_discarded_write",
+            "s_ins_cnt",
+            &[0],
+            &[Some(b"999"), Some(b"999"), Some(b"must_not_insert")],
+            &[],
+        );
+        pg16_execute(&mut conn_a, "p_discarded_write", 0);
+        let over_msgs = sync_large(&mut conn_a);
+        assert_eq!(over_msgs.len(), 2);
+        assert_error_no_leak(
+            &over_msgs[0],
+            "54000",
+            "portal count exceeds maximum budget",
+            &format!("{proto_label}/named_l_plus_1"),
+        );
+        assert_eq!(over_msgs[1], (b'Z', vec![b'E']));
+        let snap_after_named_ov = service.object_accounting_snapshot();
+        assert_eq!(snap_after_named_ov.active_portals, limit);
+        assert_eq!(snap_after_named_ov.peak_conn_portals, limit);
+        assert_eq!(
+            snap_after_named_ov.active_portal_cached_bytes,
+            snap_before_named_ov.active_portal_cached_bytes
+        );
+        assert_eq!(snap_after_named_ov.total_rejected_portal_count_budget, 1);
+
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "ROLLBACK", &format!("{proto_label}/rb_named_ov")).last(),
+            Some(&(b'Z', vec![b'I']))
+        );
+        assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+
+        // Fresh TX: fill L = 64 named portals, then trigger NEW unnamed "" Bind (L + 1) -> 54000!
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "BEGIN", &format!("{proto_label}/begin_unnamed_ov")).last(),
+            Some(&(b'Z', vec![b'T']))
+        );
+        for batch_start in (0..limit).step_by(32) {
+            let batch_end = (batch_start + 32).min(limit);
+            for i in batch_start..batch_end {
+                pg16_bind_raw(
+                    &mut conn_a,
+                    &format!("p_uov_{i}"),
+                    "s_cnt",
+                    &[0],
+                    &[Some(b"1")],
+                    &[0],
+                );
+            }
+            assert_eq!(sync_large(&mut conn_a).last(), Some(&(b'Z', vec![b'T'])));
+        }
+        pg16_bind_raw(
+            &mut conn_a,
+            "",
+            "s_arg_cnt",
+            &[0, 0],
+            &[Some(&secret_ov_arg), Some(b"1")],
+            &[0],
+        );
+        let unnamed_over_msgs = sync_large(&mut conn_a);
+        assert_eq!(unnamed_over_msgs.len(), 2);
+        assert_error_no_leak(
+            &unnamed_over_msgs[0],
+            "54000",
+            "portal count exceeds maximum budget",
+            &format!("{proto_label}/unnamed_new_l_plus_1"),
+        );
+        assert_eq!(unnamed_over_msgs[1], (b'Z', vec![b'E']));
+        assert_eq!(
+            service
+                .object_accounting_snapshot()
+                .total_rejected_portal_count_budget,
+            2
+        );
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "ROLLBACK", &format!("{proto_label}/rb_unnamed_ov")).last(),
+            Some(&(b'Z', vec![b'I']))
+        );
+        assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+
+        // Re-Bind and execute after draining confirms full recovery.
+        pg16_bind_raw(&mut conn_a, "", "s_cnt", &[0], &[Some(b"3")], &[0]);
+        pg16_execute(&mut conn_a, "", 0);
+        let after_drain = sync_large(&mut conn_a);
+        assert_eq!(after_drain[0], (b'2', vec![]));
+        assert_eq!(pg16_parse_data_row(&after_drain[1].1), expected_s0[2]);
+        assert_eq!(after_drain[2], (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(after_drain[3], (b'Z', vec![b'I']));
+        assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+
+        assert_pg_s0(&mut obs_b, &format!("{proto_label}/obs_b_after_count"));
+        assert_mysql_s0(&mut mysql, &format!("{proto_label}/mysql_after_count"));
+
+        pg16_terminate(conn_a);
+        pg16_terminate(obs_b);
+        wait_pg_converged(&service, 0, &format!("{proto_label}/after_count_suite"));
+        verified_subscenarios += 1;
+    }
+
+    // =========================================================================
+    // Scenario 2: Bind Parameter (`args`) & Metadata Cache Byte Quota
+    //   Exact L-1 / L / L+1, Repeated Parameter Mapping Pre-Clone Reject,
+    //   Unnamed Replacement Byte Overflow Preserving Previous Unnamed,
+    //   and Close-to-Recover Re-Bind (v3.0 + v3.2)
+    // =========================================================================
+    for (proto_label, version) in [("v30", PROTOCOL_VERSION_30), ("v32", PROTOCOL_VERSION)] {
+        service.reset_object_accounting_peaks_for_test();
+        service.reset_result_materialization_peaks_for_test();
+        let byte_limit = 512 * 1024usize;
+        let _guard = PortalBudgetGuard::install(
+            &service,
+            PgPortalBudget {
+                max_portals_per_conn: 64,
+                max_portal_cached_bytes_per_conn: byte_limit,
+            },
+        );
+        let (mut conn_a, _, _) = connect_db(pg_addr, version, &db);
+        let (mut obs_b, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+
+        pg16_parse_raw(&mut conn_a, "s_arg", &select_with_arg_sql, &[25, 23]);
+        pg16_parse_raw(&mut conn_a, "s_rep", &select_repeated_arg_sql, &[25, 23]);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'1', vec![]), (b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "BEGIN", &format!("{proto_label}/begin_arg_bytes")).last(),
+            Some(&(b'Z', vec![b'T']))
+        );
+
+        // Measure exact fixed overhead (statement_name + RowDescription + int4 arg) for p_arg_exact.
+        let probe_name = "p_arg_exact";
+        let probe_arg = make_param_payload(64, b'p');
+        pg16_bind_raw(
+            &mut conn_a,
+            probe_name,
+            "s_arg",
+            &[0, 0],
+            &[Some(&probe_arg), Some(b"1")],
+            &[0],
+        );
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'2', vec![]), (b'Z', vec![b'T'])]
+        );
+        let probe_snap = service.object_accounting_snapshot();
+        assert_eq!(probe_snap.active_portals, 1);
+        assert_eq!(probe_snap.active_portal_arg_bytes, 64 + 4);
+        assert_eq!(probe_snap.active_portal_result_bytes, 0);
+        let probe_fixed_overhead =
+            probe_snap.active_portal_cached_bytes - probe_name.len() - probe_arg.len();
+        assert!(
+            probe_fixed_overhead > "s_arg".len() + 4,
+            "pg_lifecycle_23 ({proto_label}): portal cache accounting must include description and int4 arg"
+        );
+        pg16_close(&mut conn_a, b'P', probe_name);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', vec![b'T'])]
+        );
+        assert_eq!(
+            service.object_accounting_snapshot().active_portal_cached_bytes,
+            0
+        );
+
+        // Fill 4 base portals with 100 KiB text args each (~400 KiB total, 4 << 64 count limit).
+        let filler_arg = make_param_payload(100 * 1024, b'f');
+        for i in 0..4usize {
+            pg16_bind_raw(
+                &mut conn_a,
+                &format!("p_fill_{i}"),
+                "s_arg",
+                &[0, 0],
+                &[Some(&filler_arg), Some(b"1")],
+                &[0],
+            );
+            assert_eq!(
+                sync_large(&mut conn_a),
+                vec![(b'2', vec![]), (b'Z', vec![b'T'])]
+            );
+        }
+        let base_snap = service.object_accounting_snapshot();
+        assert_eq!(base_snap.active_portals, 4);
+        let base_bytes = base_snap.active_portal_cached_bytes;
+        let remaining = byte_limit - base_bytes;
+        assert!(
+            remaining > 100 * 1024 && remaining < admission_spec.max_single_param_bytes,
+            "pg_lifecycle_23 ({proto_label}): unexpected remaining headroom={remaining}"
+        );
+        let exact_arg_len = remaining - probe_name.len() - probe_fixed_overhead;
+        assert!(exact_arg_len > 64 && exact_arg_len + 1024 < admission_spec.max_single_param_bytes);
+
+        // L_bytes - 1: must succeed and account exact byte_limit - 1.
+        let arg_lm1 = make_param_payload(exact_arg_len - 1, b'm');
+        pg16_bind_raw(
+            &mut conn_a,
+            probe_name,
+            "s_arg",
+            &[0, 0],
+            &[Some(&arg_lm1), Some(b"1")],
+            &[0],
+        );
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'2', vec![]), (b'Z', vec![b'T'])]
+        );
+        let snap_bm1 = service.object_accounting_snapshot();
+        assert_eq!(snap_bm1.active_portals, 5);
+        assert_eq!(snap_bm1.active_portal_cached_bytes, byte_limit - 1);
+        assert_eq!(snap_bm1.total_rejected_portal_cached_bytes_budget, 0);
+        wait_mat_settled(
+            &service,
+            byte_limit - 1,
+            &format!("{proto_label}/arg_mat_lm1"),
+        );
+
+        pg16_close(&mut conn_a, b'P', probe_name);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', vec![b'T'])]
+        );
+        assert_eq!(
+            service.object_accounting_snapshot().active_portal_cached_bytes,
+            base_bytes
+        );
+
+        // Exact L_bytes: must succeed and account exact byte_limit.
+        let arg_l = make_param_payload(exact_arg_len, b'e');
+        pg16_bind_raw(
+            &mut conn_a,
+            probe_name,
+            "s_arg",
+            &[0, 0],
+            &[Some(&arg_l), Some(b"4")],
+            &[0],
+        );
+        pg16_describe(&mut conn_a, b'P', probe_name);
+        let bind_l_msgs = sync_large(&mut conn_a);
+        assert_eq!(bind_l_msgs[0], (b'2', vec![]));
+        assert_eq!(bind_l_msgs[1].0, b'T');
+        assert_eq!(bind_l_msgs[2], (b'Z', vec![b'T']));
+        let snap_bl = service.object_accounting_snapshot();
+        assert_eq!(snap_bl.active_portals, 5);
+        assert_eq!(snap_bl.active_portal_cached_bytes, byte_limit);
+        assert_eq!(snap_bl.peak_conn_portal_cached_bytes, byte_limit);
+        assert_eq!(snap_bl.total_rejected_portal_cached_bytes_budget, 0);
+
+        // Close probe_name, then test exact L_bytes + 1 (post-decode pre-register reject).
+        pg16_close(&mut conn_a, b'P', probe_name);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', vec![b'T'])]
+        );
+        let arg_lp1 = make_secret_param_payload(exact_arg_len + 1);
+        pg16_bind_raw(
+            &mut conn_a,
+            probe_name,
+            "s_arg",
+            &[0, 0],
+            &[Some(&arg_lp1), Some(b"1")],
+            &[0],
+        );
+        let bp1_msgs = sync_large(&mut conn_a);
+        assert_eq!(bp1_msgs.len(), 2);
+        assert_error_no_leak(
+            &bp1_msgs[0],
+            "54000",
+            "portal cache exceeds maximum byte budget",
+            &format!("{proto_label}/arg_exact_l_plus_1"),
+        );
+        assert_eq!(bp1_msgs[1], (b'Z', vec![b'E']));
+        let snap_bp1 = service.object_accounting_snapshot();
+        assert_eq!(snap_bp1.active_portals, 4);
+        assert_eq!(snap_bp1.active_portal_cached_bytes, base_bytes);
+        assert_eq!(snap_bp1.total_rejected_portal_cached_bytes_budget, 1);
+
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "ROLLBACK", &format!("{proto_label}/rb_arg_lp1")).last(),
+            Some(&(b'Z', vec![b'I']))
+        );
+        assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+
+        // Repeated parameter mapping ($1 referenced 3x in s_rep):
+        // Single param (180 KiB) < max_single_param_bytes (256 KiB) and < byte_limit (512 KiB),
+        // but 3x cloned portal.args (540 KiB) > byte_limit -> rejected pre-clone with 54000!
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "BEGIN", &format!("{proto_label}/begin_rep_arg")).last(),
+            Some(&(b'Z', vec![b'T']))
+        );
+        let rep_arg = make_secret_param_payload(180 * 1024);
+        pg16_bind_raw(
+            &mut conn_a,
+            "p_rep_over",
+            "s_rep",
+            &[0, 0],
+            &[Some(&rep_arg), Some(b"1")],
+            &[0],
+        );
+        let rep_over = sync_large(&mut conn_a);
+        assert_eq!(rep_over.len(), 2);
+        assert_error_no_leak(
+            &rep_over[0],
+            "54000",
+            "portal cache exceeds maximum byte budget",
+            &format!("{proto_label}/repeated_param_mapping_overflow"),
+        );
+        assert_eq!(rep_over[1], (b'Z', vec![b'E']));
+        let snap_rep = service.object_accounting_snapshot();
+        assert_eq!(snap_rep.active_portals, 0);
+        assert_eq!(snap_rep.active_portal_cached_bytes, 0);
+        assert_eq!(snap_rep.total_rejected_portal_cached_bytes_budget, 2);
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "ROLLBACK", &format!("{proto_label}/rb_rep_arg")).last(),
+            Some(&(b'Z', vec![b'I']))
+        );
+
+        // Unnamed "" replacement at exact L_bytes:
+        // Fill 4 fillers + unnamed "" to exact byte_limit, then try replacing "" with L_bytes + 1
+        // -> must fail 54000 while PRESERVING previous unnamed "" intact!
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "BEGIN", &format!("{proto_label}/begin_u_bytes")).last(),
+            Some(&(b'Z', vec![b'T']))
+        );
+        for i in 0..4usize {
+            pg16_bind_raw(
+                &mut conn_a,
+                &format!("p_ufill_{i}"),
+                "s_arg",
+                &[0, 0],
+                &[Some(&filler_arg), Some(b"1")],
+                &[0],
+            );
+            assert_eq!(
+                sync_large(&mut conn_a),
+                vec![(b'2', vec![]), (b'Z', vec![b'T'])]
+            );
+        }
+        let u_base_bytes = service.object_accounting_snapshot().active_portal_cached_bytes;
+        let u_exact_arg_len = (byte_limit - u_base_bytes) - probe_fixed_overhead;
+        let u_arg_exact = make_param_payload(u_exact_arg_len, b'u');
+        pg16_bind_raw(
+            &mut conn_a,
+            "",
+            "s_arg",
+            &[0, 0],
+            &[Some(&u_arg_exact), Some(b"1")],
+            &[0],
+        );
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'2', vec![]), (b'Z', vec![b'T'])]
+        );
+        assert_eq!(
+            service.object_accounting_snapshot().active_portal_cached_bytes,
+            byte_limit
+        );
+
+        // Replacing "" with a smaller arg at exact byte_limit SUCCEEDS (subtracts old "" bytes).
+        let u_arg_smaller = make_param_payload(u_exact_arg_len - 1024, b's');
+        pg16_bind_raw(
+            &mut conn_a,
+            "",
+            "s_arg",
+            &[0, 0],
+            &[Some(&u_arg_smaller), Some(b"1")],
+            &[0],
+        );
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'2', vec![]), (b'Z', vec![b'T'])]
+        );
+        assert_eq!(
+            service.object_accounting_snapshot().active_portal_cached_bytes,
+            byte_limit - 1024
+        );
+
+        // Re-fill "" back to exact byte_limit, then attempt L_bytes + 1 replacement -> 54000,
+        // old "" stays accounted (not clobbered) at exact byte_limit!
+        pg16_bind_raw(
+            &mut conn_a,
+            "",
+            "s_arg",
+            &[0, 0],
+            &[Some(&u_arg_exact), Some(b"1")],
+            &[0],
+        );
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'2', vec![]), (b'Z', vec![b'T'])]
+        );
+        assert_eq!(
+            service.object_accounting_snapshot().active_portal_cached_bytes,
+            byte_limit
+        );
+        let u_arg_over = make_secret_param_payload(u_exact_arg_len + 1);
+        pg16_bind_raw(
+            &mut conn_a,
+            "",
+            "s_arg",
+            &[0, 0],
+            &[Some(&u_arg_over), Some(b"1")],
+            &[0],
+        );
+        let u_over_msgs = sync_large(&mut conn_a);
+        assert_eq!(u_over_msgs.len(), 2);
+        assert_error_no_leak(
+            &u_over_msgs[0],
+            "54000",
+            "portal cache exceeds maximum byte budget",
+            &format!("{proto_label}/unnamed_replace_bytes_overflow"),
+        );
+        assert_eq!(u_over_msgs[1], (b'Z', vec![b'E']));
+        let snap_u_keep = service.object_accounting_snapshot();
+        assert_eq!(snap_u_keep.active_portals, 5);
+        assert_eq!(snap_u_keep.active_portal_cached_bytes, byte_limit);
+        assert_eq!(snap_u_keep.total_rejected_portal_cached_bytes_budget, 3);
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "ROLLBACK", &format!("{proto_label}/rb_u_bytes")).last(),
+            Some(&(b'Z', vec![b'I']))
+        );
+
+        // Close-to-recover: fill 4 fillers, close p_rec_0 and p_rec_1 -> previously
+        // rejected arg_lp1 now Binds AND Executes cleanly with real row values!
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "BEGIN", &format!("{proto_label}/begin_rec_bytes")).last(),
+            Some(&(b'Z', vec![b'T']))
+        );
+        for i in 0..4usize {
+            pg16_bind_raw(
+                &mut conn_a,
+                &format!("p_rec_{i}"),
+                "s_arg",
+                &[0, 0],
+                &[Some(&filler_arg), Some(b"1")],
+                &[0],
+            );
+            assert_eq!(
+                sync_large(&mut conn_a),
+                vec![(b'2', vec![]), (b'Z', vec![b'T'])]
+            );
+        }
+        pg16_close(&mut conn_a, b'P', "p_rec_0");
+        pg16_close(&mut conn_a, b'P', "p_rec_1");
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'3', vec![]), (b'3', vec![]), (b'Z', vec![b'T'])]
+        );
+        pg16_bind_raw(
+            &mut conn_a,
+            probe_name,
+            "s_arg",
+            &[0, 0],
+            &[Some(&arg_lp1), Some(b"4")],
+            &[0],
+        );
+        pg16_execute(&mut conn_a, probe_name, 0);
+        let rec_msgs = sync_large(&mut conn_a);
+        assert_eq!(rec_msgs[0], (b'2', vec![]));
+        let rec_row = pg16_parse_data_row(&rec_msgs[1].1);
+        assert_eq!(rec_row[0].as_deref(), Some(arg_lp1.as_slice()));
+        assert_eq!(rec_row[1..], expected_s0[3][..]);
+        assert_eq!(rec_msgs[2], (b'C', b"SELECT 1\0".to_vec()));
+        assert_eq!(rec_msgs[3], (b'Z', vec![b'T']));
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "COMMIT", &format!("{proto_label}/commit_rec")).last(),
+            Some(&(b'Z', vec![b'I']))
+        );
+        assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+
+        assert_pg_s0(&mut obs_b, &format!("{proto_label}/obs_b_after_arg_bytes"));
+        assert_mysql_s0(&mut mysql, &format!("{proto_label}/mysql_after_arg_bytes"));
+
+        pg16_terminate(conn_a);
+        pg16_terminate(obs_b);
+        wait_pg_converged(&service, 0, &format!("{proto_label}/after_arg_bytes_suite"));
+        verified_subscenarios += 1;
+    }
+
+    // =========================================================================
+    // Scenario 3: Execute Encoded Result Cache Growth (L-1 / L / L+1),
+    //   Pre-Encode Lower-Bound Reject, Suspended Portal (maxRows = 1)
+    //   Accounting Retention Across Resumptions & Sync, Text + Binary Formats,
+    //   and Multi-Portal Combined Growth (v3.0 + v3.2)
+    // =========================================================================
+    for (proto_label, version) in [("v30", PROTOCOL_VERSION_30), ("v32", PROTOCOL_VERSION)] {
+        service.reset_object_accounting_peaks_for_test();
+        service.reset_result_materialization_peaks_for_test();
+        let (mut conn_a, _, _) = connect_db(pg_addr, version, &db);
+        let (mut obs_b, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+
+        pg16_parse_raw(&mut conn_a, "s_all", &select_all_sql, &[]);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+
+        // 3A: Measure exact bind_bytes and full_result_bytes, and verify suspended portal
+        //     billing does NOT shrink or disappear with maxRows = 1 or across Sync (Z='T').
+        for (fmt_label, result_fmts, exp_desc, exp_rows) in [
+            ("text", [0i16, 0, 0], &expected_s0_desc, &expected_s0),
+            (
+                "binary",
+                [1i16, 1, 1],
+                &expected_s0_binary_desc,
+                &expected_s0_binary,
+            ),
+        ] {
+            assert_eq!(
+                exec_simple_ok(
+                    &mut conn_a,
+                    "BEGIN",
+                    &format!("{proto_label}/{fmt_label}/begin_measure"),
+                )
+                .last(),
+                Some(&(b'Z', vec![b'T']))
+            );
+            pg16_bind_raw(&mut conn_a, "p_exec", "s_all", &[], &[], &result_fmts);
+            pg16_describe(&mut conn_a, b'P', "p_exec");
+            let bind_only = sync_large(&mut conn_a);
+            assert_eq!(bind_only[0], (b'2', vec![]));
+            assert_eq!(&pg16_parse_row_desc(&bind_only[1].1), exp_desc);
+            assert_eq!(bind_only[2], (b'Z', vec![b'T']));
+            let snap_bind = service.object_accounting_snapshot();
+            assert_eq!(snap_bind.active_portals, 1);
+            assert_eq!(snap_bind.active_portal_result_bytes, 0);
+            let bind_bytes = snap_bind.active_portal_cached_bytes;
+            assert!(bind_bytes > 0);
+
+            // Execute maxRows = 1 + Sync -> Row 0 + PortalSuspended + Z('T').
+            pg16_execute(&mut conn_a, "p_exec", 1);
+            let page1 = sync_large(&mut conn_a);
+            assert_eq!(page1.len(), 3);
+            assert_eq!(page1[0].0, b'D');
+            assert_eq!(pg16_parse_data_row(&page1[0].1), exp_rows[0]);
+            assert_eq!(page1[1], (b's', vec![]));
+            assert_eq!(page1[2], (b'Z', vec![b'T']));
+            let snap_p1 = service.object_accounting_snapshot();
+            assert_eq!(snap_p1.active_portals, 1);
+            let full_result_bytes = snap_p1.active_portal_result_bytes;
+            let total_portal_bytes = snap_p1.active_portal_cached_bytes;
+            assert_eq!(total_portal_bytes, bind_bytes + full_result_bytes);
+            // 4 rows * (5 header + 2 col_cnt + 3*4 lens) + min CommandComplete >= 88 bytes.
+            let min_structural_result_bytes = 4 * (7 + 3 * 4) + (5 + "SELECT".len() + 1);
+            assert!(
+                full_result_bytes > min_structural_result_bytes,
+                "pg_lifecycle_23 ({proto_label}/{fmt_label}): suspended portal must retain full materialized cache: result_bytes={full_result_bytes}"
+            );
+            wait_mat_settled(
+                &service,
+                total_portal_bytes,
+                &format!("{proto_label}/{fmt_label}/mat_after_page1"),
+            );
+
+            // Resume maxRows = 1 twice more (NULL row & empty string row) -> billing MUST NOT drop!
+            for row_idx in 1..=2usize {
+                pg16_execute(&mut conn_a, "p_exec", 1);
+                let page = sync_large(&mut conn_a);
+                assert_eq!(page.len(), 3);
+                assert_eq!(pg16_parse_data_row(&page[0].1), exp_rows[row_idx]);
+                assert_eq!(page[1], (b's', vec![]));
+                assert_eq!(page[2], (b'Z', vec![b'T']));
+                let snap_mid = service.object_accounting_snapshot();
+                assert_eq!(snap_mid.active_portals, 1);
+                assert_eq!(snap_mid.active_portal_result_bytes, full_result_bytes);
+                assert_eq!(snap_mid.active_portal_cached_bytes, total_portal_bytes);
+            }
+
+            // Drain final row with maxRows = 0 -> UTF-8 row + SELECT 1 + Z('T'), portal still live in TX.
+            pg16_execute(&mut conn_a, "p_exec", 0);
+            let page_last = sync_large(&mut conn_a);
+            assert_eq!(page_last.len(), 3);
+            assert_eq!(pg16_parse_data_row(&page_last[0].1), exp_rows[3]);
+            assert_eq!(page_last[1], (b'C', b"SELECT 1\0".to_vec()));
+            assert_eq!(page_last[2], (b'Z', vec![b'T']));
+            assert_eq!(
+                service.object_accounting_snapshot().active_portal_cached_bytes,
+                total_portal_bytes
+            );
+
+            // Close(P, p_exec) releases cached result bytes symmetrically to 0.
+            pg16_close(&mut conn_a, b'P', "p_exec");
+            assert_eq!(
+                sync_large(&mut conn_a),
+                vec![(b'3', vec![]), (b'Z', vec![b'T'])]
+            );
+            assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+            assert_eq!(
+                service.object_accounting_snapshot().active_portal_cached_bytes,
+                0
+            );
+            wait_mat_settled(&service, 0, &format!("{proto_label}/{fmt_label}/after_close"));
+            assert_eq!(
+                exec_simple_ok(
+                    &mut conn_a,
+                    "COMMIT",
+                    &format!("{proto_label}/{fmt_label}/commit_measure"),
+                )
+                .last(),
+                Some(&(b'Z', vec![b'I']))
+            );
+
+            // 3B: Exact Execute Result Cache L-1 (budget = total + 1) -> succeeds.
+            {
+                let _guard = PortalBudgetGuard::install(
+                    &service,
+                    PgPortalBudget {
+                        max_portals_per_conn: 16,
+                        max_portal_cached_bytes_per_conn: total_portal_bytes + 1,
+                    },
+                );
+                let rej_before = service
+                    .object_accounting_snapshot()
+                    .total_rejected_portal_cached_bytes_budget;
+                assert_eq!(
+                    exec_simple_ok(&mut conn_a, "BEGIN", "begin_exec_lm1").last(),
+                    Some(&(b'Z', vec![b'T']))
+                );
+                pg16_bind_raw(&mut conn_a, "p_exec", "s_all", &[], &[], &result_fmts);
+                pg16_execute(&mut conn_a, "p_exec", 1);
+                let lm1_msgs = sync_large(&mut conn_a);
+                assert_eq!(lm1_msgs[0], (b'2', vec![]));
+                assert_eq!(pg16_parse_data_row(&lm1_msgs[1].1), exp_rows[0]);
+                assert_eq!(lm1_msgs[2], (b's', vec![]));
+                assert_eq!(lm1_msgs[3], (b'Z', vec![b'T']));
+                assert_eq!(
+                    service.object_accounting_snapshot().active_portal_cached_bytes,
+                    total_portal_bytes
+                );
+                assert_eq!(
+                    service
+                        .object_accounting_snapshot()
+                        .total_rejected_portal_cached_bytes_budget,
+                    rej_before
+                );
+                assert_eq!(
+                    exec_simple_ok(&mut conn_a, "COMMIT", "commit_exec_lm1").last(),
+                    Some(&(b'Z', vec![b'I']))
+                );
+            }
+
+            // 3C: Exact Execute Result Cache L (budget = total) -> succeeds and returns all 4 rows.
+            {
+                let _guard = PortalBudgetGuard::install(
+                    &service,
+                    PgPortalBudget {
+                        max_portals_per_conn: 16,
+                        max_portal_cached_bytes_per_conn: total_portal_bytes,
+                    },
+                );
+                let rej_before = service
+                    .object_accounting_snapshot()
+                    .total_rejected_portal_cached_bytes_budget;
+                assert_eq!(
+                    exec_simple_ok(&mut conn_a, "BEGIN", "begin_exec_l").last(),
+                    Some(&(b'Z', vec![b'T']))
+                );
+                pg16_bind_raw(&mut conn_a, "p_exec", "s_all", &[], &[], &result_fmts);
+                pg16_execute(&mut conn_a, "p_exec", 1);
+                let l_p1 = sync_large(&mut conn_a);
+                assert_eq!(l_p1[0], (b'2', vec![]));
+                assert_eq!(pg16_parse_data_row(&l_p1[1].1), exp_rows[0]);
+                assert_eq!(l_p1[2], (b's', vec![]));
+                assert_eq!(l_p1[3], (b'Z', vec![b'T']));
+                assert_eq!(
+                    service.object_accounting_snapshot().active_portal_cached_bytes,
+                    total_portal_bytes
+                );
+                pg16_execute(&mut conn_a, "p_exec", 0);
+                let l_rest = sync_large(&mut conn_a);
+                let rest_rows: Vec<Vec<Option<Vec<u8>>>> = l_rest
+                    .iter()
+                    .filter(|m| m.0 == b'D')
+                    .map(|m| pg16_parse_data_row(&m.1))
+                    .collect();
+                assert_eq!(rest_rows, exp_rows[1..]);
+                assert_eq!(l_rest[3], (b'C', b"SELECT 3\0".to_vec()));
+                assert_eq!(l_rest[4], (b'Z', vec![b'T']));
+                assert_eq!(
+                    service
+                        .object_accounting_snapshot()
+                        .total_rejected_portal_cached_bytes_budget,
+                    rej_before
+                );
+                assert_eq!(
+                    exec_simple_ok(&mut conn_a, "COMMIT", "commit_exec_l").last(),
+                    Some(&(b'Z', vec![b'I']))
+                );
+            }
+
+            // 3D: Exact Execute Result Cache L + 1 (budget = total - 1, post-encode pre-cache reject).
+            //     Bind succeeds; Execute rejects with 54000, NO DataRow, NO PortalSuspended,
+            //     NO CommandComplete, result cache remains 0, and materialization guards release!
+            {
+                let _guard = PortalBudgetGuard::install(
+                    &service,
+                    PgPortalBudget {
+                        max_portals_per_conn: 16,
+                        max_portal_cached_bytes_per_conn: total_portal_bytes - 1,
+                    },
+                );
+                let rej_before = service
+                    .object_accounting_snapshot()
+                    .total_rejected_portal_cached_bytes_budget;
+                assert_eq!(
+                    exec_simple_ok(&mut conn_a, "BEGIN", "begin_exec_lp1").last(),
+                    Some(&(b'Z', vec![b'T']))
+                );
+                pg16_bind_raw(&mut conn_a, "p_exec", "s_all", &[], &[], &result_fmts);
+                assert_eq!(
+                    sync_large(&mut conn_a),
+                    vec![(b'2', vec![]), (b'Z', vec![b'T'])]
+                );
+                pg16_execute(&mut conn_a, "p_exec", 1);
+                let lp1_msgs = sync_large(&mut conn_a);
+                assert_eq!(lp1_msgs.len(), 2);
+                assert_error_no_leak(
+                    &lp1_msgs[0],
+                    "54000",
+                    "portal cache exceeds maximum byte budget",
+                    &format!("{proto_label}/{fmt_label}/exec_exact_l_plus_1"),
+                );
+                assert_eq!(lp1_msgs[1], (b'Z', vec![b'E']));
+                let snap_lp1 = service.object_accounting_snapshot();
+                assert_eq!(snap_lp1.active_portals, 1);
+                assert_eq!(snap_lp1.active_portal_result_bytes, 0);
+                assert_eq!(snap_lp1.active_portal_cached_bytes, bind_bytes);
+                assert_eq!(
+                    snap_lp1.total_rejected_portal_cached_bytes_budget,
+                    rej_before + 1
+                );
+                wait_mat_settled(
+                    &service,
+                    bind_bytes,
+                    &format!("{proto_label}/{fmt_label}/mat_after_exec_lp1"),
+                );
+                assert_eq!(
+                    exec_simple_ok(&mut conn_a, "ROLLBACK", "rb_exec_lp1").last(),
+                    Some(&(b'Z', vec![b'I']))
+                );
+                wait_mat_settled(&service, 0, &format!("{proto_label}/{fmt_label}/mat_rb_lp1"));
+            }
+
+            // 3E: Pre-encode lower-bound reject (budget = bind_bytes + 40 < bind_bytes + min_structural).
+            {
+                let pre_encode_budget = bind_bytes + 40;
+                assert!(pre_encode_budget < bind_bytes + min_structural_result_bytes);
+                let _guard = PortalBudgetGuard::install(
+                    &service,
+                    PgPortalBudget {
+                        max_portals_per_conn: 16,
+                        max_portal_cached_bytes_per_conn: pre_encode_budget,
+                    },
+                );
+                let rej_before = service
+                    .object_accounting_snapshot()
+                    .total_rejected_portal_cached_bytes_budget;
+                assert_eq!(
+                    exec_simple_ok(&mut conn_a, "BEGIN", "begin_exec_pre").last(),
+                    Some(&(b'Z', vec![b'T']))
+                );
+                pg16_bind_raw(&mut conn_a, "p_exec", "s_all", &[], &[], &result_fmts);
+                pg16_execute(&mut conn_a, "p_exec", 0);
+                let pre_msgs = sync_large(&mut conn_a);
+                assert_eq!(pre_msgs.len(), 3);
+                assert_eq!(pre_msgs[0], (b'2', vec![]));
+                assert_error_no_leak(
+                    &pre_msgs[1],
+                    "54000",
+                    "portal cache exceeds maximum byte budget",
+                    &format!("{proto_label}/{fmt_label}/exec_pre_encode_reject"),
+                );
+                assert_eq!(pre_msgs[2], (b'Z', vec![b'E']));
+                let snap_pre = service.object_accounting_snapshot();
+                assert_eq!(snap_pre.active_portal_result_bytes, 0);
+                assert_eq!(snap_pre.active_portal_cached_bytes, bind_bytes);
+                assert_eq!(
+                    snap_pre.total_rejected_portal_cached_bytes_budget,
+                    rej_before + 1
+                );
+                assert_eq!(
+                    exec_simple_ok(&mut conn_a, "ROLLBACK", "rb_exec_pre").last(),
+                    Some(&(b'Z', vec![b'I']))
+                );
+            }
+        }
+
+        // 3F: Multi-portal combined Execute growth: p_1 suspended + p_2 bound fits,
+        //     executing p_2 overflows combined budget -> 54000; closing p_1 frees cache
+        //     so executing p_2 succeeds!
+        {
+            assert_eq!(
+                exec_simple_ok(&mut conn_a, "BEGIN", "begin_comb_measure").last(),
+                Some(&(b'Z', vec![b'T']))
+            );
+            pg16_bind_raw(&mut conn_a, "p_m1", "s_all", &[], &[], &[0]);
+            pg16_bind_raw(&mut conn_a, "p_m2", "s_all", &[], &[], &[0]);
+            pg16_execute(&mut conn_a, "p_m1", 1);
+            let comb_m = sync_large(&mut conn_a);
+            assert_eq!(comb_m[0], (b'2', vec![]));
+            assert_eq!(comb_m[1], (b'2', vec![]));
+            assert_eq!(comb_m[2].0, b'D');
+            assert_eq!(comb_m[3], (b's', vec![]));
+            assert_eq!(comb_m[4], (b'Z', vec![b'T']));
+            let one_exec_two_bound = service.object_accounting_snapshot().active_portal_cached_bytes;
+            let one_result_bytes = service.object_accounting_snapshot().active_portal_result_bytes;
+            assert_eq!(
+                exec_simple_ok(&mut conn_a, "ROLLBACK", "rb_comb_measure").last(),
+                Some(&(b'Z', vec![b'I']))
+            );
+
+            let _guard = PortalBudgetGuard::install(
+                &service,
+                PgPortalBudget {
+                    max_portals_per_conn: 16,
+                    max_portal_cached_bytes_per_conn: one_exec_two_bound + one_result_bytes - 1,
+                },
+            );
+            assert_eq!(
+                exec_simple_ok(&mut conn_a, "BEGIN", "begin_comb_over").last(),
+                Some(&(b'Z', vec![b'T']))
+            );
+            pg16_bind_raw(&mut conn_a, "p_m1", "s_all", &[], &[], &[0]);
+            pg16_bind_raw(&mut conn_a, "p_m2", "s_all", &[], &[], &[0]);
+            pg16_execute(&mut conn_a, "p_m1", 1);
+            assert_eq!(sync_large(&mut conn_a).last(), Some(&(b'Z', vec![b'T'])));
+            assert_eq!(
+                service.object_accounting_snapshot().active_portal_cached_bytes,
+                one_exec_two_bound
+            );
+
+            // Executing p_m2 while p_m1 is suspended hits combined exact L + 1!
+            pg16_execute(&mut conn_a, "p_m2", 1);
+            let comb_over = sync_large(&mut conn_a);
+            assert_eq!(comb_over.len(), 2);
+            assert_error_no_leak(
+                &comb_over[0],
+                "54000",
+                "portal cache exceeds maximum byte budget",
+                &format!("{proto_label}/combined_two_portals_exec_overflow"),
+            );
+            assert_eq!(comb_over[1], (b'Z', vec![b'E']));
+            assert_eq!(
+                exec_simple_ok(&mut conn_a, "ROLLBACK", "rb_comb_over").last(),
+                Some(&(b'Z', vec![b'I']))
+            );
+
+            // Closing p_m1 before executing p_m2 frees p_m1's result cache -> p_m2 succeeds!
+            assert_eq!(
+                exec_simple_ok(&mut conn_a, "BEGIN", "begin_comb_close_ok").last(),
+                Some(&(b'Z', vec![b'T']))
+            );
+            pg16_bind_raw(&mut conn_a, "p_m1", "s_all", &[], &[], &[0]);
+            pg16_bind_raw(&mut conn_a, "p_m2", "s_all", &[], &[], &[0]);
+            pg16_execute(&mut conn_a, "p_m1", 1);
+            assert_eq!(sync_large(&mut conn_a).last(), Some(&(b'Z', vec![b'T'])));
+            pg16_close(&mut conn_a, b'P', "p_m1");
+            pg16_execute(&mut conn_a, "p_m2", 0);
+            let comb_ok = sync_large(&mut conn_a);
+            assert_eq!(comb_ok[0], (b'3', vec![]));
+            let rows: Vec<Vec<Option<Vec<u8>>>> = comb_ok
+                .iter()
+                .filter(|m| m.0 == b'D')
+                .map(|m| pg16_parse_data_row(&m.1))
+                .collect();
+            assert_eq!(rows, expected_s0);
+            assert_eq!(comb_ok.last(), Some(&(b'Z', vec![b'T'])));
+            assert_eq!(
+                exec_simple_ok(&mut conn_a, "COMMIT", "commit_comb_close_ok").last(),
+                Some(&(b'Z', vec![b'I']))
+            );
+        }
+
+        assert_pg_s0(&mut obs_b, &format!("{proto_label}/obs_b_after_exec"));
+        assert_mysql_s0(&mut mysql, &format!("{proto_label}/mysql_after_exec"));
+
+        pg16_terminate(conn_a);
+        pg16_terminate(obs_b);
+        wait_pg_converged(&service, 0, &format!("{proto_label}/after_exec_suite"));
+        verified_subscenarios += 1;
+    }
+
+    // =========================================================================
+    // Scenario 4: Full Portal Lifecycle Contract
+    //   4A: Autocommit Flush-Suspended Portal (Alive Before Sync, Cleared on Sync)
+    //   4B: Close(S) Cascades Dependent Portals + Extended COMMIT at Exact L_bytes
+    //   4C: Implicit Extended DML Transaction Rollback on Portal Quota Overflow
+    // =========================================================================
+    {
+        service.reset_object_accounting_peaks_for_test();
+        service.reset_result_materialization_peaks_for_test();
+        let (mut conn_a, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        let (mut obs_b, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+
+        pg16_parse_raw(&mut conn_a, "s_life_all", &select_all_sql, &[]);
+        pg16_parse_raw(&mut conn_a, "s_life_ins", &insert_sql, &[23, 23, 25]);
+        pg16_parse_raw(&mut conn_a, "s_life_commit", "COMMIT", &[]);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![
+                (b'1', vec![]),
+                (b'1', vec![]),
+                (b'1', vec![]),
+                (b'Z', vec![b'I']),
+            ]
+        );
+
+        // 4A: Autocommit (no BEGIN): Bind + Execute(maxRows=1) + Flush keeps portal alive
+        //     and billed; subsequent Execute(maxRows=1) + Flush resumes it; Sync ends
+        //     implicit autocommit scope and releases portal to 0!
+        pg16_bind_raw(&mut conn_a, "p_auto", "s_life_all", &[], &[], &[0]);
+        pg16_execute(&mut conn_a, "p_auto", 1);
+        pg16_flush(&mut conn_a);
+        assert_eq!(read_large(&mut conn_a), (b'2', vec![]));
+        let auto_r0 = read_large(&mut conn_a);
+        assert_eq!(auto_r0.0, b'D');
+        assert_eq!(pg16_parse_data_row(&auto_r0.1), expected_s0[0]);
+        assert_eq!(read_large(&mut conn_a), (b's', vec![]));
+
+        let snap_auto_p1 = service.object_accounting_snapshot();
+        assert_eq!(snap_auto_p1.active_portals, 1);
+        assert!(snap_auto_p1.active_portal_result_bytes > 0);
+        wait_mat_settled(
+            &service,
+            snap_auto_p1.active_portal_cached_bytes,
+            "autocommit_flush_page1",
+        );
+
+        pg16_execute(&mut conn_a, "p_auto", 1);
+        pg16_flush(&mut conn_a);
+        let auto_r1 = read_large(&mut conn_a);
+        assert_eq!(auto_r1.0, b'D');
+        assert_eq!(pg16_parse_data_row(&auto_r1.1), expected_s0[1]);
+        assert_eq!(read_large(&mut conn_a), (b's', vec![]));
+        assert_eq!(
+            service.object_accounting_snapshot().active_portal_cached_bytes,
+            snap_auto_p1.active_portal_cached_bytes
+        );
+
+        assert_eq!(sync_large(&mut conn_a), vec![(b'Z', vec![b'I'])]);
+        let snap_auto_after_sync = service.object_accounting_snapshot();
+        assert_eq!(snap_auto_after_sync.active_portals, 0);
+        assert_eq!(snap_auto_after_sync.active_portal_cached_bytes, 0);
+        wait_mat_settled(&service, 0, "autocommit_after_sync");
+
+        pg16_describe(&mut conn_a, b'P', "p_auto");
+        let gone_auto = sync_large(&mut conn_a);
+        assert_eq!(gone_auto.len(), 2);
+        assert_error_no_leak(
+            &gone_auto[0],
+            "34000",
+            "unknown portal",
+            "autocommit_portal_cleared_on_sync",
+        );
+        assert_eq!(gone_auto[1], (b'Z', vec![b'I']));
+
+        // 4B: Close(S) cascades all dependent portals symmetrically, and extended COMMIT
+        //     portal executed at exact L_bytes (0 remaining headroom) succeeds and releases!
+        pg16_parse_raw(&mut conn_a, "s_casc", &select_all_sql, &[]);
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+        assert_eq!(
+            exec_simple_ok(&mut conn_a, "BEGIN", "begin_cascade").last(),
+            Some(&(b'Z', vec![b'T']))
+        );
+        pg16_bind_raw(&mut conn_a, "p_c1", "s_casc", &[], &[], &[0]);
+        pg16_bind_raw(&mut conn_a, "p_c2", "s_casc", &[], &[], &[0]);
+        pg16_execute(&mut conn_a, "p_c1", 1);
+        assert_eq!(sync_large(&mut conn_a).last(), Some(&(b'Z', vec![b'T'])));
+        let snap_casc_before = service.object_accounting_snapshot();
+        assert_eq!(snap_casc_before.active_portals, 2);
+        assert!(snap_casc_before.active_portal_result_bytes > 0);
+
+        pg16_close(&mut conn_a, b'S', "s_casc");
+        assert_eq!(
+            sync_large(&mut conn_a),
+            vec![(b'3', vec![]), (b'Z', vec![b'T'])]
+        );
+        let snap_casc_after = service.object_accounting_snapshot();
+        assert_eq!(snap_casc_after.active_portals, 0);
+        assert_eq!(snap_casc_after.active_portal_result_bytes, 0);
+        assert_eq!(snap_casc_after.active_portal_cached_bytes, 0);
+        wait_mat_settled(&service, 0, "after_close_statement_cascade");
+
+        // Bind p_commit + p_pin_full, pin budget to exact active_portal_cached_bytes (0 headroom),
+        // then Execute(p_commit, 0) -> MUST commit cleanly and clear all portals!
+        pg16_bind_raw(&mut conn_a, "p_commit", "s_life_commit", &[], &[], &[]);
+        pg16_bind_raw(&mut conn_a, "p_pin_full", "s_life_all", &[], &[], &[0]);
+        pg16_execute(&mut conn_a, "p_pin_full", 1);
+        assert_eq!(sync_large(&mut conn_a).last(), Some(&(b'Z', vec![b'T'])));
+        let exact_zero_headroom = service.object_accounting_snapshot().active_portal_cached_bytes;
+        assert_eq!(service.object_accounting_snapshot().active_portals, 2);
+        {
+            let _guard = PortalBudgetGuard::install(
+                &service,
+                PgPortalBudget {
+                    max_portals_per_conn: 2,
+                    max_portal_cached_bytes_per_conn: exact_zero_headroom,
+                },
+            );
+            pg16_execute(&mut conn_a, "p_commit", 0);
+            let commit_msgs = sync_large(&mut conn_a);
+            assert_eq!(
+                commit_msgs,
+                vec![(b'C', b"COMMIT\0".to_vec()), (b'Z', vec![b'I'])]
+            );
+            assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+            assert_eq!(
+                service.object_accounting_snapshot().active_portal_cached_bytes,
+                0
+            );
+        }
+
+        // 4C: Implicit extended DML transaction aborted by portal count overflow before Sync.
+        {
+            let _guard = PortalBudgetGuard::install(
+                &service,
+                PgPortalBudget {
+                    max_portals_per_conn: 2,
+                    max_portal_cached_bytes_per_conn: 64 * 1024,
+                },
+            );
+            pg16_bind_raw(
+                &mut conn_a,
+                "p_imp_1",
+                "s_life_ins",
+                &[0],
+                &[Some(b"200"), Some(b"200"), Some(b"implicit_must_rollback")],
+                &[],
+            );
+            pg16_execute(&mut conn_a, "p_imp_1", 0);
+            pg16_bind_raw(&mut conn_a, "p_imp_2", "s_life_all", &[], &[], &[0]);
+            // 3rd portal overflows max_portals_per_conn = 2 before Sync!
+            pg16_bind_raw(&mut conn_a, "p_imp_3_over", "s_life_all", &[], &[], &[0]);
+            let imp_msgs = sync_large(&mut conn_a);
+            assert_eq!(imp_msgs.len(), 5);
+            assert_eq!(imp_msgs[0], (b'2', vec![]));
+            assert_eq!(imp_msgs[1], (b'C', b"INSERT 0 1\0".to_vec()));
+            assert_eq!(imp_msgs[2], (b'2', vec![]));
+            assert_error_no_leak(
+                &imp_msgs[3],
+                "54000",
+                "portal count exceeds maximum budget",
+                "implicit_dml_portal_count_overflow",
+            );
+            assert_eq!(imp_msgs[4], (b'Z', vec![b'I']));
+        }
+        assert_pg_s0(&mut obs_b, "obs_b_after_implicit_dml_rollback");
+        assert_mysql_s0(&mut mysql, "mysql_after_implicit_dml_rollback");
+        assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+        assert_eq!(
+            service.object_accounting_snapshot().active_portal_cached_bytes,
+            0
+        );
+
+        pg16_terminate(conn_a);
+        pg16_terminate(obs_b);
+        wait_pg_converged(&service, 0, "after_lifecycle_contract_suite");
+        verified_subscenarios += 1;
+    }
+
+    // =========================================================================
+    // Scenario 5: Per-Connection Isolation, Abrupt TCP EOF Symmetric Release,
+    //   Reconnect Re-Allocation, and Multi-Round Leak-Free Convergence
+    // =========================================================================
+    {
+        service.reset_object_accounting_peaks_for_test();
+        service.reset_result_materialization_peaks_for_test();
+        let _guard = PortalBudgetGuard::install(
+            &service,
+            PgPortalBudget {
+                max_portals_per_conn: 6,
+                max_portal_cached_bytes_per_conn: 128 * 1024,
+            },
+        );
+
+        let (mut conn_a, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        let (mut conn_b, _, _) = connect_db(pg_addr, PROTOCOL_VERSION_30, &db);
+
+        for sock in [&mut conn_a, &mut conn_b] {
+            pg16_parse_raw(sock, "s_iso", &select_all_sql, &[]);
+            assert_eq!(
+                sync_large(sock),
+                vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+            );
+            assert_eq!(
+                exec_simple_ok(sock, "BEGIN", "iso_begin").last(),
+                Some(&(b'Z', vec![b'T']))
+            );
+            for i in 0..6usize {
+                pg16_bind_raw(sock, &format!("p_iso_{i}"), "s_iso", &[], &[], &[0]);
+            }
+            pg16_execute(sock, "p_iso_0", 1);
+            let msgs = sync_large(sock);
+            assert_eq!(msgs.last(), Some(&(b'Z', vec![b'T'])));
+        }
+
+        let both_snap = service.object_accounting_snapshot();
+        assert_eq!(both_snap.active_portals, 12);
+        assert_eq!(both_snap.peak_conn_portals, 6);
+        assert_eq!(both_snap.active_portal_cached_bytes % 2, 0);
+        let per_conn_portal_bytes = both_snap.active_portal_cached_bytes / 2;
+        assert!(per_conn_portal_bytes > 0);
+        wait_mat_settled(&service, both_snap.active_portal_cached_bytes, "iso_both");
+
+        // A hitting L + 1 portal overflow does NOT affect B or MySQL.
+        pg16_bind_raw(&mut conn_a, "p_iso_over", "s_iso", &[], &[], &[0]);
+        let a_over = sync_large(&mut conn_a);
+        assert_error_no_leak(
+            &a_over[0],
+            "54000",
+            "portal count exceeds maximum budget",
+            "iso_a_portal_overflow",
+        );
+        assert_eq!(a_over[1], (b'Z', vec![b'E']));
+
+        // Abrupt TCP EOF on conn_a (no Close, no ROLLBACK, no Terminate) -> symmetrically
+        // releases conn_a's 6 portals and exact per_conn_portal_bytes within reclaim deadline!
+        drop(conn_a);
+        let after_eof = wait_pg_converged(&service, 1, "after_conn_a_abrupt_eof");
+        assert_eq!(after_eof.objects.active_portals, 6);
+        assert_eq!(
+            after_eof.objects.active_portal_cached_bytes,
+            per_conn_portal_bytes
+        );
+
+        // conn_b resumes its suspended p_iso_0 cleanly and commits!
+        pg16_execute(&mut conn_b, "p_iso_0", 0);
+        let b_rest = sync_large(&mut conn_b);
+        let b_rows: Vec<Vec<Option<Vec<u8>>>> = b_rest
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| pg16_parse_data_row(&m.1))
+            .collect();
+        assert_eq!(b_rows, expected_s0[1..]);
+        assert_eq!(b_rest.last(), Some(&(b'Z', vec![b'T'])));
+        assert_eq!(
+            exec_simple_ok(&mut conn_b, "COMMIT", "iso_b_commit").last(),
+            Some(&(b'Z', vec![b'I']))
+        );
+        assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+        assert_mysql_s0(&mut mysql, "mysql_after_iso_a_eof");
+
+        // Reconnect conn_a2 and allocate a fresh full quota of 6 portals + suspended Execute.
+        let (mut conn_a2, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        pg16_parse_raw(&mut conn_a2, "s_a2", &select_all_sql, &[]);
+        assert_eq!(
+            sync_large(&mut conn_a2),
+            vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+        assert_eq!(
+            exec_simple_ok(&mut conn_a2, "BEGIN", "a2_begin").last(),
+            Some(&(b'Z', vec![b'T']))
+        );
+        for i in 0..6usize {
+            pg16_bind_raw(&mut conn_a2, &format!("p_a2_{i}"), "s_a2", &[], &[], &[0]);
+        }
+        pg16_execute(&mut conn_a2, "p_a2_0", 1);
+        assert_eq!(sync_large(&mut conn_a2).last(), Some(&(b'Z', vec![b'T'])));
+        assert_eq!(service.object_accounting_snapshot().active_portals, 6);
+
+        pg16_terminate(conn_a2);
+        pg16_terminate(conn_b);
+        wait_pg_converged(&service, 0, "after_iso_all_closed");
+        verified_subscenarios += 1;
+
+        // Multi-round repeated create / suspend / unnamed replace / duplicate 42P03 /
+        // count & byte overflow 54000 alternating abrupt EOF and graceful Terminate ->
+        // strict zero convergence each round.
+        let huge_arg = make_param_payload(129 * 1024, b'h');
+        for round in 0..5usize {
+            let ver = if round % 2 == 0 {
+                PROTOCOL_VERSION
+            } else {
+                PROTOCOL_VERSION_30
+            };
+            let (mut c, _, _) = connect_db(pg_addr, ver, &db);
+            pg16_parse_raw(&mut c, "s_r_all", &select_all_sql, &[]);
+            pg16_parse_raw(&mut c, "s_r_arg", &select_with_arg_sql, &[25, 23]);
+            assert_eq!(
+                sync_large(&mut c),
+                vec![(b'1', vec![]), (b'1', vec![]), (b'Z', vec![b'I'])]
+            );
+            assert_eq!(
+                exec_simple_ok(&mut c, "BEGIN", &format!("round_{round}_begin")).last(),
+                Some(&(b'Z', vec![b'T']))
+            );
+            for i in 0..5usize {
+                pg16_bind_raw(&mut c, &format!("r{round}_p{i}"), "s_r_all", &[], &[], &[0]);
+            }
+            pg16_bind_raw(&mut c, "", "s_r_all", &[], &[], &[0]);
+            pg16_execute(&mut c, "", 1);
+            assert_eq!(sync_large(&mut c).last(), Some(&(b'Z', vec![b'T'])));
+            assert_eq!(service.object_accounting_snapshot().active_portals, 6);
+
+            // Replace unnamed "" at full L = 6 -> succeeds.
+            pg16_bind_raw(&mut c, "", "s_r_all", &[], &[], &[0]);
+            pg16_execute(&mut c, "", 1);
+            assert_eq!(sync_large(&mut c).last(), Some(&(b'Z', vec![b'T'])));
+            assert_eq!(service.object_accounting_snapshot().active_portals, 6);
+
+            // Duplicate 42P03 -> Z('E') -> ROLLBACK -> Z('I') -> fresh BEGIN -> byte overflow 54000.
+            pg16_bind_raw(&mut c, &format!("r{round}_p0"), "s_r_all", &[], &[], &[0]);
+            let dup = sync_large(&mut c);
+            assert_eq!(pg16_parse_error(&dup[0].1).0, "42P03");
+            assert_eq!(dup[1], (b'Z', vec![b'E']));
+            assert_eq!(
+                exec_simple_ok(&mut c, "ROLLBACK", &format!("round_{round}_rb1")).last(),
+                Some(&(b'Z', vec![b'I']))
+            );
+            assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+
+            assert_eq!(
+                exec_simple_ok(&mut c, "BEGIN", &format!("round_{round}_begin2")).last(),
+                Some(&(b'Z', vec![b'T']))
+            );
+            pg16_bind_raw(
+                &mut c,
+                "p_huge",
+                "s_r_arg",
+                &[0, 0],
+                &[Some(&huge_arg), Some(b"1")],
+                &[0],
+            );
+            let huge_err = sync_large(&mut c);
+            assert_eq!(pg16_parse_error(&huge_err[0].1).0, "54000");
+            assert_eq!(huge_err[1], (b'Z', vec![b'E']));
+
+            if round % 2 == 1 {
+                drop(c); // abrupt EOF
+            } else {
+                pg16_terminate(c); // graceful Terminate
+            }
+            wait_pg_converged(&service, 0, &format!("after_leak_round_{round}"));
+        }
+        verified_subscenarios += 1;
+    }
+
+    assert_eq!(
+        verified_subscenarios, 9,
+        "expected 9 verified sub-scenarios covering count/arg/exec-cache L-1/L/L+1, suspended billing, lifecycle contract, and isolation/reclaim"
+    );
+
+    // Drop test table outside transaction, confirm 42P01, and verify full convergence.
+    {
+        let (mut cleaner, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        exec_simple_ok(
+            &mut cleaner,
+            &format!("DROP TABLE public.{TABLE}"),
+            "drop_table",
+        );
+        let gone = query_large(&mut cleaner, &format!("SELECT 1 FROM public.{TABLE}"));
+        assert_eq!(gone[0].0, b'E');
+        assert_eq!(pg16_parse_error(&gone[0].1).0, "42P01");
+        assert_eq!(gone.last(), Some(&(b'Z', vec![b'I'])));
+        pg16_terminate(cleaner);
+    }
+    wait_pg_converged(&service, 0, "final_before_server_close");
+
+    assert_eq!(
+        mysql_query(&mut mysql, "SELECT 1"),
+        vec![vec![Some(b"1".to_vec())]]
+    );
+    mysql_packet(&mut mysql, 0, &[0x01]); // COM_QUIT
+    drop(mysql);
+    drop(cleanup);
+}
+
+#[test]
+fn pg_lifecycle_26() {
+    use crate::conn::{ColumnInfo, NativeType, QueryResult, Value};
+    use crate::pg_client_integration_test::{
+        mysql_handshake, mysql_packet, mysql_query, start_client_server,
+    };
+    use crate::pg_conn::{
+        MAX_MESSAGE, PG_FROZEN_ADMISSION_BUDGET_SPEC, PgLifecycleResourceSnapshot,
+        PgOutputWriteFaultMode, install_output_write_fault,
+    };
+    use crate::pg_protocol::{PROTOCOL_VERSION, PROTOCOL_VERSION_30};
+    use crate::pg_result::{
+        PG_FROZEN_OUTPUT_BUDGET_SPEC, PgCumulativeOutputBudget, PgEncodedResultOutcome,
+        PgOutputBoundKind, PgOutputBoundsBudget, PgResultMaterializationSnapshot,
+        checked_cumulative_output_add_frame, encode_formats_interval_with_cumulative_budget,
+        encoded_message_wire_bytes, encoding_sqlstate, output_bound_error_kind,
+    };
+    use std::io;
+    use std::time::Instant;
+
+    const TABLE: &str = "pg_lifecycle_26_probe";
+    const CAT_B: &str = "pg_lifecycle_26_cat_b";
+    const CAT_C: &str = "pg_lifecycle_26_cat_c";
+    const CAT_D: &str = "pg_lifecycle_26_cat_d";
+    const IO_TIMEOUT: Duration = Duration::from_secs(20);
+    const CONVERGENCE_TIMEOUT: Duration =
+        Duration::from_millis(PG_FROZEN_OUTPUT_BUDGET_SPEC.resource_reclaim_deadline_ms);
+    const SECRET_ROW_SENTINEL: &str = "PG26_SECRET_ROW_DO_NOT_LEAK_6666";
+
+    fn read_large(socket: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut header = [0u8; 5];
+        socket.read_exact(&mut header).unwrap();
+        let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        assert!(
+            (4..=MAX_MESSAGE * 4).contains(&length),
+            "pg_lifecycle_26: unexpected backend frame length {length} for tag `{}`",
+            header[0] as char
+        );
+        let mut body = vec![0u8; length - 4];
+        socket.read_exact(&mut body).unwrap();
+        (header[0], body)
+    }
+
+    fn read_until_ready_large(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        let mut messages = Vec::new();
+        loop {
+            let msg = read_large(socket);
+            let done = msg.0 == b'Z';
+            messages.push(msg);
+            if done {
+                return messages;
+            }
+        }
+    }
+
+    fn read_until_page_end(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        let mut messages = Vec::new();
+        loop {
+            let msg = read_large(socket);
+            let done = matches!(msg.0, b's' | b'C' | b'E' | b'Z');
+            messages.push(msg);
+            if done {
+                return messages;
+            }
+        }
+    }
+
+    fn query_large(socket: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+        let mut body = Vec::with_capacity(sql.len() + 1);
+        body.extend_from_slice(sql.as_bytes());
+        body.push(0);
+        send(socket, b'Q', &body);
+        read_until_ready_large(socket)
+    }
+
+    fn exec_simple_ok(socket: &mut TcpStream, sql: &str, label: &str) -> Vec<(u8, Vec<u8>)> {
+        let msgs = query_large(socket, sql);
+        assert!(
+            !msgs.iter().any(|m| m.0 == b'E'),
+            "pg_lifecycle_26 ({label}): unexpected error: {msgs:?}"
+        );
+        msgs
+    }
+
+    fn sync_large(socket: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        send(socket, b'S', &[]);
+        read_until_ready_large(socket)
+    }
+
+    fn connect_db(
+        addr: std::net::SocketAddr,
+        version: u32,
+        db: &str,
+    ) -> (TcpStream, u32, Vec<u8>) {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        socket.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+        let body = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0",
+            db.as_bytes(),
+            b"\0\0",
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let startup = read_until_ready_large(&mut socket);
+        assert!(
+            !startup.iter().any(|m| m.0 == b'E'),
+            "pg_lifecycle_26: startup failed for version {version:#x}: {startup:?}"
+        );
+        assert_eq!(startup.last(), Some(&(b'Z', vec![b'I'])));
+        let key = startup
+            .iter()
+            .find(|m| m.0 == b'K')
+            .expect("missing BackendKeyData")
+            .1
+            .clone();
+        let expected_secret_len = if version == PROTOCOL_VERSION_30 { 4 } else { 32 };
+        assert_eq!(key.len(), 4 + expected_secret_len);
+        let pid = u32::from_be_bytes(key[..4].try_into().unwrap());
+        (socket, pid, key)
+    }
+
+    fn assert_cumulative_error_frame(frame: &(u8, Vec<u8>), label: &str) {
+        assert_eq!(
+            frame.0, b'E',
+            "pg_lifecycle_26 ({label}): expected ErrorResponse, got {frame:?}"
+        );
+        let (code, message) = pg16_parse_error(&frame.1);
+        assert_eq!(
+            code, "54000",
+            "pg_lifecycle_26 ({label}): expected SQLSTATE 54000, got {code} (`{message}`)"
+        );
+        assert!(
+            message.contains("cumulative"),
+            "pg_lifecycle_26 ({label}): expected `cumulative` in `{message}`"
+        );
+        assert!(
+            !message.contains(SECRET_ROW_SENTINEL),
+            "pg_lifecycle_26 ({label}): error message leaked row payload: `{message}`"
+        );
+    }
+
+    fn wait_pg_converged(
+        service: &PgService,
+        expected_active: usize,
+        label: &str,
+    ) -> (PgLifecycleResourceSnapshot, PgResultMaterializationSnapshot) {
+        let deadline = Instant::now() + CONVERGENCE_TIMEOUT;
+        loop {
+            let snap = service.lifecycle_resource_snapshot();
+            let mat = service.result_materialization_snapshot();
+            if snap.active == expected_active
+                && snap.sockets == expected_active
+                && snap.workers == expected_active
+                && snap.running_workers == expected_active
+                && snap.finished_worker_handles == 0
+                && snap.pending_join_workers == 0
+                && snap.open_contexts == expected_active
+                && snap.allocated_connection_ids == expected_active
+                && snap.admission.active_unauthenticated_connections == 0
+                && snap.admission.active_authenticated_connections == expected_active
+                && snap.admission.active_executing_queries == 0
+                && snap.admission.active_inflight_commands == 0
+                && snap.admission.active_inflight_bytes == 0
+                && mat.active_queries == 0
+                && mat.active_source_rows_bytes == 0
+                && mat.active_encoded_messages_bytes == 0
+                && mat.active_copied_slice_bytes == 0
+                && mat.active_pending_send_bytes == 0
+                && mat.active_portal_cached_bytes == snap.objects.active_portal_cached_bytes
+                && (expected_active > 0
+                    || (snap.objects.active_statements == 0
+                        && snap.objects.active_retired_statements == 0
+                        && snap.objects.active_portals == 0
+                        && snap.objects.active_streaming_portals == 0
+                        && snap.objects.active_statement_bytes == 0
+                        && snap.objects.active_portal_cached_bytes == 0
+                        && snap.objects.active_portal_arg_bytes == 0
+                        && snap.objects.active_portal_result_bytes == 0
+                        && snap.objects.active_total_object_bytes == 0
+                        && mat.active_total_materialized_bytes == 0))
+            {
+                return (snap, mat);
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "pg_lifecycle_26 ({label}): PG resources did not converge to active={expected_active} within {:?}: snap={snap:?}, mat={mat:?}",
+                    CONVERGENCE_TIMEOUT
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    struct CumulativeBudgetGuard<'a>(&'a PgService);
+    impl<'a> CumulativeBudgetGuard<'a> {
+        fn install(service: &'a PgService, max_cumulative_output_bytes: usize) -> Self {
+            let budget = PgCumulativeOutputBudget {
+                max_cumulative_output_bytes,
+            };
+            service.set_cumulative_output_budget_for_test(Some(budget));
+            assert_eq!(service.cumulative_output_budget(), budget);
+            Self(service)
+        }
+    }
+    impl Drop for CumulativeBudgetGuard<'_> {
+        fn drop(&mut self) {
+            self.0.set_cumulative_output_budget_for_test(None);
+        }
+    }
+
+    let mut verified_subscenarios = 0usize;
+
+    // =========================================================================
+    // Sub-scenario 1: Frozen Cumulative Output Spec & Checked Arithmetic /
+    // Direct Encoder Prefix Boundary Unit Checks
+    // =========================================================================
+    {
+        assert_eq!(
+            PG_FROZEN_OUTPUT_BUDGET_SPEC.policy_version,
+            "pg18-lifecycle-task16-v1"
+        );
+        assert_eq!(
+            PG_FROZEN_OUTPUT_BUDGET_SPEC.max_cumulative_output_bytes,
+            128 * 1024 * 1024
+        );
+        assert_eq!(PG_FROZEN_OUTPUT_BUDGET_SPEC.resource_reclaim_deadline_ms, 5_000);
+        assert_eq!(
+            PG_FROZEN_ADMISSION_BUDGET_SPEC.resource_reclaim_deadline_ms,
+            PG_FROZEN_OUTPUT_BUDGET_SPEC.resource_reclaim_deadline_ms
+        );
+        let default_cum = PgCumulativeOutputBudget::default();
+        assert_eq!(
+            default_cum.max_cumulative_output_bytes,
+            PG_FROZEN_OUTPUT_BUDGET_SPEC.max_cumulative_output_bytes
+        );
+
+        // Checked arithmetic: 0 / L-1 / L / L+1 / usize::MAX overflow.
+        let frozen_l = PG_FROZEN_OUTPUT_BUDGET_SPEC.max_cumulative_output_bytes;
+        assert_eq!(checked_cumulative_output_add_frame(0, 0, 0).unwrap(), 0);
+        assert_eq!(
+            checked_cumulative_output_add_frame(frozen_l - 20, 19, frozen_l).unwrap(),
+            frozen_l - 1
+        );
+        assert_eq!(
+            checked_cumulative_output_add_frame(frozen_l - 20, 20, frozen_l).unwrap(),
+            frozen_l
+        );
+        let err_l_plus_1 =
+            checked_cumulative_output_add_frame(frozen_l - 20, 21, frozen_l).unwrap_err();
+        assert_eq!(err_l_plus_1.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            output_bound_error_kind(&err_l_plus_1),
+            Some(PgOutputBoundKind::Cumulative)
+        );
+        assert_eq!(encoding_sqlstate(&err_l_plus_1), "54000");
+
+        let err_overflow =
+            checked_cumulative_output_add_frame(usize::MAX - 5, 6, usize::MAX).unwrap_err();
+        assert_eq!(err_overflow.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            output_bound_error_kind(&err_overflow),
+            Some(PgOutputBoundKind::Cumulative)
+        );
+        assert_eq!(encoding_sqlstate(&err_overflow), "54000");
+
+        // Direct encoder: 3 small rows (text, NULL, empty) + empty result.
+        let col = ColumnInfo {
+            schema: String::new(),
+            table: String::new(),
+            org_table: String::new(),
+            name: "v".into(),
+            org_name: String::new(),
+            charset: 33,
+            column_length: 0,
+            column_type: 253,
+            flags: 0,
+            decimals: 0,
+            default_value: None,
+        };
+        let native_tp = NativeType {
+            code: 253,
+            flags: 0,
+            length: -1,
+            decimal: 0,
+            postgresql_text_oid: None,
+            postgresql_array_element: None,
+            postgresql_record_fields: None,
+        };
+        // Wire bytes per row = 5 (tag+len) + 2 (ncols) + 4 (flen) + payload:
+        // row1 ("abcd"): 15, row2 (NULL): 11, row3 (""): 11 => total 37 bytes.
+        let qr = QueryResult {
+            columns: vec![col.clone()],
+            rows: vec![
+                vec![Value::Text("abcd".into())],
+                vec![Value::Null],
+                vec![Value::Text(String::new())],
+            ],
+            native_types: vec![native_tp.clone()],
+            ..QueryResult::default()
+        };
+        let bounds = PgOutputBoundsBudget::default();
+        // L-1 (total 37 <= 38) and L (total 37 <= 37) succeed completely.
+        for limit in [38usize, 37usize] {
+            match encode_formats_interval_with_cumulative_budget(
+                &qr,
+                "SELECT",
+                &[0],
+                Default::default(),
+                bounds,
+                0,
+                limit,
+                None,
+            )
+            .unwrap()
+            {
+                PgEncodedResultOutcome::Complete {
+                    messages,
+                    cumulative_data_row_bytes,
+                } => {
+                    assert_eq!(cumulative_data_row_bytes, 37);
+                    assert_eq!(
+                        messages.iter().map(|m| m.0).collect::<Vec<_>>(),
+                        vec![b'T', b'D', b'D', b'D', b'C']
+                    );
+                }
+                PgEncodedResultOutcome::CumulativeExceeded { .. } => {
+                    panic!("pg_lifecycle_26: expected Complete at limit={limit}");
+                }
+            }
+        }
+        // L+1 (total 37 > 36): prefix has T + 2 DataRows (26 bytes), NO C, NO row3!
+        match encode_formats_interval_with_cumulative_budget(
+            &qr,
+            "SELECT",
+            &[0],
+            Default::default(),
+            bounds,
+            0,
+            36,
+            None,
+        )
+        .unwrap()
+        {
+            PgEncodedResultOutcome::CumulativeExceeded {
+                prefix_messages,
+                cumulative_data_row_bytes,
+                error,
+            } => {
+                assert_eq!(cumulative_data_row_bytes, 26);
+                assert_eq!(
+                    prefix_messages.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'T', b'D', b'D']
+                );
+                assert!(!prefix_messages.iter().any(|m| m.0 == b'C'));
+                assert_eq!(
+                    output_bound_error_kind(&error),
+                    Some(PgOutputBoundKind::Cumulative)
+                );
+                assert_eq!(encoding_sqlstate(&error), "54000");
+            }
+            PgEncodedResultOutcome::Complete { .. } => {
+                panic!("pg_lifecycle_26: expected CumulativeExceeded at limit=36");
+            }
+        }
+        // First row > L (15 > 14): empty prefix (no orphan T, no C).
+        match encode_formats_interval_with_cumulative_budget(
+            &qr,
+            "SELECT",
+            &[0],
+            Default::default(),
+            bounds,
+            0,
+            14,
+            None,
+        )
+        .unwrap()
+        {
+            PgEncodedResultOutcome::CumulativeExceeded {
+                prefix_messages,
+                cumulative_data_row_bytes,
+                error,
+            } => {
+                assert_eq!(cumulative_data_row_bytes, 0);
+                assert!(prefix_messages.is_empty());
+                assert_eq!(
+                    output_bound_error_kind(&error),
+                    Some(PgOutputBoundKind::Cumulative)
+                );
+            }
+            PgEncodedResultOutcome::Complete { .. } => {
+                panic!("pg_lifecycle_26: expected CumulativeExceeded at limit=14");
+            }
+        }
+        // Empty result (0 rows) succeeds even at limit = 0.
+        let empty_qr = QueryResult {
+            columns: vec![col],
+            rows: vec![],
+            native_types: vec![native_tp],
+            ..QueryResult::default()
+        };
+        match encode_formats_interval_with_cumulative_budget(
+            &empty_qr,
+            "SELECT",
+            &[0],
+            Default::default(),
+            bounds,
+            0,
+            0,
+            None,
+        )
+        .unwrap()
+        {
+            PgEncodedResultOutcome::Complete {
+                messages,
+                cumulative_data_row_bytes,
+            } => {
+                assert_eq!(cumulative_data_row_bytes, 0);
+                assert_eq!(
+                    messages.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'T', b'C']
+                );
+            }
+            PgEncodedResultOutcome::CumulativeExceeded { .. } => {
+                panic!("pg_lifecycle_26: empty result must succeed at limit=0");
+            }
+        }
+        verified_subscenarios += 1;
+    }
+
+    // =========================================================================
+    // Real Dual-Listener Canonical Server Setup (PG + MySQL on shared Domain)
+    // =========================================================================
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let server = start_client_server(domain.clone(), Some(0));
+    struct CloseServer<'a>(&'a crate::server::Server);
+    impl Drop for CloseServer<'_> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _close = CloseServer(&server);
+    let pg_addr = server.postgres_listener_addr().unwrap();
+    let mysql_addr = server.listener_addr().unwrap();
+    let service = server.postgres_service_for_test();
+    assert_eq!(
+        service.cumulative_output_budget(),
+        PgCumulativeOutputBudget::default()
+    );
+
+    let db = format!(
+        "pg_lifecycle_26_db_{}_{}",
+        std::process::id(),
+        pg_addr.port()
+    );
+    native.execute(&format!("CREATE DATABASE {db}")).unwrap();
+
+    struct Cleanup<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let cleanup = Cleanup(|| {
+        service.set_cumulative_output_budget_for_test(None);
+        server.close();
+        let drop_db = native.execute(&format!("DROP DATABASE IF EXISTS {db}"));
+        if !std::thread::panicking() {
+            drop_db.unwrap();
+            assert!(service.is_stopped_for_test());
+            assert!(server.is_shutdown());
+            let snap = service.lifecycle_resource_snapshot();
+            let mat = service.result_materialization_snapshot();
+            assert_eq!(snap.active, 0);
+            assert_eq!(snap.sockets, 0);
+            assert_eq!(snap.workers, 0);
+            assert_eq!(snap.running_workers, 0);
+            assert_eq!(snap.finished_worker_handles, 0);
+            assert_eq!(snap.pending_join_workers, 0);
+            assert_eq!(snap.open_contexts, 0);
+            assert_eq!(snap.allocated_connection_ids, 0);
+            assert_eq!(snap.objects.active_statements, 0);
+            assert_eq!(snap.objects.active_portals, 0);
+            assert_eq!(snap.objects.active_streaming_portals, 0);
+            assert_eq!(snap.objects.active_total_object_bytes, 0);
+            assert_eq!(snap.admission.active_unauthenticated_connections, 0);
+            assert_eq!(snap.admission.active_authenticated_connections, 0);
+            assert_eq!(snap.admission.active_executing_queries, 0);
+            assert_eq!(snap.admission.active_inflight_commands, 0);
+            assert_eq!(snap.admission.active_inflight_bytes, 0);
+            assert_eq!(mat.active_queries, 0);
+            assert_eq!(mat.active_source_rows_bytes, 0);
+            assert_eq!(mat.active_encoded_messages_bytes, 0);
+            assert_eq!(mat.active_copied_slice_bytes, 0);
+            assert_eq!(mat.active_portal_cached_bytes, 0);
+            assert_eq!(mat.active_pending_send_bytes, 0);
+            assert_eq!(mat.active_total_materialized_bytes, 0);
+            assert!(
+                TcpStream::connect_timeout(&pg_addr, Duration::from_secs(1)).is_err(),
+                "pg_lifecycle_26: PG listener remained open after shutdown"
+            );
+            assert!(
+                TcpStream::connect_timeout(&mysql_addr, Duration::from_secs(1)).is_err(),
+                "pg_lifecycle_26: MySQL listener remained open after shutdown"
+            );
+        }
+    });
+
+    wait_pg_converged(&service, 0, "initial_zero_baseline");
+
+    // Seed real fixture table (6 small rows with NULL, empty, multibyte UTF-8, and secret sentinel)
+    // plus 3 tiny catalog probe tables for materialized catalog portal paging.
+    {
+        let (mut setup, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        exec_simple_ok(
+            &mut setup,
+            &format!("CREATE TABLE public.{TABLE} (id INT PRIMARY KEY, n INT, body TEXT)"),
+            "create_probe_table",
+        );
+        for extra in [CAT_B, CAT_C, CAT_D] {
+            exec_simple_ok(
+                &mut setup,
+                &format!("CREATE TABLE public.{extra} (id INT PRIMARY KEY)"),
+                "create_cat_table",
+            );
+        }
+        pg16_parse_raw(
+            &mut setup,
+            "s_seed",
+            &format!("INSERT INTO public.{TABLE} (id, n, body) VALUES ($1, $2, $3)"),
+            &[23, 23, 25],
+        );
+        assert_eq!(
+            sync_large(&mut setup),
+            vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+        let seed_rows: [(i32, Option<i32>, Option<&str>); 6] = [
+            (1, Some(10), Some("row1_aaaa")),
+            (2, None, None),
+            (3, Some(0), Some("")),
+            (4, Some(-42), Some("中文-café-😀")),
+            (5, Some(50), Some("row5_bbbb")),
+            (6, Some(60), Some(SECRET_ROW_SENTINEL)),
+        ];
+        for (id, n, body) in seed_rows {
+            let id_s = id.to_string();
+            let n_s = n.map(|v| v.to_string());
+            pg16_bind_raw(
+                &mut setup,
+                "",
+                "s_seed",
+                &[],
+                &[
+                    Some(id_s.as_bytes()),
+                    n_s.as_deref().map(str::as_bytes),
+                    body.map(str::as_bytes),
+                ],
+                &[],
+            );
+            pg16_execute(&mut setup, "", 0);
+            assert_eq!(
+                sync_large(&mut setup),
+                vec![
+                    (b'2', vec![]),
+                    (b'C', b"INSERT 0 1\0".to_vec()),
+                    (b'Z', vec![b'I']),
+                ]
+            );
+        }
+        pg16_close(&mut setup, b'S', "s_seed");
+        assert_eq!(
+            sync_large(&mut setup),
+            vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+        pg16_terminate(setup);
+    }
+    wait_pg_converged(&service, 0, "after_seed");
+
+    let table_oid = crate::pg_oid::table_oid(
+        domain
+            .info_schema()
+            .TableByName(
+                &astersql_infoschema::CiString::new(&db),
+                &astersql_infoschema::CiString::new(TABLE),
+            )
+            .unwrap()
+            .Meta()
+            .id,
+    )
+    .unwrap();
+
+    let expected_s0_text: Vec<Vec<Option<Vec<u8>>>> = vec![
+        vec![
+            Some(b"1".to_vec()),
+            Some(b"10".to_vec()),
+            Some(b"row1_aaaa".to_vec()),
+        ],
+        vec![Some(b"2".to_vec()), None, None],
+        vec![Some(b"3".to_vec()), Some(b"0".to_vec()), Some(Vec::new())],
+        vec![
+            Some(b"4".to_vec()),
+            Some(b"-42".to_vec()),
+            Some("中文-café-😀".as_bytes().to_vec()),
+        ],
+        vec![
+            Some(b"5".to_vec()),
+            Some(b"50".to_vec()),
+            Some(b"row5_bbbb".to_vec()),
+        ],
+        vec![
+            Some(b"6".to_vec()),
+            Some(b"60".to_vec()),
+            Some(SECRET_ROW_SENTINEL.as_bytes().to_vec()),
+        ],
+    ];
+    let expected_s0_binary: Vec<Vec<Option<Vec<u8>>>> = vec![
+        vec![
+            Some(1i32.to_be_bytes().to_vec()),
+            Some(10i32.to_be_bytes().to_vec()),
+            Some(b"row1_aaaa".to_vec()),
+        ],
+        vec![Some(2i32.to_be_bytes().to_vec()), None, None],
+        vec![
+            Some(3i32.to_be_bytes().to_vec()),
+            Some(0i32.to_be_bytes().to_vec()),
+            Some(Vec::new()),
+        ],
+        vec![
+            Some(4i32.to_be_bytes().to_vec()),
+            Some((-42i32).to_be_bytes().to_vec()),
+            Some("中文-café-😀".as_bytes().to_vec()),
+        ],
+        vec![
+            Some(5i32.to_be_bytes().to_vec()),
+            Some(50i32.to_be_bytes().to_vec()),
+            Some(b"row5_bbbb".to_vec()),
+        ],
+        vec![
+            Some(6i32.to_be_bytes().to_vec()),
+            Some(60i32.to_be_bytes().to_vec()),
+            Some(SECRET_ROW_SENTINEL.as_bytes().to_vec()),
+        ],
+    ];
+    let expected_desc_text = vec![
+        Pg16Field {
+            name: "id".to_owned(),
+            table_oid,
+            attnum: 1,
+            type_oid: 23,
+            typlen: 4,
+            typmod: -1,
+            format: 0,
+        },
+        Pg16Field {
+            name: "n".to_owned(),
+            table_oid,
+            attnum: 2,
+            type_oid: 23,
+            typlen: 4,
+            typmod: -1,
+            format: 0,
+        },
+        Pg16Field {
+            name: "body".to_owned(),
+            table_oid,
+            attnum: 3,
+            type_oid: 25,
+            typlen: -1,
+            typmod: -1,
+            format: 0,
+        },
+    ];
+
+    let select_all_sql = format!("SELECT id, n, body FROM public.{TABLE} ORDER BY id");
+    let select_empty_sql = format!("SELECT id, n, body FROM public.{TABLE} WHERE 1 = 0 ORDER BY id");
+    let mysql_all_sql = format!("SELECT id, n, body FROM {db}.{TABLE} ORDER BY id");
+    let catalog_sql = format!(
+        "SELECT c.oid, c.relname, n.nspname, NULL::oid AS absent FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid WHERE n.nspname = 'public' AND c.relname IN ('{TABLE}', '{CAT_B}', '{CAT_C}', '{CAT_D}') ORDER BY c.relname"
+    );
+
+    let (mut observer_pg, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+    let mut observer_mysql = TcpStream::connect(mysql_addr).unwrap();
+    observer_mysql.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    observer_mysql.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    mysql_handshake(&mut observer_mysql);
+
+    let assert_observers_s0 = |pg_b: &mut TcpStream, my_m: &mut TcpStream, label: &str| {
+        let msgs = exec_simple_ok(pg_b, &select_all_sql, label);
+        assert_eq!(pg16_parse_row_desc(&msgs[0].1), expected_desc_text);
+        let rows: Vec<Vec<Option<Vec<u8>>>> = msgs
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| pg16_parse_data_row(&m.1))
+            .collect();
+        assert_eq!(
+            rows, expected_s0_text,
+            "pg_lifecycle_26 ({label}): PG observer B diverged from S0"
+        );
+        assert_eq!(msgs.last(), Some(&(b'Z', vec![b'I'])));
+        assert_eq!(
+            mysql_query(my_m, &mysql_all_sql),
+            expected_s0_text,
+            "pg_lifecycle_26 ({label}): MySQL observer M diverged from S0"
+        );
+    };
+
+    // Baseline normal control under default frozen 128 MiB budget: measure exact
+    // DataRow wire sizes for text (Q & Extended) and binary (Extended), proving
+    // SQL is genuinely executable and Q / Extended DataRow wire bytes match!
+    let (row_wire_sizes_text, total_6_text, total_5_text, total_6_binary, total_5_binary) = {
+        let (mut probe, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        let q_msgs = exec_simple_ok(&mut probe, &select_all_sql, "baseline_q");
+        assert_eq!(pg16_parse_row_desc(&q_msgs[0].1), expected_desc_text);
+        let q_d_sizes: Vec<usize> = q_msgs
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| encoded_message_wire_bytes(&m.1))
+            .collect();
+        assert_eq!(q_d_sizes.len(), 6);
+        let q_rows: Vec<Vec<Option<Vec<u8>>>> = q_msgs
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| pg16_parse_data_row(&m.1))
+            .collect();
+        assert_eq!(q_rows, expected_s0_text);
+        assert_eq!(q_msgs[7], (b'C', b"SELECT 6\0".to_vec()));
+        assert_eq!(q_msgs[8], (b'Z', vec![b'I']));
+
+        // Verify Extended text produces identical DataRow wire byte sizes.
+        pg16_parse_raw(&mut probe, "s_base", &select_all_sql, &[]);
+        pg16_bind_raw(&mut probe, "", "s_base", &[], &[], &[0, 0, 0]);
+        pg16_execute(&mut probe, "", 0);
+        let ext_text = sync_large(&mut probe);
+        let ext_text_sizes: Vec<usize> = ext_text
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| encoded_message_wire_bytes(&m.1))
+            .collect();
+        assert_eq!(ext_text_sizes, q_d_sizes);
+
+        // Measure Extended binary DataRow wire byte sizes.
+        pg16_bind_raw(&mut probe, "", "s_base", &[], &[], &[1, 1, 1]);
+        pg16_execute(&mut probe, "", 0);
+        let ext_bin = sync_large(&mut probe);
+        let ext_bin_sizes: Vec<usize> = ext_bin
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| encoded_message_wire_bytes(&m.1))
+            .collect();
+        assert_eq!(ext_bin_sizes.len(), 6);
+        let ext_bin_rows: Vec<Vec<Option<Vec<u8>>>> = ext_bin
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| pg16_parse_data_row(&m.1))
+            .collect();
+        assert_eq!(ext_bin_rows, expected_s0_binary);
+
+        pg16_close(&mut probe, b'S', "s_base");
+        assert_eq!(
+            sync_large(&mut probe),
+            vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+        pg16_terminate(probe);
+
+        let sum_6_t: usize = q_d_sizes.iter().sum();
+        let sum_5_t: usize = q_d_sizes[..5].iter().sum();
+        let sum_6_b: usize = ext_bin_sizes.iter().sum();
+        let sum_5_b: usize = ext_bin_sizes[..5].iter().sum();
+        (q_d_sizes, sum_6_t, sum_5_t, sum_6_b, sum_5_b)
+    };
+    assert!(total_5_text < total_6_text);
+    assert!(total_5_binary < total_6_binary);
+    wait_pg_converged(&service, 1, "after_baseline_measure");
+    assert_observers_s0(&mut observer_pg, &mut observer_mysql, "baseline_s0");
+
+    // =========================================================================
+    // Sub-scenarios 2 & 3 (Protocol 3.0 & 3.2):
+    //   - Simple Query Q: L-1 / L / L+1 (multi-row crossing L -> prefix T+D1..5+E+Z,
+    //     NO CommandComplete), Row1 > L (E+Z, no orphan T), Empty Result at L=0.
+    //   - Extended Execute: Unpaged (0) & Paged (1, 2, 3) across Flush & across
+    //     Sync (explicit TX), Text & Binary, proving paging NEVER resets cumulative
+    //     output total to bypass L!
+    // =========================================================================
+    for (proto_label, version) in [("v30", PROTOCOL_VERSION_30), ("v32", PROTOCOL_VERSION)] {
+        let (mut conn, _, _) = connect_db(pg_addr, version, &db);
+
+        // ---------------------------------------------------------------------
+        // Sub-scenario 2: Simple Query Q L-1 / L / L+1, Row1 > L, Empty at L=0
+        // ---------------------------------------------------------------------
+        {
+            service.reset_result_materialization_peaks_for_test();
+
+            // L-1 (total_6_text < limit) and exact L (total_6_text == limit) succeed.
+            for (label, limit) in [
+                ("q_l_minus_1", total_6_text + 1),
+                ("q_l_exact", total_6_text),
+            ] {
+                let _guard = CumulativeBudgetGuard::install(&service, limit);
+                let msgs = exec_simple_ok(&mut conn, &select_all_sql, &format!("{proto_label}/{label}"));
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'T', b'D', b'D', b'D', b'D', b'D', b'D', b'C', b'Z']
+                );
+                let rows: Vec<Vec<Option<Vec<u8>>>> = msgs
+                    .iter()
+                    .filter(|m| m.0 == b'D')
+                    .map(|m| pg16_parse_data_row(&m.1))
+                    .collect();
+                assert_eq!(rows, expected_s0_text);
+                assert_eq!(msgs[7].1, b"SELECT 6\0");
+                assert_eq!(msgs[8].1, vec![b'I']);
+            }
+            let snap_ok = service.result_materialization_snapshot();
+            assert_eq!(snap_ok.peak_cumulative_output_bytes, total_6_text);
+            assert_eq!(snap_ok.total_rejected_cumulative_output_budget, 0);
+
+            // L+1 (budget = total_6_text - 1): Rows 1..5 fit (total_5_text <= L),
+            // Row 6 crosses by 1 byte -> safe frame boundary after Row 5:
+            // T + D(1..5) + E(54000) + Z('I'), NO C, NO Row 6, NO secret leak!
+            {
+                let _guard = CumulativeBudgetGuard::install(&service, total_6_text - 1);
+                let msgs = query_large(&mut conn, &select_all_sql);
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'T', b'D', b'D', b'D', b'D', b'D', b'E', b'Z'],
+                    "pg_lifecycle_26 ({proto_label}/q_l_plus_1): expected prefix T+5*D+E+Z without C: {msgs:?}"
+                );
+                assert!(!msgs.iter().any(|m| m.0 == b'C'));
+                assert_eq!(pg16_parse_row_desc(&msgs[0].1), expected_desc_text);
+                let prefix_rows: Vec<Vec<Option<Vec<u8>>>> = msgs
+                    .iter()
+                    .filter(|m| m.0 == b'D')
+                    .map(|m| pg16_parse_data_row(&m.1))
+                    .collect();
+                assert_eq!(prefix_rows, expected_s0_text[..5]);
+                assert_cumulative_error_frame(&msgs[6], &format!("{proto_label}/q_l_plus_1"));
+                assert_eq!(msgs[7].1, vec![b'I']);
+            }
+
+            // Row 1 alone exceeds L (budget = row1 - 1): E(54000) + Z('I'), no orphan T, no C!
+            {
+                let _guard = CumulativeBudgetGuard::install(&service, row_wire_sizes_text[0] - 1);
+                let msgs = query_large(&mut conn, &select_all_sql);
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'E', b'Z'],
+                    "pg_lifecycle_26 ({proto_label}/q_row1_over_l): {msgs:?}"
+                );
+                assert_cumulative_error_frame(&msgs[0], &format!("{proto_label}/q_row1_over_l"));
+                assert_eq!(msgs[1].1, vec![b'I']);
+            }
+
+            // Empty result (0 rows) and empty query succeed even at budget = 0!
+            {
+                let _guard = CumulativeBudgetGuard::install(&service, 0);
+                let empty_sel = exec_simple_ok(
+                    &mut conn,
+                    &select_empty_sql,
+                    &format!("{proto_label}/q_empty_select_at_zero"),
+                );
+                assert_eq!(
+                    empty_sel.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'T', b'C', b'Z']
+                );
+                assert_eq!(empty_sel[1].1, b"SELECT 0\0");
+                assert_eq!(empty_sel[2].1, vec![b'I']);
+
+                let empty_q = exec_simple_ok(
+                    &mut conn,
+                    "   ",
+                    &format!("{proto_label}/q_empty_query_at_zero"),
+                );
+                assert_eq!(empty_q, vec![(b'I', vec![]), (b'Z', vec![b'I'])]);
+            }
+
+            // Connection recovers cleanly in state 'I' after cumulative rejection.
+            let recovered = exec_simple_ok(
+                &mut conn,
+                &select_all_sql,
+                &format!("{proto_label}/q_recover_after_reject"),
+            );
+            assert_eq!(
+                recovered.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'T', b'D', b'D', b'D', b'D', b'D', b'D', b'C', b'Z']
+            );
+
+            let snap_q = service.result_materialization_snapshot();
+            assert_eq!(snap_q.total_rejected_cumulative_output_budget, 2);
+            verified_subscenarios += 1;
+        }
+
+        // ---------------------------------------------------------------------
+        // Sub-scenario 3: Extended Execute (Unpaged & Paged across Flush/Sync,
+        // Text & Binary, Empty at L=0) — Cannot Bypass via Page Reset!
+        // ---------------------------------------------------------------------
+        {
+            service.reset_result_materialization_peaks_for_test();
+            pg16_parse_raw(&mut conn, "s_ext26", &select_all_sql, &[]);
+            pg16_parse_raw(&mut conn, "s_empty26", &select_empty_sql, &[]);
+            pg16_parse_raw(
+                &mut conn,
+                "s_skip26",
+                &format!("INSERT INTO public.{TABLE} (id, n, body) VALUES (99, 99, 'must_not_run')"),
+                &[],
+            );
+            assert_eq!(
+                sync_large(&mut conn),
+                vec![
+                    (b'1', vec![]),
+                    (b'1', vec![]),
+                    (b'1', vec![]),
+                    (b'Z', vec![b'I']),
+                ]
+            );
+
+            // 3a. Unpaged Execute(0): exact L succeeds, L+1 emits prefix D(1..5) + E(54000),
+            // skips trailing INSERT in pipeline, recovers at Sync -> Z('I').
+            {
+                let _guard = CumulativeBudgetGuard::install(&service, total_6_text);
+                pg16_bind_raw(&mut conn, "", "s_ext26", &[], &[], &[0, 0, 0]);
+                pg16_execute(&mut conn, "", 0);
+                let ok_l = sync_large(&mut conn);
+                assert_eq!(
+                    ok_l.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'2', b'D', b'D', b'D', b'D', b'D', b'D', b'C', b'Z']
+                );
+                assert_eq!(ok_l[7].1, b"SELECT 6\0");
+                assert_eq!(ok_l[8].1, vec![b'I']);
+            }
+            {
+                let _guard = CumulativeBudgetGuard::install(&service, total_6_text - 1);
+                pg16_bind_raw(&mut conn, "", "s_ext26", &[], &[], &[0, 0, 0]);
+                pg16_execute(&mut conn, "", 0);
+                pg16_bind_raw(&mut conn, "", "s_skip26", &[], &[], &[]);
+                pg16_execute(&mut conn, "", 0);
+                let rej_0 = sync_large(&mut conn);
+                assert_eq!(
+                    rej_0.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'2', b'D', b'D', b'D', b'D', b'D', b'E', b'Z'],
+                    "pg_lifecycle_26 ({proto_label}/ext_unpaged_l_plus_1): {rej_0:?}"
+                );
+                assert!(!rej_0.iter().any(|m| m.0 == b'C' || m.0 == b's'));
+                let rows: Vec<Vec<Option<Vec<u8>>>> = rej_0
+                    .iter()
+                    .filter(|m| m.0 == b'D')
+                    .map(|m| pg16_parse_data_row(&m.1))
+                    .collect();
+                assert_eq!(rows, expected_s0_text[..5]);
+                assert_cumulative_error_frame(&rej_0[6], &format!("{proto_label}/ext_unpaged_l_plus_1"));
+                assert_eq!(rej_0[7].1, vec![b'I']);
+            }
+
+            // 3b. Paged Execute(2) across Flush at exact L = total_6_text succeeds!
+            {
+                let _guard = CumulativeBudgetGuard::install(&service, total_6_text);
+                pg16_bind_raw(&mut conn, "p_exact", "s_ext26", &[], &[], &[0, 0, 0]);
+                pg16_execute(&mut conn, "p_exact", 2);
+                pg16_flush(&mut conn);
+                let p1 = read_until_page_end(&mut conn);
+                assert_eq!(
+                    p1.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'2', b'D', b'D', b's']
+                );
+                pg16_execute(&mut conn, "p_exact", 2);
+                pg16_flush(&mut conn);
+                let p2 = read_until_page_end(&mut conn);
+                assert_eq!(p2.iter().map(|m| m.0).collect::<Vec<_>>(), vec![b'D', b'D', b's']);
+                pg16_execute(&mut conn, "p_exact", 2);
+                pg16_flush(&mut conn);
+                let p3 = read_until_page_end(&mut conn);
+                assert_eq!(p3.iter().map(|m| m.0).collect::<Vec<_>>(), vec![b'D', b'D', b's']);
+                pg16_execute(&mut conn, "p_exact", 2);
+                let p4 = sync_large(&mut conn);
+                assert_eq!(p4, vec![(b'C', b"SELECT 6\0".to_vec()), (b'Z', vec![b'I'])]);
+            }
+
+            // 3c. Paged Execute(2) across Flush at L = total_6_text - 1 MUST accumulate
+            // across pages (no reset!): Page 1 (D1,D2,s), Page 2 (D3,D4,s),
+            // Page 3 (D5 + E(54000), NO s, NO C, trailing skipped, Sync -> Z('I')).
+            {
+                let _guard = CumulativeBudgetGuard::install(&service, total_6_text - 1);
+                pg16_bind_raw(&mut conn, "p_flush", "s_ext26", &[], &[], &[0, 0, 0]);
+                pg16_execute(&mut conn, "p_flush", 2);
+                pg16_flush(&mut conn);
+                let p1 = read_until_page_end(&mut conn);
+                assert_eq!(
+                    p1.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'2', b'D', b'D', b's']
+                );
+                assert_eq!(pg16_parse_data_row(&p1[1].1), expected_s0_text[0]);
+                assert_eq!(pg16_parse_data_row(&p1[2].1), expected_s0_text[1]);
+
+                pg16_execute(&mut conn, "p_flush", 2);
+                pg16_flush(&mut conn);
+                let p2 = read_until_page_end(&mut conn);
+                assert_eq!(p2.iter().map(|m| m.0).collect::<Vec<_>>(), vec![b'D', b'D', b's']);
+                assert_eq!(pg16_parse_data_row(&p2[0].1), expected_s0_text[2]);
+                assert_eq!(pg16_parse_data_row(&p2[1].1), expected_s0_text[3]);
+
+                pg16_execute(&mut conn, "p_flush", 2);
+                pg16_bind_raw(&mut conn, "", "s_skip26", &[], &[], &[]);
+                pg16_execute(&mut conn, "", 0);
+                let p3 = sync_large(&mut conn);
+                assert_eq!(
+                    p3.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'D', b'E', b'Z'],
+                    "pg_lifecycle_26 ({proto_label}/ext_paged_flush_p3): {p3:?}"
+                );
+                assert!(!p3.iter().any(|m| m.0 == b'C' || m.0 == b's'));
+                assert_eq!(pg16_parse_data_row(&p3[0].1), expected_s0_text[4]);
+                assert_cumulative_error_frame(&p3[1], &format!("{proto_label}/ext_paged_flush_p3"));
+                assert_eq!(p3[2].1, vec![b'I']);
+            }
+
+            // 3d. Paged Execute(1) across Sync inside explicit BEGIN + uncommitted UPDATE:
+            // Sync preserves named portal in 'T' AND MUST preserve cumulative bytes!
+            // Pages 1..5 each emit [D(i), s, Z('T')]; Page 6 emits [E(54000), Z('E')]!
+            // Subsequent Execute on same portal gets 25P02; ROLLBACK -> 'I', UPDATE rolled back!
+            {
+                let _guard = CumulativeBudgetGuard::install(&service, total_6_text - 1);
+                assert_eq!(
+                    exec_simple_ok(&mut conn, "BEGIN", &format!("{proto_label}/tx_paged_begin")).last(),
+                    Some(&(b'Z', vec![b'T']))
+                );
+                assert_eq!(
+                    exec_simple_ok(
+                        &mut conn,
+                        &format!("UPDATE public.{TABLE} SET body = 'uncommitted_26_tx' WHERE id = 1"),
+                        &format!("{proto_label}/tx_paged_update"),
+                    )
+                    .last(),
+                    Some(&(b'Z', vec![b'T']))
+                );
+                assert_observers_s0(
+                    &mut observer_pg,
+                    &mut observer_mysql,
+                    &format!("{proto_label}/tx_paged_before_exec"),
+                );
+
+                pg16_bind_raw(&mut conn, "p_sync_tx", "s_ext26", &[], &[], &[0, 0, 0]);
+                assert_eq!(
+                    sync_large(&mut conn),
+                    vec![(b'2', vec![]), (b'Z', vec![b'T'])]
+                );
+
+                // Notice row 1 now has longer body ("uncommitted_26_tx" = 17 bytes vs "row1_aaaa" = 9 bytes),
+                // so total_5_modified = total_5_text + 8 <= total_6_text - 1 (since row 6 is 50+ bytes!),
+                // meaning pages 1..5 still fit and page 6 crosses L!
+                for page_idx in 0..5usize {
+                    pg16_execute(&mut conn, "p_sync_tx", 1);
+                    let page_msgs = sync_large(&mut conn);
+                    assert_eq!(
+                        page_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                        vec![b'D', b's', b'Z'],
+                        "pg_lifecycle_26 ({proto_label}/tx_paged_sync_{page_idx}): {page_msgs:?}"
+                    );
+                    assert_eq!(page_msgs[2].1, vec![b'T']);
+                    let decoded = pg16_parse_data_row(&page_msgs[0].1);
+                    if page_idx == 0 {
+                        assert_eq!(decoded[2].as_deref(), Some(b"uncommitted_26_tx".as_slice()));
+                    } else {
+                        assert_eq!(decoded, expected_s0_text[page_idx]);
+                    }
+                }
+                // Page 6 crosses L -> [E(54000), Z('E')], NO D(6), NO s, NO C!
+                pg16_execute(&mut conn, "p_sync_tx", 1);
+                let page6 = sync_large(&mut conn);
+                assert_eq!(
+                    page6.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'E', b'Z'],
+                    "pg_lifecycle_26 ({proto_label}/tx_paged_sync_p6): {page6:?}"
+                );
+                assert_cumulative_error_frame(&page6[0], &format!("{proto_label}/tx_paged_sync_p6"));
+                assert_eq!(page6[1].1, vec![b'E']);
+
+                // Attempting to resume the failed portal in 'E' returns 25P02 + Z('E').
+                pg16_execute(&mut conn, "p_sync_tx", 1);
+                let aborted = sync_large(&mut conn);
+                assert_eq!(aborted[0].0, b'E');
+                assert_eq!(pg16_parse_error(&aborted[0].1).0, "25P02");
+                assert_eq!(aborted[1], (b'Z', vec![b'E']));
+
+                let rb = exec_simple_ok(&mut conn, "ROLLBACK", &format!("{proto_label}/tx_paged_rb"));
+                assert_eq!(rb, vec![(b'C', b"ROLLBACK\0".to_vec()), (b'Z', vec![b'I'])]);
+                assert_observers_s0(
+                    &mut observer_pg,
+                    &mut observer_mysql,
+                    &format!("{proto_label}/tx_paged_after_rb"),
+                );
+            }
+
+            // 3e. Binary result format paged Execute(2): exact L succeeds, L+1 rejects with prefix!
+            {
+                let _guard = CumulativeBudgetGuard::install(&service, total_6_binary);
+                pg16_bind_raw(&mut conn, "p_bin_ok", "s_ext26", &[], &[], &[1, 1, 1]);
+                pg16_execute(&mut conn, "p_bin_ok", 3);
+                pg16_flush(&mut conn);
+                let b1 = read_until_page_end(&mut conn);
+                assert_eq!(
+                    b1.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'2', b'D', b'D', b'D', b's']
+                );
+                pg16_execute(&mut conn, "p_bin_ok", 3);
+                pg16_flush(&mut conn);
+                let b2 = read_until_page_end(&mut conn);
+                assert_eq!(
+                    b2.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'D', b'D', b'D', b's']
+                );
+                pg16_execute(&mut conn, "p_bin_ok", 3);
+                let b3 = sync_large(&mut conn);
+                assert_eq!(b3, vec![(b'C', b"SELECT 6\0".to_vec()), (b'Z', vec![b'I'])]);
+            }
+            {
+                let _guard = CumulativeBudgetGuard::install(&service, total_6_binary - 1);
+                pg16_bind_raw(&mut conn, "p_bin_rej", "s_ext26", &[], &[], &[1, 1, 1]);
+                pg16_execute(&mut conn, "p_bin_rej", 3);
+                pg16_flush(&mut conn);
+                let b1 = read_until_page_end(&mut conn);
+                assert_eq!(
+                    b1.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'2', b'D', b'D', b'D', b's']
+                );
+                assert_eq!(pg16_parse_data_row(&b1[1].1), expected_s0_binary[0]);
+                assert_eq!(pg16_parse_data_row(&b1[2].1), expected_s0_binary[1]);
+                assert_eq!(pg16_parse_data_row(&b1[3].1), expected_s0_binary[2]);
+
+                pg16_execute(&mut conn, "p_bin_rej", 3);
+                let b2 = sync_large(&mut conn);
+                assert_eq!(
+                    b2.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'D', b'D', b'E', b'Z'],
+                    "pg_lifecycle_26 ({proto_label}/ext_bin_paged_rej): {b2:?}"
+                );
+                assert!(!b2.iter().any(|m| m.0 == b'C' || m.0 == b's'));
+                assert_eq!(pg16_parse_data_row(&b2[0].1), expected_s0_binary[3]);
+                assert_eq!(pg16_parse_data_row(&b2[1].1), expected_s0_binary[4]);
+                assert_cumulative_error_frame(&b2[2], &format!("{proto_label}/ext_bin_paged_rej"));
+                assert_eq!(b2[3].1, vec![b'I']);
+            }
+
+            // 3f. Empty result in Extended Execute(0) and Execute(2) succeeds even at L = 0!
+            {
+                let _guard = CumulativeBudgetGuard::install(&service, 0);
+                for max_rows in [0u32, 2u32] {
+                    pg16_bind_raw(&mut conn, "", "s_empty26", &[], &[], &[0, 0, 0]);
+                    pg16_execute(&mut conn, "", max_rows);
+                    let res = sync_large(&mut conn);
+                    assert_eq!(
+                        res,
+                        vec![
+                            (b'2', vec![]),
+                            (b'C', b"SELECT 0\0".to_vec()),
+                            (b'Z', vec![b'I']),
+                        ]
+                    );
+                }
+            }
+
+            pg16_close(&mut conn, b'S', "s_ext26");
+            pg16_close(&mut conn, b'S', "s_empty26");
+            pg16_close(&mut conn, b'S', "s_skip26");
+            assert_eq!(
+                sync_large(&mut conn),
+                vec![
+                    (b'3', vec![]),
+                    (b'3', vec![]),
+                    (b'3', vec![]),
+                    (b'Z', vec![b'I']),
+                ]
+            );
+            let snap_ext = service.result_materialization_snapshot();
+            assert_eq!(snap_ext.total_rejected_cumulative_output_budget, 4);
+            verified_subscenarios += 1;
+        }
+
+        pg16_terminate(conn);
+        wait_pg_converged(&service, 1, &format!("{proto_label}/after_q_and_ext"));
+        assert_observers_s0(
+            &mut observer_pg,
+            &mut observer_mysql,
+            &format!("{proto_label}/after_q_and_ext"),
+        );
+    }
+
+    // =========================================================================
+    // Sub-scenario 4: Materialized / Cached Portal (`pg_catalog` where
+    // `result_set.is_none()`): Paged Cumulative Accumulation, Safe Prefix +
+    // 54000, Early Close Without False Rejection, & Symmetric Cache Release
+    // =========================================================================
+    {
+        let (mut conn, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        let cat_base = exec_simple_ok(&mut conn, &catalog_sql, "catalog_baseline");
+        let cat_d_sizes: Vec<usize> = cat_base
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| encoded_message_wire_bytes(&m.1))
+            .collect();
+        assert_eq!(cat_d_sizes.len(), 4);
+        let cat_total_4: usize = cat_d_sizes.iter().sum();
+        let cat_total_3: usize = cat_d_sizes[..3].iter().sum();
+        assert!(cat_total_3 < cat_total_4);
+
+        pg16_parse_raw(&mut conn, "s_cat26", &catalog_sql, &[]);
+        assert_eq!(
+            sync_large(&mut conn),
+            vec![(b'1', vec![]), (b'Z', vec![b'I'])]
+        );
+
+        // 4a. Exact L = cat_total_4 succeeds via paged Execute(2).
+        service.reset_result_materialization_peaks_for_test();
+        {
+            let _guard = CumulativeBudgetGuard::install(&service, cat_total_4);
+            pg16_bind_raw(&mut conn, "p_cat_ok", "s_cat26", &[], &[], &[0, 0, 0, 0]);
+            pg16_execute(&mut conn, "p_cat_ok", 2);
+            pg16_flush(&mut conn);
+            let p1 = read_until_page_end(&mut conn);
+            assert_eq!(
+                p1.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'2', b'D', b'D', b's']
+            );
+            pg16_execute(&mut conn, "p_cat_ok", 2);
+            let p2 = sync_large(&mut conn);
+            assert_eq!(
+                p2.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'D', b'D', b'C', b'Z']
+            );
+            assert_eq!(p2[2].1, b"SELECT 2\0");
+        }
+        assert_eq!(
+            service
+                .result_materialization_snapshot()
+                .total_rejected_cumulative_output_budget,
+            0
+        );
+
+        // 4b. Early Close after Page 1 within L = cat_total_4 - 1 (truncated portal
+        // closed before hitting row 4): MUST NOT falsely increment rejection counter
+        // and MUST release all cached portal bytes!
+        {
+            let _guard = CumulativeBudgetGuard::install(&service, cat_total_4 - 1);
+            assert_eq!(
+                exec_simple_ok(&mut conn, "BEGIN", "cat_early_close_begin").last(),
+                Some(&(b'Z', vec![b'T']))
+            );
+            pg16_bind_raw(&mut conn, "p_cat_early", "s_cat26", &[], &[], &[0, 0, 0, 0]);
+            pg16_execute(&mut conn, "p_cat_early", 2);
+            let p1 = sync_large(&mut conn);
+            assert_eq!(
+                p1.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'2', b'D', b'D', b's', b'Z']
+            );
+            assert_eq!(p1[4].1, vec![b'T']);
+            assert_eq!(
+                service
+                    .result_materialization_snapshot()
+                    .total_rejected_cumulative_output_budget,
+                0
+            );
+            pg16_close(&mut conn, b'P', "p_cat_early");
+            assert_eq!(
+                sync_large(&mut conn),
+                vec![(b'3', vec![]), (b'Z', vec![b'T'])]
+            );
+            assert_eq!(service.object_accounting_snapshot().active_portals, 0);
+            assert_eq!(
+                service.object_accounting_snapshot().active_portal_cached_bytes,
+                0
+            );
+            assert_eq!(
+                exec_simple_ok(&mut conn, "ROLLBACK", "cat_early_close_rb").last(),
+                Some(&(b'Z', vec![b'I']))
+            );
+        }
+
+        // 4c. Paged Execute(2) crossing L = cat_total_4 - 1 on Page 2:
+        // Page 1 returns [D1, D2, s], Page 2 returns [D3, E(54000), Z('I')], NO C, NO s,
+        // and portal cached result bytes are immediately released!
+        {
+            let _guard = CumulativeBudgetGuard::install(&service, cat_total_4 - 1);
+            pg16_bind_raw(&mut conn, "p_cat_rej", "s_cat26", &[], &[], &[0, 0, 0, 0]);
+            pg16_execute(&mut conn, "p_cat_rej", 2);
+            pg16_flush(&mut conn);
+            let p1 = read_until_page_end(&mut conn);
+            assert_eq!(
+                p1.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'2', b'D', b'D', b's']
+            );
+            pg16_execute(&mut conn, "p_cat_rej", 2);
+            let p2 = sync_large(&mut conn);
+            assert_eq!(
+                p2.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'D', b'E', b'Z'],
+                "pg_lifecycle_26 (cat_paged_rej): {p2:?}"
+            );
+            assert!(!p2.iter().any(|m| m.0 == b'C' || m.0 == b's'));
+            assert_cumulative_error_frame(&p2[1], "cat_paged_rej");
+            assert_eq!(p2[2].1, vec![b'I']);
+        }
+        assert_eq!(
+            service
+                .result_materialization_snapshot()
+                .total_rejected_cumulative_output_budget,
+            1
+        );
+        assert_eq!(
+            service.object_accounting_snapshot().active_portal_cached_bytes,
+            0
+        );
+
+        pg16_close(&mut conn, b'S', "s_cat26");
+        assert_eq!(
+            sync_large(&mut conn),
+            vec![(b'3', vec![]), (b'Z', vec![b'I'])]
+        );
+        pg16_terminate(conn);
+        wait_pg_converged(&service, 1, "after_catalog_portal");
+        verified_subscenarios += 1;
+    }
+
+    // =========================================================================
+    // Sub-scenario 5: Explicit TX Simple-Q Prefix Failure -> E -> 25P02 ->
+    // ROLLBACK -> I, AND Implicit Extended Pipeline Rollback at Sync -> I
+    // =========================================================================
+    {
+        let (mut conn, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        let _guard = CumulativeBudgetGuard::install(&service, total_6_text - 1);
+
+        // 5a. Simple Query Q inside explicit BEGIN + uncommitted UPDATE:
+        assert_eq!(
+            exec_simple_ok(&mut conn, "BEGIN", "simple_tx_begin").last(),
+            Some(&(b'Z', vec![b'T']))
+        );
+        assert_eq!(
+            exec_simple_ok(
+                &mut conn,
+                &format!("UPDATE public.{TABLE} SET body = 'uncommitted_26_q' WHERE id = 1"),
+                "simple_tx_update",
+            )
+            .last(),
+            Some(&(b'Z', vec![b'T']))
+        );
+        assert_observers_s0(&mut observer_pg, &mut observer_mysql, "simple_tx_before_err");
+
+        let q_err = query_large(&mut conn, &select_all_sql);
+        assert_eq!(
+            q_err.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'T', b'D', b'D', b'D', b'D', b'D', b'E', b'Z'],
+            "pg_lifecycle_26 (simple_tx_err): {q_err:?}"
+        );
+        assert!(!q_err.iter().any(|m| m.0 == b'C'));
+        assert_cumulative_error_frame(&q_err[6], "simple_tx_err");
+        assert_eq!(q_err[7].1, vec![b'E']);
+
+        let q_25p02 = query_large(&mut conn, "SELECT 1");
+        assert_eq!(q_25p02[0].0, b'E');
+        assert_eq!(pg16_parse_error(&q_25p02[0].1).0, "25P02");
+        assert_eq!(q_25p02[1], (b'Z', vec![b'E']));
+
+        assert_eq!(
+            exec_simple_ok(&mut conn, "ROLLBACK", "simple_tx_rb"),
+            vec![(b'C', b"ROLLBACK\0".to_vec()), (b'Z', vec![b'I'])]
+        );
+        assert_observers_s0(&mut observer_pg, &mut observer_mysql, "simple_tx_after_rb");
+
+        // 5b. Implicit Extended pipeline (no BEGIN): UPDATE + SELECT crossing L + trailing INSERT + Sync.
+        // Implicit transaction MUST roll back at Sync, trailing INSERT skipped, Z('I'), S0 preserved!
+        pg16_parse_raw(
+            &mut conn,
+            "s_imp_upd",
+            &format!("UPDATE public.{TABLE} SET body = 'uncommitted_26_imp' WHERE id = 1"),
+            &[],
+        );
+        pg16_parse_raw(&mut conn, "s_imp_sel", &select_all_sql, &[]);
+        pg16_parse_raw(
+            &mut conn,
+            "s_imp_ins",
+            &format!("INSERT INTO public.{TABLE} (id, n, body) VALUES (88, 88, 'must_not_run')"),
+            &[],
+        );
+        assert_eq!(
+            sync_large(&mut conn),
+            vec![
+                (b'1', vec![]),
+                (b'1', vec![]),
+                (b'1', vec![]),
+                (b'Z', vec![b'I']),
+            ]
+        );
+        pg16_bind_raw(&mut conn, "", "s_imp_upd", &[], &[], &[]);
+        pg16_execute(&mut conn, "", 0);
+        pg16_bind_raw(&mut conn, "", "s_imp_sel", &[], &[], &[0, 0, 0]);
+        pg16_execute(&mut conn, "", 0);
+        pg16_bind_raw(&mut conn, "", "s_imp_ins", &[], &[], &[]);
+        pg16_execute(&mut conn, "", 0);
+        let imp_res = sync_large(&mut conn);
+        assert_eq!(
+            imp_res.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'2', b'C', b'2', b'D', b'D', b'D', b'D', b'D', b'E', b'Z'],
+            "pg_lifecycle_26 (implicit_pipeline_err): {imp_res:?}"
+        );
+        assert_eq!(imp_res[1].1, b"UPDATE 1\0");
+        assert_cumulative_error_frame(&imp_res[8], "implicit_pipeline_err");
+        assert_eq!(imp_res[9].1, vec![b'I']);
+
+        pg16_close(&mut conn, b'S', "s_imp_upd");
+        pg16_close(&mut conn, b'S', "s_imp_sel");
+        pg16_close(&mut conn, b'S', "s_imp_ins");
+        assert_eq!(
+            sync_large(&mut conn),
+            vec![
+                (b'3', vec![]),
+                (b'3', vec![]),
+                (b'3', vec![]),
+                (b'Z', vec![b'I']),
+            ]
+        );
+        pg16_terminate(conn);
+        wait_pg_converged(&service, 1, "after_tx_and_implicit_recovery");
+        assert_observers_s0(
+            &mut observer_pg,
+            &mut observer_mysql,
+            "after_tx_and_implicit_recovery",
+        );
+        verified_subscenarios += 1;
+    }
+
+    // =========================================================================
+    // Sub-scenario 6: Half-Frame Write Failure During Cumulative Prefix Emission
+    // -> Immediate Close WITHOUT Appending ErrorResponse / CommandComplete / Z
+    // =========================================================================
+    for (mode_label, is_extended) in [("half_prefix_q", false), ("half_prefix_ext", true)] {
+        let (mut conn, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        let _guard = CumulativeBudgetGuard::install(&service, total_6_text - 1);
+
+        assert_eq!(
+            exec_simple_ok(&mut conn, "BEGIN", &format!("{mode_label}/begin")).last(),
+            Some(&(b'Z', vec![b'T']))
+        );
+        assert_eq!(
+            exec_simple_ok(
+                &mut conn,
+                &format!("UPDATE public.{TABLE} SET body = '{mode_label}_uncom' WHERE id = 1"),
+                &format!("{mode_label}/update"),
+            )
+            .last(),
+            Some(&(b'Z', vec![b'T']))
+        );
+
+        const PARTIAL_PREFIX: usize = 7;
+        // Skip D#0 (arrives intact), fail after writing 7 bytes of D#1 during prefix emission.
+        let _fault = install_output_write_fault(
+            b'D',
+            1,
+            PgOutputWriteFaultMode::FailAfterPartialPrefix {
+                prefix_bytes: PARTIAL_PREFIX,
+                kind: io::ErrorKind::Other,
+            },
+        );
+
+        if !is_extended {
+            let mut body = Vec::with_capacity(select_all_sql.len() + 1);
+            body.extend_from_slice(select_all_sql.as_bytes());
+            body.push(0);
+            send(&mut conn, b'Q', &body);
+            assert_eq!(read_large(&mut conn).0, b'T');
+            let d0 = read_large(&mut conn);
+            assert_eq!(d0.0, b'D');
+            assert_eq!(
+                pg16_parse_data_row(&d0.1)[2].as_deref(),
+                Some(format!("{mode_label}_uncom").as_bytes())
+            );
+        } else {
+            pg16_parse_raw(&mut conn, "s_hf26", &select_all_sql, &[]);
+            pg16_bind_raw(&mut conn, "", "s_hf26", &[], &[], &[0, 0, 0]);
+            pg16_execute(&mut conn, "", 0);
+            send(&mut conn, b'S', &[]);
+            assert_eq!(read_large(&mut conn), (b'1', vec![]));
+            assert_eq!(read_large(&mut conn), (b'2', vec![]));
+            let d0 = read_large(&mut conn);
+            assert_eq!(d0.0, b'D');
+            assert_eq!(
+                pg16_parse_data_row(&d0.1)[2].as_deref(),
+                Some(format!("{mode_label}_uncom").as_bytes())
+            );
+        }
+
+        let mut tail = Vec::new();
+        conn.read_to_end(&mut tail).unwrap();
+        assert_eq!(
+            tail.len(),
+            PARTIAL_PREFIX,
+            "pg_lifecycle_26 ({mode_label}): expected exact {PARTIAL_PREFIX}-byte half-frame before EOF, got {} bytes: {tail:?}",
+            tail.len()
+        );
+        assert_eq!(tail[0], b'D');
+        assert!(
+            !tail.windows(5).any(|w| w == b"FATAL" || w == b"ERROR"),
+            "pg_lifecycle_26 ({mode_label}): must not append FATAL/ERROR onto half-frame"
+        );
+        drop(conn);
+
+        wait_pg_converged(&service, 1, &format!("{mode_label}/after_half_frame"));
+        assert_observers_s0(
+            &mut observer_pg,
+            &mut observer_mysql,
+            &format!("{mode_label}/after_half_frame_rb"),
+        );
+        verified_subscenarios += 1;
+    }
+
+    // =========================================================================
+    // Sub-scenario 7: Repeated Multi-Round Reclaim & Dual-Listener Isolation
+    // (Alternating Protocol 3.0/3.2, Q & Paged Execute Prefix Failures,
+    //  Terminate & Abrupt EOF -> Strict Zero-Delta Convergence Each Round)
+    // =========================================================================
+    {
+        let _guard = CumulativeBudgetGuard::install(&service, total_6_text - 1);
+        for round in 0..4usize {
+            let ver = if round % 2 == 0 {
+                PROTOCOL_VERSION
+            } else {
+                PROTOCOL_VERSION_30
+            };
+            let (mut c, _, _) = connect_db(pg_addr, ver, &db);
+            // Simple Q prefix failure
+            let q_fail = query_large(&mut c, &select_all_sql);
+            assert_eq!(q_fail.last(), Some(&(b'Z', vec![b'I'])));
+            assert!(!q_fail.iter().any(|m| m.0 == b'C'));
+            assert_cumulative_error_frame(&q_fail[q_fail.len() - 2], &format!("round_{round}_q"));
+
+            // Paged Execute prefix failure in explicit tx
+            assert_eq!(
+                exec_simple_ok(&mut c, "BEGIN", &format!("round_{round}_begin")).last(),
+                Some(&(b'Z', vec![b'T']))
+            );
+            pg16_parse_raw(&mut c, "s_r26", &select_all_sql, &[]);
+            pg16_bind_raw(&mut c, "p_r26", "s_r26", &[], &[], &[0, 0, 0]);
+            pg16_execute(&mut c, "p_r26", 3);
+            let p1 = sync_large(&mut c);
+            assert_eq!(
+                p1.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'1', b'2', b'D', b'D', b'D', b's', b'Z']
+            );
+            assert_eq!(p1.last(), Some(&(b'Z', vec![b'T'])));
+
+            pg16_execute(&mut c, "p_r26", 3);
+            let p2 = sync_large(&mut c);
+            assert_eq!(
+                p2.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'D', b'D', b'E', b'Z']
+            );
+            assert_cumulative_error_frame(&p2[2], &format!("round_{round}_p2"));
+            assert_eq!(p2[3].1, vec![b'E']);
+
+            // Health of PG observer B and MySQL observer M during active error state.
+            assert_observers_s0(
+                &mut observer_pg,
+                &mut observer_mysql,
+                &format!("round_{round}_during_e"),
+            );
+
+            if round % 2 == 1 {
+                drop(c); // abrupt EOF in 'E' state with open failed portal
+            } else {
+                assert_eq!(
+                    exec_simple_ok(&mut c, "ROLLBACK", &format!("round_{round}_rb")).last(),
+                    Some(&(b'Z', vec![b'I']))
+                );
+                pg16_terminate(c);
+            }
+            wait_pg_converged(&service, 1, &format!("round_{round}_reclaimed"));
+        }
+        verified_subscenarios += 1;
+    }
+
+    assert_eq!(
+        verified_subscenarios, 10,
+        "pg_lifecycle_26: expected 10 verified sub-scenarios covering unit checks, Q & paged Execute (v3.0/v3.2, text/binary), catalog portal, TX/implicit recovery, half-frame fault, and multi-round reclaim"
+    );
+
+    // Cleanup observers & fixtures outside transaction, confirm 42P01, and verify full convergence.
+    pg16_terminate(observer_pg);
+    mysql_packet(&mut observer_mysql, 0, &[0x01]); // COM_QUIT
+    drop(observer_mysql);
+    wait_pg_converged(&service, 0, "before_drop_fixtures");
+
+    {
+        let (mut cleaner, _, _) = connect_db(pg_addr, PROTOCOL_VERSION, &db);
+        for tbl in [TABLE, CAT_B, CAT_C, CAT_D] {
+            exec_simple_ok(
+                &mut cleaner,
+                &format!("DROP TABLE public.{tbl}"),
+                "drop_table",
+            );
+        }
+        let gone = query_large(&mut cleaner, &format!("SELECT 1 FROM public.{TABLE}"));
+        assert_eq!(gone[0].0, b'E');
+        assert_eq!(pg16_parse_error(&gone[0].1).0, "42P01");
+        assert_eq!(gone.last(), Some(&(b'Z', vec![b'I'])));
+        pg16_terminate(cleaner);
+    }
+    wait_pg_converged(&service, 0, "final_before_server_close");
+    drop(cleanup);
 }

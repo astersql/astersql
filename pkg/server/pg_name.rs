@@ -1561,6 +1561,11 @@ fn check_index_options(parts: &[Token]) -> ParseResult<()> {
                     && parts
                         .get(i + 1)
                         .is_some_and(|p| p.word("first") || p.word("last")));
+        let collation = depth == 1
+            && part.word("collate")
+            && parts
+                .get(i.wrapping_sub(1))
+                .is_some_and(|p| p.name.is_some() || p.symbol == Some(b')'));
         let include = depth == 0
             && part.word("include")
             && parts.get(i + 1).is_some_and(|p| p.symbol == Some(b'('));
@@ -1568,10 +1573,10 @@ fn check_index_options(parts: &[Token]) -> ParseResult<()> {
             && part.word("nulls")
             && parts.get(i + 1).is_some_and(|p| p.word("not"))
             && parts.get(i + 2).is_some_and(|p| p.word("distinct"));
-        if ordering || include || null_policy {
+        if ordering || collation || include || null_policy {
             return Err(error(
                 "0A000",
-                "PostgreSQL index ordering, INCLUDE and NULL uniqueness require stored index facts",
+                "PostgreSQL index ordering, collation, INCLUDE and NULL uniqueness require stored index facts",
             ));
         }
     }

@@ -6526,3 +6526,18028 @@ fn pg10_27_behavior() {
     drop(guard);
     assert!(TcpStream::connect(addr).is_err());
 }
+
+#[test]
+fn pg_copy_02() {
+    use crate::pg_client_integration_test::{mysql_handshake, mysql_query};
+    use crate::pg_copy::{CopyTextDecoder, encode_copy_in_response};
+
+    struct CopyTestDriver;
+    impl crate::server::ServerDriver for CopyTestDriver {
+        fn name(&self) -> &str {
+            "tidb"
+        }
+    }
+    struct CopyTestDomain;
+    impl crate::server::Domain for CopyTestDomain {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            1
+        }
+    }
+
+    // 1. Pure unit checks on CopyInResponse G encoding and incremental CopyTextDecoder.
+    {
+        let g3 = encode_copy_in_response(3, false).unwrap();
+        assert_eq!(g3, vec![0, 0, 3, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(g3.len() + 4, 7 + 2 * 3);
+
+        let mut dec = CopyTextDecoder::new(
+            b'\t',
+            b"\\N".to_vec(),
+            vec!["id".into(), "v".into(), "n".into()],
+        );
+        // Split \N, \r\n, and UTF-8 'é' ([0xC3, 0xA9]) across chunks.
+        let mut decoded = Vec::new();
+        decoded.extend(dec.feed(b"1\t\\").unwrap());
+        decoded.extend(dec.feed(b"N\t10\r").unwrap());
+        decoded.extend(dec.feed(b"\n2\t\t20\n3\t\xC3").unwrap());
+        decoded.extend(dec.feed(b"\xA9\t30").unwrap());
+        if let Some(last) = dec.finish().unwrap() {
+            decoded.push(last);
+        }
+        assert_eq!(
+            decoded,
+            vec![
+                vec![Some("1".into()), None, Some("10".into())],
+                vec![Some("2".into()), Some("".into()), Some("20".into())],
+                vec![Some("3".into()), Some("é".into()), Some("30".into())],
+            ]
+        );
+
+        let mut nul_dec = CopyTextDecoder::new(b'\t', b"\\N".to_vec(), vec!["v".into()]);
+        assert_eq!(nul_dec.feed(b"a\0b\n").unwrap_err().state, "22021");
+
+        let mut esc_nul_dec = CopyTextDecoder::new(b'\t', b"\\N".to_vec(), vec!["v".into()]);
+        assert_eq!(esc_nul_dec.feed(b"\\000\n").unwrap_err().state, "22021");
+    }
+
+    // 2. Live dual PG + MySQL server over shared ConcreteSessionDriver & storage.
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            postgres_port: Some(0),
+            status: crate::server::StatusConfig {
+                report_status: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(CopyTestDriver),
+    );
+    server
+        .set_connection_runtime(driver, Arc::new(CanonicalConnectionDomain::new(domain)))
+        .unwrap();
+    server.run(Arc::new(CopyTestDomain)).unwrap();
+
+    struct DualServerGuard(Arc<crate::server::Server>);
+    impl Drop for DualServerGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let server = DualServerGuard(server);
+    let pg_addr = server.0.postgres_listener_addr().unwrap();
+    let mysql_addr = server.0.listener_addr().unwrap();
+    let pg_service = server.0.postgres_service_for_test();
+
+    let connect_pg = |version: u32| -> TcpStream {
+        let mut sock = TcpStream::connect(pg_addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let startup = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0test\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0",
+        ]
+        .concat();
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        assert_eq!(read(&mut sock).0, b'R');
+        loop {
+            let (tag, body) = read(&mut sock);
+            if tag == b'Z' {
+                assert_eq!(body, b"I");
+                return sock;
+            }
+        }
+    };
+
+    let mut conn_mysql = TcpStream::connect(mysql_addr).unwrap();
+    conn_mysql
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    mysql_handshake(&mut conn_mysql);
+
+    // Helper: start COPY IN via Q and verify exact CopyInResponse G frame.
+    let start_copy_in = |sock: &mut TcpStream, sql: &str, expected_cols: i16| {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let (tag, body) = read(sock);
+        assert_eq!(
+            tag,
+            b'G',
+            "expected CopyInResponse G for `{sql}`, got `{}` ({body:?})",
+            tag as char
+        );
+        let mut expected_g = vec![0u8];
+        expected_g.extend_from_slice(&expected_cols.to_be_bytes());
+        for _ in 0..expected_cols {
+            expected_g.extend_from_slice(&0i16.to_be_bytes());
+        }
+        assert_eq!(body, expected_g, "G payload mismatch for `{sql}`");
+    };
+
+    let read_until_ready = |sock: &mut TcpStream| -> Vec<(u8, Vec<u8>)> {
+        let mut msgs = Vec::new();
+        loop {
+            let msg = read(sock);
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                return msgs;
+            }
+        }
+    };
+
+    let ordered_pg_rows = |msgs: &[(u8, Vec<u8>)]| -> Vec<Vec<u8>> {
+        msgs.iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| m.1.clone())
+            .collect()
+    };
+
+    let reset_to_s0 = |sock: &mut TcpStream| {
+        pg10_ok(sock, "DELETE FROM public.wire_copy_in_probe WHERE id <> 90", b'I');
+    };
+
+    let assert_s0_everywhere = |a: &mut TcpStream, b: &mut TcpStream, m: &mut TcpStream| {
+        let expected_pg = vec![text_row(&[Some("90"), Some("base"), Some("7")])];
+        let qa = pg10_ok(
+            a,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(ordered_pg_rows(&qa), expected_pg, "A must observe S0 only");
+        let qb = pg10_ok(
+            b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(ordered_pg_rows(&qb), expected_pg, "B must observe S0 only");
+        let qm = mysql_query(
+            m,
+            "SELECT id, v, n FROM test.wire_copy_in_probe ORDER BY id",
+        );
+        assert_eq!(
+            qm,
+            vec![vec![
+                Some(b"90".to_vec()),
+                Some(b"base".to_vec()),
+                Some(b"7".to_vec()),
+            ]],
+            "MySQL must observe S0 only"
+        );
+    };
+
+    // Create roadmap baseline fixture table S0 outside transaction.
+    let mut setup_a = connect_pg(196610);
+    pg10_ok(
+        &mut setup_a,
+        "CREATE TABLE public.wire_copy_in_probe (id integer PRIMARY KEY, v text, n integer NOT NULL DEFAULT 7)",
+        b'I',
+    );
+    pg10_ok(
+        &mut setup_a,
+        "INSERT INTO public.wire_copy_in_probe VALUES (90, 'base', 7)",
+        b'I',
+    );
+    send(&mut setup_a, b'X', b"");
+    let mut eof = [0u8; 1];
+    assert_eq!(setup_a.read(&mut eof).unwrap(), 0);
+
+    // 3. Run full text COPY IN verification on both PG protocol 3.0 and 3.2.
+    for (proto_label, version) in [("proto_3_0", 196608u32), ("proto_3_2", 196610u32)] {
+        let mut conn_a = connect_pg(version);
+        let mut conn_b = connect_pg(version);
+
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // 3a. Main behavior: Q starts COPY, G(3 cols), chunked (1,NULL,10), (2,"",20), (3,"é",30),
+        //     empty d packet, ignored Flush/Sync mid-COPY, c -> COPY 3 -> Z(I).
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)",
+            3,
+        );
+        send(&mut conn_a, b'd', b"1\t\\");
+        send(&mut conn_a, b'd', b""); // empty CopyData must not end stream
+        send(&mut conn_a, b'H', b""); // Flush ignored during COPY IN
+        send(&mut conn_a, b'S', b""); // Sync ignored during COPY IN (must not emit Z or commit)
+        send(&mut conn_a, b'd', b"N\t10\r");
+        send(&mut conn_a, b'd', b"\n2\t\t20\n3\t\xC3");
+        send(&mut conn_a, b'd', b"\xA9\t30\n");
+        send(&mut conn_a, b'c', b"");
+        let done = read_until_ready(&mut conn_a);
+        assert_eq!(
+            done,
+            vec![(b'C', b"COPY 3\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}: expected [C(COPY 3), Z(I)] without server c/T/D"
+        );
+
+        let expected_pg_4 = vec![
+            text_row(&[Some("1"), None, Some("10")]),
+            text_row(&[Some("2"), Some(""), Some("20")]),
+            text_row(&[Some("3"), Some("é"), Some("30")]),
+            text_row(&[Some("90"), Some("base"), Some("7")]),
+        ];
+        let sel_a = pg10_ok(
+            &mut conn_a,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        let desc_a = pg10_description(&sel_a[0].1);
+        assert_eq!(
+            desc_a
+                .iter()
+                .map(|(name, oid, _, _, _, _)| (name.as_str(), *oid))
+                .collect::<Vec<_>>(),
+            vec![("id", 23), ("v", 25), ("n", 23)],
+            "{proto_label}: RowDescription OIDs must match (int4, text, int4)"
+        );
+        assert_eq!(
+            ordered_pg_rows(&sel_a),
+            expected_pg_4,
+            "{proto_label}: A must read 3 imported rows + S0"
+        );
+
+        let sel_b = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            ordered_pg_rows(&sel_b),
+            expected_pg_4,
+            "{proto_label}: independent B must read 3 imported rows + S0"
+        );
+
+        let sel_mysql = mysql_query(
+            &mut conn_mysql,
+            "SELECT id, v, n FROM test.wire_copy_in_probe ORDER BY id",
+        );
+        assert_eq!(
+            sel_mysql,
+            vec![
+                vec![Some(b"1".to_vec()), None, Some(b"10".to_vec())],
+                vec![Some(b"2".to_vec()), Some(b"".to_vec()), Some(b"20".to_vec())],
+                vec![
+                    Some(b"3".to_vec()),
+                    Some("é".as_bytes().to_vec()),
+                    Some(b"30".to_vec()),
+                ],
+                vec![
+                    Some(b"90".to_vec()),
+                    Some(b"base".to_vec()),
+                    Some(b"7".to_vec()),
+                ],
+            ],
+            "{proto_label}: same-Server MySQL must read 3 imported rows + S0"
+        );
+
+        // 3b. Column subset (id, v) -> omitted column n receives DEFAULT 7;
+        //     also test final line without trailing newline, escapes, literal \N,
+        //     and SQL-like text stored verbatim without execution.
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v) FROM STDIN",
+            2,
+        );
+        send(
+            &mut conn_a,
+            b'd',
+            b"4\tdefault\n5\t\\\\N\n6\ta\\tb\\nc\\\\d\n7\t'; DROP TABLE public.wire_copy_in_probe; --",
+        );
+        send(&mut conn_a, b'c', b"");
+        let sub_done = read_until_ready(&mut conn_a);
+        assert_eq!(
+            sub_done,
+            vec![(b'C', b"COPY 4\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}: subset COPY must return COPY 4"
+        );
+        let sub_b = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe WHERE id IN (4, 5, 6, 7) ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            ordered_pg_rows(&sub_b),
+            vec![
+                text_row(&[Some("4"), Some("default"), Some("7")]),
+                text_row(&[Some("5"), Some("\\N"), Some("7")]),
+                text_row(&[Some("6"), Some("a\tb\nc\\d"), Some("7")]),
+                text_row(&[
+                    Some("7"),
+                    Some("'; DROP TABLE public.wire_copy_in_probe; --"),
+                    Some("7"),
+                ]),
+            ],
+            "{proto_label}: subset defaults, escapes, literal \\N, and SQL-like text must match"
+        );
+
+        reset_to_s0(&mut conn_a);
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // 3c. Zero rows -> COPY 0 (immediate c, and empty d + \. marker + c).
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)",
+            3,
+        );
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 0\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}: zero-row COPY must return COPY 0"
+        );
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN",
+            3,
+        );
+        send(&mut conn_a, b'd', b"");
+        send(&mut conn_a, b'd', b"\\.\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 0\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}: \\. end-of-data marker with 0 rows must return COPY 0"
+        );
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // 3d. Statement atomicity: good row followed by error must leave ZERO partial rows.
+        let atomic_error_cases: &[(&str, &[u8], &str)] = &[
+            ("bad_int", b"11\tgood\t1\n12\tbad\tnot-an-int\n", "22P02"),
+            ("too_few_cols", b"13\tgood\t1\n14\tshort\n", "22P04"),
+            (
+                "too_many_cols",
+                b"15\tgood\t1\n16\ta\t1\textra\n",
+                "22P04",
+            ),
+            ("not_null_violation", b"17\tgood\t1\n18\tok\t\\N\n", "23502"),
+            ("duplicate_pk_s0", b"19\tgood\t1\n90\tdup\t2\n", "23505"),
+        ];
+        for (case_name, payload, expected_sqlstate) in atomic_error_cases {
+            start_copy_in(
+                &mut conn_a,
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)",
+                3,
+            );
+            send(&mut conn_a, b'd', payload);
+            send(&mut conn_a, b'c', b"");
+            let msgs = read_until_ready(&mut conn_a);
+            assert_eq!(
+                msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/{case_name}: expected [E, Z] without C, got {:?}",
+                msgs.iter().map(|m| m.0 as char).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                error_state(&msgs[0].1),
+                Some(*expected_sqlstate),
+                "{proto_label}/{case_name}: SQLSTATE mismatch, body={:?}",
+                String::from_utf8_lossy(&msgs[0].1)
+            );
+            assert_eq!(msgs[1].1, b"I", "{proto_label}/{case_name}: Z must remain I");
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+            // Connection A must remain healthy immediately after error recovery.
+            let health = pg10_ok(&mut conn_a, "SELECT 1", b'I');
+            assert_eq!(ordered_pg_rows(&health), vec![text_row(&[Some("1")])]);
+        }
+
+        // 3e. CopyFail after valid row leaves zero partial rows and does not execute reason as SQL.
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN",
+            3,
+        );
+        send(&mut conn_a, b'd', b"20\tgood\t1\n");
+        send(
+            &mut conn_a,
+            b'f',
+            b"fixture failure; DROP TABLE public.wire_copy_in_probe\0",
+        );
+        let fail_msgs = read_until_ready(&mut conn_a);
+        assert_eq!(
+            fail_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z']
+        );
+        assert_eq!(error_state(&fail_msgs[0].1), Some("57014"));
+        assert_eq!(fail_msgs[1].1, b"I");
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // 3f. Explicit transaction: BEGIN -> COPY -> A sees rows, B/MySQL see S0 -> COMMIT -> all see rows.
+        pg10_ok(&mut conn_a, "BEGIN", b'T');
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN",
+            3,
+        );
+        send(&mut conn_a, b'd', b"1\t\\N\t10\n2\t\t20\n3\t\xC3\xA9\t30\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 3\0".to_vec()), (b'Z', b"T".to_vec())],
+            "{proto_label}/tx_commit: Z must remain T inside BEGIN"
+        );
+        let in_tx_a = pg10_ok(
+            &mut conn_a,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'T',
+        );
+        assert_eq!(ordered_pg_rows(&in_tx_a), expected_pg_4);
+        // Independent B and MySQL must still see only S0 before COMMIT.
+        let before_commit_b = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            ordered_pg_rows(&before_commit_b),
+            vec![text_row(&[Some("90"), Some("base"), Some("7")])]
+        );
+        assert_eq!(
+            mysql_query(
+                &mut conn_mysql,
+                "SELECT id, v, n FROM test.wire_copy_in_probe ORDER BY id",
+            )
+            .len(),
+            1
+        );
+        pg10_ok(&mut conn_a, "COMMIT", b'I');
+        let after_commit_b = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(ordered_pg_rows(&after_commit_b), expected_pg_4);
+        assert_eq!(
+            mysql_query(
+                &mut conn_mysql,
+                "SELECT id, v, n FROM test.wire_copy_in_probe ORDER BY id",
+            )
+            .len(),
+            4
+        );
+        reset_to_s0(&mut conn_a);
+
+        // 3g. Explicit transaction ROLLBACK undoes COPY; failed COPY inside T enters E -> 25P02 -> ROLLBACK -> I.
+        pg10_ok(&mut conn_a, "BEGIN", b'T');
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN",
+            3,
+        );
+        send(&mut conn_a, b'd', b"31\trolled_back\t5\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"T".to_vec())]
+        );
+        pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        pg10_ok(&mut conn_a, "BEGIN", b'T');
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN",
+            3,
+        );
+        send(&mut conn_a, b'd', b"32\tgood\t1\n33\tbad\tinvalid\n");
+        send(&mut conn_a, b'c', b"");
+        let tx_err = read_until_ready(&mut conn_a);
+        assert_eq!(
+            tx_err.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z']
+        );
+        assert_eq!(error_state(&tx_err[0].1), Some("22P02"));
+        assert_eq!(tx_err[1].1, b"E", "{proto_label}: failed COPY in T must enter E");
+        let aborted = simple_query(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN",
+        );
+        assert_eq!(
+            aborted.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{proto_label}: COPY inside E must reject without G"
+        );
+        assert_eq!(error_state(&aborted[0].1), Some("25P02"));
+        assert_eq!(aborted[1].1, b"E");
+        pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // 3h. Pre-G errors (unknown table, unknown column, un-opened binary/HEADER/FORCE_NULL) emit [E, Z] without G.
+        for (label, bad_sql, expected_state) in [
+            (
+                "unknown_table",
+                "COPY public.no_such_copy_table FROM STDIN",
+                "42P01",
+            ),
+            (
+                "unknown_column",
+                "COPY public.wire_copy_in_probe (id, no_such_col) FROM STDIN",
+                "42703",
+            ),
+            (
+                "unopened_csv_force_null",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (FORMAT csv, FORCE_NULL (v))",
+                "0A000",
+            ),
+            // (FORMAT binary is opened and verified in `pg_copy_10`.)
+            (
+                "unopened_header",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (FORMAT text, HEADER true)",
+                "0A000",
+            ),
+        ] {
+            let msgs = simple_query(&mut conn_a, bad_sql);
+            assert_eq!(
+                msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/{label}: pre-G error must not emit G"
+            );
+            assert_eq!(error_state(&msgs[0].1), Some(expected_state));
+            assert_eq!(msgs[1].1, b"I");
+        }
+
+        // 3i. Mid-COPY disconnect (EOF before CopyDone) must not commit partial rows;
+        //     new connection A2 succeeds cleanly.
+        {
+            let mut conn_a2 = connect_pg(version);
+            start_copy_in(
+                &mut conn_a2,
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN",
+                3,
+            );
+            send(&mut conn_a2, b'd', b"41\teof_before_done\t9\n");
+            drop(conn_a2);
+        }
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+        let mut conn_a2 = connect_pg(version);
+        start_copy_in(
+            &mut conn_a2,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN",
+            3,
+        );
+        send(&mut conn_a2, b'd', b"42\treconnected\t8\n");
+        send(&mut conn_a2, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a2),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        reset_to_s0(&mut conn_a2);
+        assert_s0_everywhere(&mut conn_a2, &mut conn_b, &mut conn_mysql);
+
+        for sock in [&mut conn_a, &mut conn_b, &mut conn_a2] {
+            send(sock, b'X', b"");
+            assert_eq!(sock.read(&mut eof).unwrap(), 0);
+        }
+    }
+
+    // 4. Clean up fixture table outside transaction, close all connections & server,
+    //    and confirm PG service resource counts return to (0, 0, 0).
+    let mut cleanup_a = connect_pg(196610);
+    pg10_ok(&mut cleanup_a, "DROP TABLE public.wire_copy_in_probe", b'I');
+    send(&mut cleanup_a, b'X', b"");
+    assert_eq!(cleanup_a.read(&mut eof).unwrap(), 0);
+    drop(conn_mysql);
+    server.0.close();
+    assert_eq!(pg_service.resource_counts(), (0, 0, 0));
+    assert!(TcpStream::connect(pg_addr).is_err());
+    assert!(TcpStream::connect(mysql_addr).is_err());
+}
+
+#[test]
+fn pg_copy_03() {
+    use crate::pg_client_integration_test::{mysql_handshake, mysql_query};
+    use crate::pg_copy::CopyTextDecoder;
+
+    struct CopyTestDriver;
+    impl crate::server::ServerDriver for CopyTestDriver {
+        fn name(&self) -> &str {
+            "tidb"
+        }
+    }
+    struct CopyTestDomain;
+    impl crate::server::Domain for CopyTestDomain {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            1
+        }
+    }
+
+    // 1. Pure unit tests on CopyTextDecoder: 1-byte chunk splits, empty chunks,
+    //    all PG18 text escapes, UTF-8 multi-byte splits, bounded line state,
+    //    end-of-data `\.` marker edge cases, custom DELIMITER/NULL, and errors.
+    {
+        let cols = || vec!["id".into(), "v".into(), "n".into()];
+        let full_payload: &[u8] = concat!(
+            "1\t\\N\t10\r\n",
+            "2\t\t20\n",
+            "3\t\\\\N\t30\r",
+            "4\t\u{00E9}\u{4E2D}\u{1F600}\t40\r\n",
+            "5\t\\b\\f\\n\\r\\t\\v\\\\\t50\n",
+            "6\t\\134\\344\\270\\255\\0112\t60\n",
+            "7\t\\x5c\\xC3\\xA9\\x41B\\x4g\\xz\t70\n",
+            "8\ta\\\nb\\\rc\\\td\\.\t80\n",
+            "9\t\\\\.\t90",
+        )
+        .as_bytes();
+
+        let expected_rows = vec![
+            vec![Some("1".into()), None, Some("10".into())],
+            vec![Some("2".into()), Some("".into()), Some("20".into())],
+            vec![Some("3".into()), Some("\\N".into()), Some("30".into())],
+            vec![Some("4".into()), Some("é中😀".into()), Some("40".into())],
+            vec![
+                Some("5".into()),
+                Some("\x08\x0c\n\r\t\x0b\\".into()),
+                Some("50".into()),
+            ],
+            vec![Some("6".into()), Some("\\中\t2".into()), Some("60".into())],
+            vec![
+                Some("7".into()),
+                Some("\\éAB\x04gxz".into()),
+                Some("70".into()),
+            ],
+            vec![
+                Some("8".into()),
+                Some("a\nb\rc\td.".into()),
+                Some("80".into()),
+            ],
+            vec![Some("9".into()), Some("\\.".into()), Some("90".into())],
+        ];
+
+        // 1a. Single-chunk decode matches expected rows.
+        let mut single = CopyTextDecoder::new(b'\t', b"\\N".to_vec(), cols());
+        let mut got_single = single.feed(full_payload).unwrap();
+        if let Some(last) = single.finish().unwrap() {
+            got_single.push(last);
+        }
+        assert_eq!(got_single, expected_rows, "single-chunk decode mismatch");
+        assert_eq!(single.buffered_bytes(), 0);
+
+        // 1b. 1-byte-per-chunk decode with interleaved empty chunks matches identically.
+        let mut bytewise = CopyTextDecoder::new(b'\t', b"\\N".to_vec(), cols());
+        let mut got_bytewise = Vec::new();
+        for &b in full_payload {
+            got_bytewise.extend(bytewise.feed(&[]).unwrap());
+            got_bytewise.extend(bytewise.feed(&[b]).unwrap());
+            got_bytewise.extend(bytewise.feed(&[]).unwrap());
+        }
+        if let Some(last) = bytewise.finish().unwrap() {
+            got_bytewise.push(last);
+        }
+        assert_eq!(
+            got_bytewise, expected_rows,
+            "byte-by-byte chunked decode with empty chunks must match single-chunk"
+        );
+        assert_eq!(bytewise.buffered_bytes(), 0);
+
+        // 1c. Bounded incomplete-line buffer: rejects overflow with 54000, resets after line.
+        let mut bounded = CopyTextDecoder::with_max_line_bytes(
+            b'\t',
+            b"\\N".to_vec(),
+            vec!["v".into()],
+            8,
+        );
+        assert_eq!(bounded.feed(b"1234").unwrap().len(), 0);
+        assert_eq!(bounded.buffered_bytes(), 4);
+        assert_eq!(
+            bounded.feed(b"5678\n").unwrap(),
+            vec![vec![Some("12345678".into())]]
+        );
+        assert_eq!(bounded.buffered_bytes(), 0);
+        let over = bounded.feed(b"123456789").unwrap_err();
+        assert_eq!(over.state, "54000", "line overflow must return 54000");
+
+        // 1d. End-of-data `\.` marker edge cases (split across chunks, CRLF/LF/CR/no-EOL,
+        //     data after `\.` ignored, corrupt `\.extra` rejected, leading `\\.` accepted).
+        {
+            let mut eof_split = CopyTextDecoder::new(b'\t', b"\\N".to_vec(), vec!["v".into()]);
+            let mut rows = Vec::new();
+            for chunk in [
+                &b"row1\r"[..],
+                b"",
+                b"\n\\",
+                b"",
+                b".",
+                b"",
+                b"\r",
+                b"",
+                b"\nignored_row\n",
+                b"also_ignored\0\xFF\n",
+            ] {
+                rows.extend(eof_split.feed(chunk).unwrap());
+            }
+            assert!(eof_split.eof_marker_seen());
+            assert_eq!(eof_split.finish().unwrap(), None);
+            assert_eq!(rows, vec![vec![Some("row1".into())]]);
+
+            let mut eof_no_nl = CopyTextDecoder::new(b'\t', b"\\N".to_vec(), vec!["v".into()]);
+            let mut rows = eof_no_nl.feed(b"only\n\\.").unwrap();
+            assert_eq!(eof_no_nl.finish().unwrap(), None);
+            assert!(eof_no_nl.eof_marker_seen());
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows.pop().unwrap(), vec![Some("only".into())]);
+
+            let mut leading_escaped_dot =
+                CopyTextDecoder::new(b'\t', b"\\N".to_vec(), vec!["v".into()]);
+            assert_eq!(
+                leading_escaped_dot.feed(b"\\\\.\n").unwrap(),
+                vec![vec![Some("\\.".into())]]
+            );
+            assert!(!leading_escaped_dot.eof_marker_seen());
+
+            let mut corrupt_eof = CopyTextDecoder::new(b'\t', b"\\N".to_vec(), vec!["v".into()]);
+            assert_eq!(
+                corrupt_eof.feed(b"\\.extra\n").unwrap_err().state,
+                "22P04",
+                "corrupt \\.extra line must return 22P04"
+            );
+
+            let mut corrupt_eof_tab = CopyTextDecoder::new(b'\t', b"\\N".to_vec(), cols());
+            assert_eq!(
+                corrupt_eof_tab.feed(b"\\.\t2\t3\n").unwrap_err().state,
+                "22P04",
+                "corrupt \\.\\t line must return 22P04"
+            );
+
+            let mut dangling_bs = CopyTextDecoder::new(b'\t', b"\\N".to_vec(), vec!["v".into()]);
+            assert_eq!(dangling_bs.feed(b"abc\\").unwrap().len(), 0);
+            assert_eq!(
+                dangling_bs.finish().unwrap_err().state,
+                "22P04",
+                "dangling backslash at EOF must return 22P04"
+            );
+        }
+
+        // 1e. Custom DELIMITER & NULL rules (including hex/octal escapes not colliding with DELIMITER).
+        {
+            let mut custom = CopyTextDecoder::new(b'|', b"NULL".to_vec(), cols());
+            let rows = custom
+                .feed(b"1|NULL|10\n2|\\NULL|20\n3||30\n4|a\\|b|40\n")
+                .unwrap();
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Some("1".into()), None, Some("10".into())],
+                    vec![Some("2".into()), Some("NULL".into()), Some("20".into())],
+                    vec![Some("3".into()), Some("".into()), Some("30".into())],
+                    vec![Some("4".into()), Some("a|b".into()), Some("40".into())],
+                ]
+            );
+
+            let mut empty_null = CopyTextDecoder::new(b'\t', b"".to_vec(), cols());
+            let rows = empty_null.feed(b"1\t\t10\n2\t\\N\t20\n").unwrap();
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Some("1".into()), None, Some("10".into())],
+                    vec![Some("2".into()), Some("N".into()), Some("20".into())],
+                ]
+            );
+
+            // DELIMITER 'a' must not split inside `\x6a` ('j').
+            let mut delim_hex =
+                CopyTextDecoder::new(b'a', b"\\N".to_vec(), vec!["k".into(), "v".into()]);
+            let rows = delim_hex.feed(b"1a\\x6a\n").unwrap();
+            assert_eq!(rows, vec![vec![Some("1".into()), Some("j".into())]]);
+        }
+
+        // 1f. Illegal encoding, NUL (raw/escaped), and column-count unit rejections.
+        let bad_unit_cases: &[(&str, &[u8], &str)] = &[
+            ("raw_nul", b"1\ta\0b\t10\n", "22021"),
+            ("escaped_raw_nul", b"1\ta\\\0b\t10\n", "22021"),
+            ("octal_nul_1", b"1\t\\0\t10\n", "22021"),
+            ("octal_nul_2", b"1\t\\00\t10\n", "22021"),
+            ("octal_nul_3", b"1\t\\000\t10\n", "22021"),
+            ("octal_nul_overflow", b"1\t\\400\t10\n", "22021"),
+            ("hex_nul_1", b"1\t\\x0\t10\n", "22021"),
+            ("hex_nul_2", b"1\t\\x00\t10\n", "22021"),
+            ("invalid_utf8_ff", b"1\t\xFF\t10\n", "22021"),
+            ("invalid_utf8_cont", b"1\t\x80\t10\n", "22021"),
+            ("invalid_utf8_2byte", b"1\t\xC3\x28\t10\n", "22021"),
+            ("overlong_utf8", b"1\t\xC0\xAF\t10\n", "22021"),
+            ("surrogate_utf8", b"1\t\xED\xA0\x80\t10\n", "22021"),
+            ("truncated_utf8", b"1\t\xE4\xB8\t10\n", "22021"),
+            ("escaped_hex_invalid_utf8", b"1\t\\xFF\t10\n", "22021"),
+            ("escaped_octal_invalid_utf8", b"1\t\\377\t10\n", "22021"),
+            ("too_few_cols", b"1\tonly_two\n", "22P04"),
+            ("too_many_cols", b"1\ta\t10\textra\n", "22P04"),
+            ("trailing_delim_extra_col", b"1\ta\t10\t\n", "22P04"),
+        ];
+        for (name, bytes, expected_state) in bad_unit_cases {
+            let mut dec = CopyTextDecoder::new(b'\t', b"\\N".to_vec(), cols());
+            let err = dec
+                .feed(bytes)
+                .and_then(|_| dec.finish().map(|_| ()))
+                .expect_err(&format!("unit case `{name}` must fail"));
+            assert_eq!(
+                err.state, *expected_state,
+                "unit case `{name}` SQLSTATE mismatch: {err:?}"
+            );
+        }
+    }
+
+    // 2. Live dual PG (3.0 & 3.2) + MySQL server over shared ConcreteSessionDriver & storage.
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            postgres_port: Some(0),
+            status: crate::server::StatusConfig {
+                report_status: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(CopyTestDriver),
+    );
+    server
+        .set_connection_runtime(driver, Arc::new(CanonicalConnectionDomain::new(domain)))
+        .unwrap();
+    server.run(Arc::new(CopyTestDomain)).unwrap();
+
+    struct DualServerGuard(Arc<crate::server::Server>);
+    impl Drop for DualServerGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let server = DualServerGuard(server);
+    let pg_addr = server.0.postgres_listener_addr().unwrap();
+    let mysql_addr = server.0.listener_addr().unwrap();
+    let pg_service = server.0.postgres_service_for_test();
+
+    let connect_pg = |version: u32| -> TcpStream {
+        let mut sock = TcpStream::connect(pg_addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let startup = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0test\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0",
+        ]
+        .concat();
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        assert_eq!(read(&mut sock).0, b'R');
+        loop {
+            let (tag, body) = read(&mut sock);
+            if tag == b'Z' {
+                assert_eq!(body, b"I");
+                return sock;
+            }
+        }
+    };
+
+    let mut conn_mysql = TcpStream::connect(mysql_addr).unwrap();
+    conn_mysql
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    mysql_handshake(&mut conn_mysql);
+
+    let start_copy_in = |sock: &mut TcpStream, sql: &str, expected_cols: i16| {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let (tag, body) = read(sock);
+        assert_eq!(
+            tag,
+            b'G',
+            "expected CopyInResponse G for `{sql}`, got `{}` ({body:?})",
+            tag as char
+        );
+        let mut expected_g = vec![0u8];
+        expected_g.extend_from_slice(&expected_cols.to_be_bytes());
+        for _ in 0..expected_cols {
+            expected_g.extend_from_slice(&0i16.to_be_bytes());
+        }
+        assert_eq!(body, expected_g, "G payload mismatch for `{sql}`");
+    };
+
+    let read_until_ready = |sock: &mut TcpStream| -> Vec<(u8, Vec<u8>)> {
+        let mut msgs = Vec::new();
+        loop {
+            let msg = read(sock);
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                return msgs;
+            }
+        }
+    };
+
+    let ordered_pg_rows = |msgs: &[(u8, Vec<u8>)]| -> Vec<Vec<u8>> {
+        msgs.iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| m.1.clone())
+            .collect()
+    };
+
+    let reset_to_s0 = |sock: &mut TcpStream| {
+        pg10_ok(
+            sock,
+            "DELETE FROM public.wire_copy_in_probe WHERE id <> 90",
+            b'I',
+        );
+    };
+
+    let assert_s0_everywhere = |a: &mut TcpStream, b: &mut TcpStream, m: &mut TcpStream| {
+        let expected_pg = vec![text_row(&[Some("90"), Some("base"), Some("7")])];
+        let qa = pg10_ok(
+            a,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(ordered_pg_rows(&qa), expected_pg, "A must observe S0 only");
+        let qb = pg10_ok(
+            b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(ordered_pg_rows(&qb), expected_pg, "B must observe S0 only");
+        let qm = mysql_query(
+            m,
+            "SELECT id, v, n FROM test.wire_copy_in_probe ORDER BY id",
+        );
+        assert_eq!(
+            qm,
+            vec![vec![
+                Some(b"90".to_vec()),
+                Some(b"base".to_vec()),
+                Some(b"7".to_vec()),
+            ]],
+            "MySQL must observe S0 only"
+        );
+    };
+
+    // Create roadmap baseline fixture table S0 outside transaction.
+    let mut setup_a = connect_pg(196610);
+    pg10_ok(
+        &mut setup_a,
+        "CREATE TABLE public.wire_copy_in_probe (id integer PRIMARY KEY, v text, n integer NOT NULL DEFAULT 7)",
+        b'I',
+    );
+    pg10_ok(
+        &mut setup_a,
+        "INSERT INTO public.wire_copy_in_probe VALUES (90, 'base', 7)",
+        b'I',
+    );
+    send(&mut setup_a, b'X', b"");
+    let mut eof = [0u8; 1];
+    assert_eq!(setup_a.read(&mut eof).unwrap(), 0);
+
+    // 3. Run cross-frame text COPY IN verification on both PG protocol 3.0 and 3.2.
+    for (proto_label, version) in [("proto_3_0", 196608u32), ("proto_3_2", 196610u32)] {
+        let mut conn_a = connect_pg(version);
+        let mut conn_b = connect_pg(version);
+
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // 3a. Targeted splits at EVERY sensitive byte (UTF-8 2/3/4-byte, backslash,
+        //     TAB, CRLF, CR, escaped literal LF/CR/TAB, octal/hex/control escapes,
+        //     NULL vs empty string vs literal \N, empty `d`, multi-row single `d`,
+        //     and final row without trailing newline).
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)",
+            3,
+        );
+        let targeted_chunks: &[&[u8]] = &[
+            b"",                       // leading empty d
+            b"1",                      // split right before TAB
+            b"\t\\",                   // split inside \N
+            b"",                       // empty d mid-escape
+            b"N",                      // complete \N
+            b"\t10\r",                 // split inside CRLF
+            b"",                       // empty d between CR and LF
+            b"\n2\t\t20\n3\t\\",       // multi-row packet + split inside \\N
+            b"\\",                     // second backslash of \\N
+            b"N\t30\r",                // CR-only line ending
+            b"4\t\xC3",                // 2-byte UTF-8 'é' byte 1
+            b"\xA9\xE4",               // 'é' byte 2 + 3-byte '中' byte 1
+            b"\xB8",                   // '中' byte 2
+            b"\xAD\xF0",               // '中' byte 3 + 4-byte '😀' byte 1
+            b"\x9F",                   // '😀' byte 2
+            b"\x98",                   // '😀' byte 3
+            b"\x80\t40\r\n",           // '😀' byte 4 + CRLF
+            b"5\t\\b\\f\\n\\r\\t\\v\\", // control escapes + split inside \\
+            b"\\\t50\n",               // second \ + LF
+            b"6\t\\303",               // octal UTF-8 'é' part 1
+            b"\\251\\x41\\x42\t60\n",  // octal part 2 + hex "AB"
+            b"7\tline1\\",             // split right before escaped literal LF
+            b"\nline2\\",              // split right before escaped literal CR
+            b"\rline3\\",              // split right before escaped literal TAB
+            b"\tline4\\.\t70\n",       // escaped literal TAB + mid-line \.
+            b"8\t\\\\.\t80\n9\tno_eol_last\t89", // multi-row single d + no trailing newline
+            b"",                       // trailing empty d
+        ];
+        for chunk in targeted_chunks {
+            send(&mut conn_a, b'd', chunk);
+        }
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 9\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3a: COPY count must be 9 logical rows, not packet count"
+        );
+
+        let expected_3a: &[(&str, Option<&str>, &str)] = &[
+            ("1", None, "10"),
+            ("2", Some(""), "20"),
+            ("3", Some("\\N"), "30"),
+            ("4", Some("é中😀"), "40"),
+            ("5", Some("\x08\x0c\n\r\t\x0b\\"), "50"),
+            ("6", Some("éAB"), "60"),
+            ("7", Some("line1\nline2\rline3\tline4."), "70"),
+            ("8", Some("\\."), "80"),
+            ("9", Some("no_eol_last"), "89"),
+            ("90", Some("base"), "7"),
+        ];
+        let expected_3a_pg: Vec<Vec<u8>> = expected_3a
+            .iter()
+            .map(|(id, v, n)| text_row(&[Some(id), *v, Some(n)]))
+            .collect();
+        let expected_3a_mysql: Vec<Vec<Option<Vec<u8>>>> = expected_3a
+            .iter()
+            .map(|(id, v, n)| {
+                vec![
+                    Some(id.as_bytes().to_vec()),
+                    v.map(|s| s.as_bytes().to_vec()),
+                    Some(n.as_bytes().to_vec()),
+                ]
+            })
+            .collect();
+
+        let sel_a = pg10_ok(
+            &mut conn_a,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        let desc_a = pg10_description(&sel_a[0].1);
+        assert_eq!(
+            desc_a
+                .iter()
+                .map(|(name, oid, _, _, _, _)| (name.as_str(), *oid))
+                .collect::<Vec<_>>(),
+            vec![("id", 23), ("v", 25), ("n", 23)],
+            "{proto_label}/3a: RowDescription OIDs mismatch"
+        );
+        assert_eq!(
+            ordered_pg_rows(&sel_a),
+            expected_3a_pg,
+            "{proto_label}/3a: A readback mismatch"
+        );
+        let sel_b = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            ordered_pg_rows(&sel_b),
+            expected_3a_pg,
+            "{proto_label}/3a: independent B readback mismatch"
+        );
+        assert_eq!(
+            mysql_query(
+                &mut conn_mysql,
+                "SELECT id, v, n FROM test.wire_copy_in_probe ORDER BY id",
+            ),
+            expected_3a_mysql,
+            "{proto_label}/3a: MySQL readback mismatch"
+        );
+        reset_to_s0(&mut conn_a);
+
+        // 3b. 1-byte-per-`d`-frame wire torture test with interleaved empty `d` packets.
+        let bytewise_wire = concat!(
+            "11\t\\N\t1\r\n",
+            "12\t\t2\n",
+            "13\t\\\\N\t3\r\n",
+            "14\t\u{00E9}\u{4E2D}\u{1F600}\\t\\n\\r\\\\\t4",
+        )
+        .as_bytes();
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)",
+            3,
+        );
+        for (idx, &b) in bytewise_wire.iter().enumerate() {
+            if idx % 3 == 0 {
+                send(&mut conn_a, b'd', b"");
+            }
+            send(&mut conn_a, b'd', &[b]);
+        }
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 4\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3b: 1-byte-per-d stream must import exact 4 rows"
+        );
+        let expected_3b_pg = vec![
+            text_row(&[Some("11"), None, Some("1")]),
+            text_row(&[Some("12"), Some(""), Some("2")]),
+            text_row(&[Some("13"), Some("\\N"), Some("3")]),
+            text_row(&[Some("14"), Some("é中😀\t\n\r\\"), Some("4")]),
+            text_row(&[Some("90"), Some("base"), Some("7")]),
+        ];
+        let b_3b = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            ordered_pg_rows(&b_3b),
+            expected_3b_pg,
+            "{proto_label}/3b: 1-byte-per-d readback mismatch on B"
+        );
+        reset_to_s0(&mut conn_a);
+
+        // 3c. Text end-of-data marker `\.` across frames (with data after `\.` ignored),
+        //     `\.` without trailing newline, and custom DELIMITER/NULL options.
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)",
+            3,
+        );
+        send(&mut conn_a, b'd', b"21\tbefore1\t1\r\n22\tbefore2\t2\n\\");
+        send(&mut conn_a, b'd', b"");
+        send(&mut conn_a, b'd', b".\r");
+        send(
+            &mut conn_a,
+            b'd',
+            b"\n23\tafter_eof_same_pkt\t3\n; DROP TABLE public.wire_copy_in_probe;\n",
+        );
+        send(&mut conn_a, b'd', b"24\tafter_eof_next_pkt\t4\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3c_eof_split: rows after \\. must be ignored"
+        );
+
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN",
+            3,
+        );
+        send(&mut conn_a, b'd', b"25\tbefore_eof_no_nl\t5\n\\.");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3c_eof_no_nl: \\. without trailing newline must end cleanly"
+        );
+
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text, DELIMITER ',', NULL 'NULL')",
+            3,
+        );
+        send(
+            &mut conn_a,
+            b'd',
+            b"26,NULL,6\n27,\\NULL,7\n28,,8\n29,a\\,b,9\n",
+        );
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 4\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3c_custom_opts: custom DELIMITER/NULL must import 4 rows"
+        );
+
+        let b_3c = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            ordered_pg_rows(&b_3c),
+            vec![
+                text_row(&[Some("21"), Some("before1"), Some("1")]),
+                text_row(&[Some("22"), Some("before2"), Some("2")]),
+                text_row(&[Some("25"), Some("before_eof_no_nl"), Some("5")]),
+                text_row(&[Some("26"), None, Some("6")]),
+                text_row(&[Some("27"), Some("NULL"), Some("7")]),
+                text_row(&[Some("28"), Some(""), Some("8")]),
+                text_row(&[Some("29"), Some("a,b"), Some("9")]),
+                text_row(&[Some("90"), Some("base"), Some("7")]),
+            ],
+            "{proto_label}/3c: \\. and custom DELIMITER/NULL readback mismatch"
+        );
+        reset_to_s0(&mut conn_a);
+
+        // 3d. SQL-like values stored verbatim without execution.
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)",
+            3,
+        );
+        send(
+            &mut conn_a,
+            b'd',
+            concat!(
+                "31\t'; DROP TABLE public.wire_copy_in_probe; --\t1\n",
+                "32\t\"$$SELECT 1$$; ROLLBACK; /* c */\t2\n",
+                "33\t\\\\N; DELETE FROM public.wire_copy_in_probe;\t3\n",
+            )
+            .as_bytes(),
+        );
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 3\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3d: SQL-like values must import verbatim"
+        );
+        let b_3d = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            ordered_pg_rows(&b_3d),
+            vec![
+                text_row(&[
+                    Some("31"),
+                    Some("'; DROP TABLE public.wire_copy_in_probe; --"),
+                    Some("1"),
+                ]),
+                text_row(&[
+                    Some("32"),
+                    Some("\"$$SELECT 1$$; ROLLBACK; /* c */"),
+                    Some("2"),
+                ]),
+                text_row(&[
+                    Some("33"),
+                    Some("\\N; DELETE FROM public.wire_copy_in_probe;"),
+                    Some("3"),
+                ]),
+                text_row(&[Some("90"), Some("base"), Some("7")]),
+            ],
+            "{proto_label}/3d: SQL-like values must be stored verbatim and S0 intact"
+        );
+        reset_to_s0(&mut conn_a);
+
+        // 3e. Illegal UTF-8, NUL (raw/escaped), column-count mismatch, dangling `\`,
+        //     and corrupt `\.` must reject with rollback and leave zero partial rows,
+        //     including when pipelined trailing `H`/`d`/`c` frames follow the error.
+        let error_cases: &[(&str, &[&[u8]], bool, &str)] = &[
+            (
+                "invalid_utf8_ff_split",
+                &[b"41\tgood_prefix\t1\n", b"42\t\xFF", b"\t2\n"],
+                true,
+                "22021",
+            ),
+            (
+                "truncated_utf8_e4b8",
+                &[b"41\tgood_prefix\t1\n", b"42\t\xE4\xB8\t2\n"],
+                true,
+                "22021",
+            ),
+            (
+                "escaped_invalid_utf8_xff",
+                &[b"41\tgood_prefix\t1\n", b"42\t\\xFF\t2\n"],
+                true,
+                "22021",
+            ),
+            (
+                "raw_nul_byte",
+                &[b"41\tgood_prefix\t1\n", b"42\ta\0b\t2\n"],
+                true,
+                "22021",
+            ),
+            (
+                "escaped_octal_nul",
+                &[b"41\tgood_prefix\t1\n", b"42\t\\000\t2\n"],
+                true,
+                "22021",
+            ),
+            (
+                "escaped_hex_nul",
+                &[b"41\tgood_prefix\t1\n", b"42\t\\x00\t2\n"],
+                true,
+                "22021",
+            ),
+            (
+                "too_few_cols",
+                &[b"41\tgood_prefix\t1\n", b"42\tonly_two\n"],
+                true,
+                "22P04",
+            ),
+            (
+                "too_many_cols",
+                &[b"41\tgood_prefix\t1\n", b"42\ta\t2\textra\n"],
+                true,
+                "22P04",
+            ),
+            (
+                "corrupt_eof_marker_same_line",
+                &[b"41\tgood_prefix\t1\n", b"\\.extra\n"],
+                true,
+                "22P04",
+            ),
+            (
+                "dangling_backslash_at_eof",
+                &[b"41\tgood_prefix\t1\n", b"42\tbad\\"],
+                false,
+                "22P04",
+            ),
+        ];
+        for (case_name, chunks, send_pipelined_tail, expected_state) in error_cases {
+            start_copy_in(
+                &mut conn_a,
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)",
+                3,
+            );
+            for chunk in *chunks {
+                send(&mut conn_a, b'd', chunk);
+            }
+            if *send_pipelined_tail {
+                // Simulate pipelined Flush + trailing CopyData sent before client reads ErrorResponse.
+                send(&mut conn_a, b'H', b"");
+                send(&mut conn_a, b'd', b"49\tin_flight_tail\t9\n");
+            }
+            send(&mut conn_a, b'c', b"");
+            let msgs = read_until_ready(&mut conn_a);
+            assert_eq!(
+                msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/3e/{case_name}: expected [E, Z] without C"
+            );
+            assert_eq!(
+                error_state(&msgs[0].1),
+                Some(*expected_state),
+                "{proto_label}/3e/{case_name}: SQLSTATE mismatch, body={:?}",
+                String::from_utf8_lossy(&msgs[0].1)
+            );
+            assert_eq!(
+                msgs[1].1, b"I",
+                "{proto_label}/3e/{case_name}: Z must remain I"
+            );
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+            // Connection A must remain synchronized immediately after tail discard.
+            let health = pg10_ok(&mut conn_a, "SELECT 1", b'I');
+            assert_eq!(
+                ordered_pg_rows(&health),
+                vec![text_row(&[Some("1")])],
+                "{proto_label}/3e/{case_name}: connection A must stay healthy"
+            );
+        }
+
+        // 3f. Failure inside explicit BEGIN enters E, requires ROLLBACK, and leaves S0 intact.
+        pg10_ok(&mut conn_a, "BEGIN", b'T');
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)",
+            3,
+        );
+        send(&mut conn_a, b'd', b"51\tgood_in_tx\t1\n");
+        send(&mut conn_a, b'd', b"52\t\xC3\x28\t2\n");
+        send(&mut conn_a, b'c', b"");
+        let tx_err = read_until_ready(&mut conn_a);
+        assert_eq!(
+            tx_err.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z']
+        );
+        assert_eq!(error_state(&tx_err[0].1), Some("22021"));
+        assert_eq!(
+            tx_err[1].1, b"E",
+            "{proto_label}/3f: bad UTF-8 in explicit tx must transition to E"
+        );
+        pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        for sock in [&mut conn_a, &mut conn_b] {
+            send(sock, b'X', b"");
+            assert_eq!(sock.read(&mut eof).unwrap(), 0);
+        }
+    }
+
+    // 4. Clean up fixture table outside transaction, close all connections & server,
+    //    and confirm PG service resource counts return to (0, 0, 0).
+    let mut cleanup_a = connect_pg(196610);
+    pg10_ok(&mut cleanup_a, "DROP TABLE public.wire_copy_in_probe", b'I');
+    send(&mut cleanup_a, b'X', b"");
+    assert_eq!(cleanup_a.read(&mut eof).unwrap(), 0);
+    drop(conn_mysql);
+    server.0.close();
+    assert_eq!(pg_service.resource_counts(), (0, 0, 0));
+    assert!(TcpStream::connect(pg_addr).is_err());
+    assert!(TcpStream::connect(mysql_addr).is_err());
+}
+
+#[test]
+fn pg_copy_04() {
+    use crate::pg_client_integration_test::{mysql_handshake, mysql_query};
+    use crate::pg_copy::{
+        CopyDirective, CopyEncoding, CopyTextDecoder, validate_copy_encoding,
+        validate_simple_copy_in_open,
+    };
+    use crate::pg_session::{PgEncodingResolution, resolve_pg_encoding};
+
+    struct CopyTestDriver;
+    impl crate::server::ServerDriver for CopyTestDriver {
+        fn name(&self) -> &str {
+            "tidb"
+        }
+    }
+    struct CopyTestDomain;
+    impl crate::server::Domain for CopyTestDomain {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            1
+        }
+    }
+
+    let error_field = |body: &[u8], tag: u8| -> Option<String> {
+        body.split(|byte| *byte == 0)
+            .find(|field| field.first() == Some(&tag))
+            .and_then(|field| std::str::from_utf8(&field[1..]).ok())
+            .map(str::to_owned)
+    };
+
+    // =========================================================================
+    // 1. Unit tests: encoding resolution, text DELIMITER/NULL option validation,
+    //    combination rules, and encoding-aware CopyTextDecoder boundaries.
+    // =========================================================================
+    {
+        for raw in ["UTF8", "UTF-8", "utf8", "utf-8", "UTF_8", "UNICODE", "unicode"] {
+            assert_eq!(
+                resolve_pg_encoding(raw),
+                PgEncodingResolution::Supported("UTF8"),
+                "encoding `{raw}` must normalize to supported UTF8"
+            );
+            assert_eq!(
+                validate_copy_encoding(raw, None),
+                Ok(CopyEncoding::Utf8),
+                "COPY encoding `{raw}` must resolve to CopyEncoding::Utf8"
+            );
+        }
+
+        for (raw, canonical) in [
+            ("SQL_ASCII", "SQL_ASCII"),
+            ("SQL-ASCII", "SQL_ASCII"),
+            ("LATIN1", "LATIN1"),
+            ("ISO-8859-1", "LATIN1"),
+            ("ISO_8859_1", "LATIN1"),
+            ("WIN1252", "WIN1252"),
+            ("WINDOWS-1252", "WIN1252"),
+            ("CP1252", "WIN1252"),
+            ("GBK", "GBK"),
+            ("GB18030", "GB18030"),
+            ("EUC_JP", "EUC_JP"),
+            ("EUC_KR", "EUC_KR"),
+            ("SJIS", "SJIS"),
+            ("BIG5", "BIG5"),
+            ("KOI8R", "KOI8R"),
+            ("KOI8U", "KOI8U"),
+        ] {
+            assert_eq!(
+                resolve_pg_encoding(raw),
+                PgEncodingResolution::Unsupported(canonical),
+                "valid PG18 encoding `{raw}` without shared codec must classify as Unsupported"
+            );
+            let err = validate_copy_encoding(raw, None).unwrap_err();
+            assert_eq!(
+                err.state, "0A000",
+                "unsupported COPY encoding `{raw}` must reject with 0A000"
+            );
+        }
+
+        for invalid in [
+            "",
+            "NO_SUCH_ENC",
+            "NoSuchEncoding",
+            "UTF16",
+            "UTF32",
+            "ASCII",
+            "UTF8!",
+            "---",
+        ] {
+            assert_eq!(
+                resolve_pg_encoding(invalid),
+                PgEncodingResolution::Invalid,
+                "unknown encoding `{invalid}` must classify as Invalid"
+            );
+            let err = validate_copy_encoding(invalid, None).unwrap_err();
+            assert_eq!(
+                err.state, "22023",
+                "invalid COPY encoding `{invalid}` must reject with 22023"
+            );
+        }
+
+        // Valid text DELIMITER / NULL / ENCODING combinations.
+        let valid_text_option_sqls = [
+            "COPY public.t FROM STDIN WITH (FORMAT text, DELIMITER '|', NULL 'NIL', ENCODING 'UTF8')",
+            "COPY public.t FROM STDIN (DELIMITER 'N', NULL 'empty', ENCODING 'UNICODE')",
+            "COPY public.t FROM STDIN WITH (DELIMITER E'\\x1f', NULL '∅', ENCODING 'utf-8')",
+            "COPY public.t FROM STDIN WITH (DELIMITER ' ', NULL '', HEADER false)",
+            "COPY public.t FROM STDIN WITH (DELIMITER '\"', NULL '\\-')",
+            "COPY public.t FROM STDIN WITH DELIMITER AS ';' NULL AS 'NA' ENCODING 'UTF-8'",
+            "COPY public.t FROM STDIN USING DELIMITERS '|' NULL 'NIL' ENCODING 'UTF8'",
+        ];
+        for sql in valid_text_option_sqls {
+            let directive = crate::pg_sql::parse_copy_directive(sql)
+                .unwrap_or_else(|err| panic!("valid COPY option SQL must parse: `{sql}`: {err:?}"))
+                .expect("COPY must return Some");
+            let stmt = validate_simple_copy_in_open(&directive)
+                .unwrap_or_else(|err| panic!("valid text COPY IN must open: `{sql}`: {err:?}"));
+            assert_eq!(
+                stmt.options.effective_encoding("UTF8"),
+                Ok(CopyEncoding::Utf8),
+                "effective encoding must be UTF8 for `{sql}`"
+            );
+        }
+
+        // Illegal text DELIMITER / NULL / ENCODING combinations rejected at parse/validation time.
+        let invalid_text_option_cases = [
+            (
+                "backslash_delim",
+                "COPY public.t FROM STDIN WITH (DELIMITER '\\', NULL 'x')",
+                "22023",
+            ),
+            (
+                "dot_delim",
+                "COPY public.t FROM STDIN WITH (DELIMITER '.', NULL 'x')",
+                "22023",
+            ),
+            (
+                "lowercase_a_delim",
+                "COPY public.t FROM STDIN WITH (DELIMITER 'a', NULL 'x')",
+                "22023",
+            ),
+            (
+                "lowercase_z_delim",
+                "COPY public.t FROM STDIN WITH (DELIMITER 'z', NULL 'x')",
+                "22023",
+            ),
+            (
+                "digit_0_delim",
+                "COPY public.t FROM STDIN WITH (DELIMITER '0', NULL 'x')",
+                "22023",
+            ),
+            (
+                "digit_9_delim",
+                "COPY public.t FROM STDIN WITH (DELIMITER '9', NULL 'x')",
+                "22023",
+            ),
+            (
+                "delim_in_custom_null",
+                "COPY public.t FROM STDIN WITH (DELIMITER '|', NULL 'a|b')",
+                "22023",
+            ),
+            (
+                "delim_in_default_null_N",
+                "COPY public.t FROM STDIN WITH (DELIMITER 'N')",
+                "22023",
+            ),
+            (
+                "delim_N_in_NULL",
+                "COPY public.t FROM STDIN WITH (DELIMITER 'N', NULL 'NULL')",
+                "22023",
+            ),
+            (
+                "default_tab_in_null",
+                "COPY public.t FROM STDIN WITH (NULL E'a\\tb')",
+                "22023",
+            ),
+            (
+                "delim_equals_null",
+                "COPY public.t FROM STDIN WITH (DELIMITER ',', NULL ',')",
+                "22023",
+            ),
+            (
+                "empty_delim",
+                "COPY public.t FROM STDIN WITH (DELIMITER '')",
+                "0A000",
+            ),
+            (
+                "multibyte_utf8_delim",
+                "COPY public.t FROM STDIN WITH (DELIMITER 'é')",
+                "0A000",
+            ),
+            (
+                "cr_delim",
+                "COPY public.t FROM STDIN WITH (DELIMITER E'\\r')",
+                "0A000",
+            ),
+            (
+                "lf_delim",
+                "COPY public.t FROM STDIN WITH (DELIMITER E'\\n')",
+                "0A000",
+            ),
+            (
+                "nul_delim",
+                "COPY public.t FROM STDIN WITH (DELIMITER E'\\x00')",
+                "22021",
+            ),
+            (
+                "lf_in_null",
+                "COPY public.t FROM STDIN WITH (NULL E'a\\nb')",
+                "0A000",
+            ),
+            (
+                "cr_in_null",
+                "COPY public.t FROM STDIN WITH (NULL E'a\\rb')",
+                "0A000",
+            ),
+            (
+                "nul_in_null",
+                "COPY public.t FROM STDIN WITH (NULL E'a\\x00b')",
+                "22021",
+            ),
+            (
+                "unsupported_sql_ascii",
+                "COPY public.t FROM STDIN WITH (ENCODING 'SQL_ASCII')",
+                "0A000",
+            ),
+            (
+                "unsupported_iso_8859_1",
+                "COPY public.t FROM STDIN WITH (ENCODING 'ISO-8859-1')",
+                "0A000",
+            ),
+            (
+                "unsupported_windows_1252",
+                "COPY public.t FROM STDIN WITH (ENCODING 'WINDOWS-1252')",
+                "0A000",
+            ),
+            (
+                "invalid_utf16",
+                "COPY public.t FROM STDIN WITH (ENCODING 'UTF16')",
+                "22023",
+            ),
+            (
+                "invalid_empty_encoding",
+                "COPY public.t FROM STDIN WITH (ENCODING '')",
+                "22023",
+            ),
+        ];
+        for (name, sql, expected_state) in invalid_text_option_cases {
+            let err = crate::pg_sql::parse_copy_directive(sql)
+                .expect_err(&format!("case `{name}` must fail validation: {sql}"));
+            assert_eq!(
+                err.state, expected_state,
+                "case `{name}` SQLSTATE mismatch (msg={})",
+                err.message
+            );
+            assert!(
+                err.pg_position(sql).is_some(),
+                "case `{name}` must preserve error position"
+            );
+        }
+
+        // Encoding-aware CopyTextDecoder: multibyte UTF-8 NULL split byte-by-byte +
+        // raw line UTF-8 check before extra-column / `\.` checks.
+        let mut mb_null = CopyTextDecoder::new(
+            b'|',
+            "∅".as_bytes().to_vec(),
+            vec!["id".into(), "v".into(), "n".into()],
+        )
+        .with_encoding(CopyEncoding::Utf8);
+        assert_eq!(mb_null.encoding(), CopyEncoding::Utf8);
+        let mb_payload = "1|∅|10\n2|\\∅|20\n".as_bytes();
+        let mut mb_rows = Vec::new();
+        for &byte in mb_payload {
+            mb_rows.extend(mb_null.feed(&[byte]).unwrap());
+        }
+        assert_eq!(mb_null.finish().unwrap(), None);
+        assert_eq!(
+            mb_rows,
+            vec![
+                vec![Some("1".into()), None, Some("10".into())],
+                vec![Some("2".into()), Some("∅".into()), Some("20".into())],
+            ]
+        );
+
+        let mut bad_extra = CopyTextDecoder::new(
+            b'\t',
+            b"\\N".to_vec(),
+            vec!["id".into(), "v".into(), "n".into()],
+        )
+        .with_encoding(CopyEncoding::Utf8);
+        assert_eq!(
+            bad_extra.feed(b"1\ta\t10\t\xFF\n").unwrap_err().state,
+            "22021",
+            "invalid UTF-8 in extra column must fail with 22021"
+        );
+
+        let mut bad_eof_line = CopyTextDecoder::new(
+            b'\t',
+            b"\\N".to_vec(),
+            vec!["id".into(), "v".into(), "n".into()],
+        )
+        .with_encoding(CopyEncoding::Utf8);
+        assert_eq!(
+            bad_eof_line.feed(b"\\.\xFF\n").unwrap_err().state,
+            "22021",
+            "invalid UTF-8 on \\. line must fail with 22021"
+        );
+
+        // Verify CopyDirective::Copy preserves explicit vs omitted ENCODING.
+        let omitted = crate::pg_sql::parse_copy_directive("COPY public.t FROM STDIN")
+            .unwrap()
+            .unwrap();
+        let CopyDirective::Copy(omitted_stmt) = omitted else {
+            panic!("expected CopyDirective::Copy");
+        };
+        assert!(omitted_stmt.options.encoding.is_none());
+        assert_eq!(
+            omitted_stmt.options.effective_encoding("UTF8"),
+            Ok(CopyEncoding::Utf8)
+        );
+        assert_eq!(
+            omitted_stmt
+                .options
+                .effective_encoding("LATIN1")
+                .unwrap_err()
+                .state,
+            "0A000"
+        );
+    }
+
+    // =========================================================================
+    // 2. Live dual PG (3.0 & 3.2) + MySQL server over shared storage & session.
+    // =========================================================================
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            postgres_port: Some(0),
+            status: crate::server::StatusConfig {
+                report_status: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(CopyTestDriver),
+    );
+    server
+        .set_connection_runtime(driver, Arc::new(CanonicalConnectionDomain::new(domain)))
+        .unwrap();
+    server.run(Arc::new(CopyTestDomain)).unwrap();
+
+    struct DualServerGuard(Arc<crate::server::Server>);
+    impl Drop for DualServerGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let server = DualServerGuard(server);
+    let pg_addr = server.0.postgres_listener_addr().unwrap();
+    let mysql_addr = server.0.listener_addr().unwrap();
+    let pg_service = server.0.postgres_service_for_test();
+
+    let connect_pg_with_encoding = |version: u32, client_encoding: &str| -> (TcpStream, Vec<(String, String)>) {
+        let mut sock = TcpStream::connect(pg_addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut startup = version.to_be_bytes().to_vec();
+        startup.extend_from_slice(
+            format!(
+                "user\0root\0database\0test\0client_encoding\0{client_encoding}\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0"
+            )
+            .as_bytes(),
+        );
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        assert_eq!(read(&mut sock).0, b'R');
+        let mut params = Vec::new();
+        loop {
+            let (tag, body) = read(&mut sock);
+            if tag == b'S' {
+                let mut parts = body.split(|b| *b == 0);
+                if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                    params.push((
+                        String::from_utf8_lossy(k).into_owned(),
+                        String::from_utf8_lossy(v).into_owned(),
+                    ));
+                }
+            } else if tag == b'Z' {
+                assert_eq!(body, b"I");
+                return (sock, params);
+            }
+        }
+    };
+
+    let connect_pg = |version: u32| -> TcpStream { connect_pg_with_encoding(version, "UTF8").0 };
+
+    let mut conn_mysql = TcpStream::connect(mysql_addr).unwrap();
+    conn_mysql
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    mysql_handshake(&mut conn_mysql);
+
+    let start_copy_in = |sock: &mut TcpStream, sql: &str, expected_cols: i16| {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let (tag, body) = read(sock);
+        assert_eq!(
+            tag,
+            b'G',
+            "expected CopyInResponse G for `{sql}`, got `{}` ({body:?})",
+            tag as char
+        );
+        let mut expected_g = vec![0u8];
+        expected_g.extend_from_slice(&expected_cols.to_be_bytes());
+        for _ in 0..expected_cols {
+            expected_g.extend_from_slice(&0i16.to_be_bytes());
+        }
+        assert_eq!(body, expected_g, "G payload mismatch for `{sql}`");
+    };
+
+    let read_until_ready = |sock: &mut TcpStream| -> Vec<(u8, Vec<u8>)> {
+        let mut msgs = Vec::new();
+        loop {
+            let msg = read(sock);
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                return msgs;
+            }
+        }
+    };
+
+    let ordered_pg_rows = |msgs: &[(u8, Vec<u8>)]| -> Vec<Vec<u8>> {
+        msgs.iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| m.1.clone())
+            .collect()
+    };
+
+    let reset_to_s0 = |sock: &mut TcpStream| {
+        pg10_ok(
+            sock,
+            "DELETE FROM public.wire_copy_in_probe WHERE id <> 90",
+            b'I',
+        );
+    };
+
+    let assert_s0_everywhere = |a: &mut TcpStream, b: &mut TcpStream, m: &mut TcpStream| {
+        let expected_pg = vec![text_row(&[Some("90"), Some("base"), Some("7")])];
+        let qa = pg10_ok(
+            a,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(ordered_pg_rows(&qa), expected_pg, "A must observe S0 only");
+        let qb = pg10_ok(
+            b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(ordered_pg_rows(&qb), expected_pg, "B must observe S0 only");
+        let qm = mysql_query(
+            m,
+            "SELECT id, v, n FROM test.wire_copy_in_probe ORDER BY id",
+        );
+        assert_eq!(
+            qm,
+            vec![vec![
+                Some(b"90".to_vec()),
+                Some(b"base".to_vec()),
+                Some(b"7".to_vec()),
+            ]],
+            "MySQL must observe S0 only"
+        );
+    };
+
+    let assert_client_encoding_utf8 = |sock: &mut TcpStream, label: &str| {
+        let show = pg10_ok(sock, "SHOW client_encoding", b'I');
+        assert_eq!(
+            ordered_pg_rows(&show),
+            vec![text_row(&[Some("UTF8")])],
+            "{label}: SHOW client_encoding must stay UTF8"
+        );
+        let cur = pg10_ok(sock, "SELECT current_setting('client_encoding')", b'I');
+        assert_eq!(
+            ordered_pg_rows(&cur),
+            vec![text_row(&[Some("UTF8")])],
+            "{label}: current_setting('client_encoding') must stay UTF8"
+        );
+    };
+
+    // Create roadmap baseline fixture table S0 outside transaction.
+    let mut setup_a = connect_pg(196610);
+    pg10_ok(
+        &mut setup_a,
+        "CREATE TABLE public.wire_copy_in_probe (id integer PRIMARY KEY, v text, n integer NOT NULL DEFAULT 7)",
+        b'I',
+    );
+    pg10_ok(
+        &mut setup_a,
+        "INSERT INTO public.wire_copy_in_probe VALUES (90, 'base', 7)",
+        b'I',
+    );
+    send(&mut setup_a, b'X', b"");
+    let mut eof = [0u8; 1];
+    assert_eq!(setup_a.read(&mut eof).unwrap(), 0);
+
+    // =========================================================================
+    // 3. Execute all text option & encoding scenarios on both PG 3.0 and 3.2.
+    // =========================================================================
+    for (proto_label, version) in [("proto_3_0", 196608u32), ("proto_3_2", 196610u32)] {
+        let mut conn_a = connect_pg(version);
+        let mut conn_b = connect_pg(version);
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // ---------------------------------------------------------------------
+        // 3a. Independent DELIMITER variants (modern, escape-string, space,
+        //     double-quote, legacy USING DELIMITERS / WITH DELIMITER AS).
+        // ---------------------------------------------------------------------
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text, DELIMITER '|')",
+            3,
+        );
+        send(
+            &mut conn_a,
+            b'd',
+            concat!(
+                "1|\\N|10\n",
+                "2||20\n",
+                "3|tab\there\\|pipe\\\\|30\n",
+                "4|é中😀|40\n",
+            )
+            .as_bytes(),
+        );
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 4\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3a_pipe"
+        );
+
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (DELIMITER E'\\x1f')",
+            3,
+        );
+        send(
+            &mut conn_a,
+            b'd',
+            b"5\x1funit\\\x1fsep\\x1fend\x1f50\n6\x1f\\N\x1f60\n",
+        );
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3a_unit_sep"
+        );
+
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (DELIMITER ' ')",
+            3,
+        );
+        send(&mut conn_a, b'd', b"7 hello\\ world 70\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3a_space"
+        );
+
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (DELIMITER '\"')",
+            3,
+        );
+        send(&mut conn_a, b'd', b"8\"say\\\"hi\"80\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3a_quote_as_text_delim"
+        );
+
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN USING DELIMITERS ';'",
+            3,
+        );
+        send(&mut conn_a, b'd', b"9;legacy\\;semi;85\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3a_legacy_using_delimiters"
+        );
+
+        let expected_3a = vec![
+            text_row(&[Some("1"), None, Some("10")]),
+            text_row(&[Some("2"), Some(""), Some("20")]),
+            text_row(&[Some("3"), Some("tab\there|pipe\\"), Some("30")]),
+            text_row(&[Some("4"), Some("é中😀"), Some("40")]),
+            text_row(&[Some("5"), Some("unit\x1fsep\x1fend"), Some("50")]),
+            text_row(&[Some("6"), None, Some("60")]),
+            text_row(&[Some("7"), Some("hello world"), Some("70")]),
+            text_row(&[Some("8"), Some("say\"hi"), Some("80")]),
+            text_row(&[Some("9"), Some("legacy;semi"), Some("85")]),
+            text_row(&[Some("90"), Some("base"), Some("7")]),
+        ];
+        let qa_3a = pg10_ok(
+            &mut conn_a,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        let desc_3a = pg10_description(&qa_3a[0].1);
+        assert_eq!(
+            desc_3a
+                .iter()
+                .map(|(name, oid, _, _, _, _)| (name.as_str(), *oid))
+                .collect::<Vec<_>>(),
+            vec![("id", 23), ("v", 25), ("n", 23)],
+            "{proto_label}/3a: OIDs mismatch"
+        );
+        assert_eq!(ordered_pg_rows(&qa_3a), expected_3a, "{proto_label}/3a: A mismatch");
+        let qb_3a = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(ordered_pg_rows(&qb_3a), expected_3a, "{proto_label}/3a: B mismatch");
+        reset_to_s0(&mut conn_a);
+
+        // ---------------------------------------------------------------------
+        // 3b. Independent NULL variants (custom token, empty string, multi-byte
+        //     UTF-8 NULL split byte-by-byte, backslash-containing NULL, plus
+        //     NOT NULL violation rollback).
+        // ---------------------------------------------------------------------
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (NULL 'NIL')",
+            3,
+        );
+        send(
+            &mut conn_a,
+            b'd',
+            b"11\tNIL\t1\n12\t\\NIL\t2\n13\tnil\t3\n14\t\\N\t4\n15\t\t5\n",
+        );
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 5\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3b_null_nil"
+        );
+
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (NULL '')",
+            3,
+        );
+        send(
+            &mut conn_a,
+            b'd',
+            b"16\t\t6\n17\t\\N\t7\n18\t\\\\N\t8\n19\t \t9\n",
+        );
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 4\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3b_null_empty"
+        );
+
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (NULL '空')",
+            3,
+        );
+        for &byte in "20\t空\t10\n21\t\\空\t11\n".as_bytes() {
+            send(&mut conn_a, b'd', &[byte]);
+        }
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3b_null_utf8_split"
+        );
+
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (NULL '\\-')",
+            3,
+        );
+        send(&mut conn_a, b'd', b"22\t\\-\t12\n23\t\\\\-\t13\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3b_null_backslash"
+        );
+
+        let expected_3b = vec![
+            text_row(&[Some("11"), None, Some("1")]),
+            text_row(&[Some("12"), Some("NIL"), Some("2")]),
+            text_row(&[Some("13"), Some("nil"), Some("3")]),
+            text_row(&[Some("14"), Some("N"), Some("4")]),
+            text_row(&[Some("15"), Some(""), Some("5")]),
+            text_row(&[Some("16"), None, Some("6")]),
+            text_row(&[Some("17"), Some("N"), Some("7")]),
+            text_row(&[Some("18"), Some("\\N"), Some("8")]),
+            text_row(&[Some("19"), Some(" "), Some("9")]),
+            text_row(&[Some("20"), None, Some("10")]),
+            text_row(&[Some("21"), Some("空"), Some("11")]),
+            text_row(&[Some("22"), None, Some("12")]),
+            text_row(&[Some("23"), Some("\\-"), Some("13")]),
+            text_row(&[Some("90"), Some("base"), Some("7")]),
+        ];
+        let qb_3b = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(ordered_pg_rows(&qb_3b), expected_3b, "{proto_label}/3b: B mismatch");
+        reset_to_s0(&mut conn_a);
+
+        // Custom NULL token in NOT NULL column `n` must fail with 23502 and roll back earlier row.
+        for (case_name, sql, payload) in [
+            (
+                "custom_nil_not_null",
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (NULL 'NIL')",
+                &b"24\tgood_prefix\t1\n25\tbad_null\tNIL\n"[..],
+            ),
+            (
+                "empty_null_not_null",
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (DELIMITER '|', NULL '')",
+                &b"24|good_prefix|1\n25|bad_null|\n"[..],
+            ),
+        ] {
+            start_copy_in(&mut conn_a, sql, 3);
+            send(&mut conn_a, b'd', payload);
+            send(&mut conn_a, b'c', b"");
+            let msgs = read_until_ready(&mut conn_a);
+            assert_eq!(
+                msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/3b/{case_name}: expected [E, Z]"
+            );
+            assert_eq!(error_state(&msgs[0].1), Some("23502"));
+            assert_eq!(msgs[1].1, b"I");
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+        }
+
+        // ---------------------------------------------------------------------
+        // 3c. DELIMITER + NULL + ENCODING combinations (modern & legacy,
+        //     UTF8 / UTF-8 / UNICODE aliases, HEADER false, session unchanged).
+        // ---------------------------------------------------------------------
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text, DELIMITER '|', NULL 'NULL', ENCODING 'UTF8')",
+            3,
+        );
+        send(
+            &mut conn_a,
+            b'd',
+            "31|NULL|1\n32|\\NULL|2\n33|é中😀\\|ok|3\n".as_bytes(),
+        );
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 3\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3c_modern_utf8"
+        );
+
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN (DELIMITER ',', NULL '', ENCODING 'UTF-8')",
+            3,
+        );
+        send(&mut conn_a, b'd', "34,,4\n35,a\\,b,5\n".as_bytes());
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3c_no_with_utf_8"
+        );
+
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text, DELIMITER 'N', NULL 'empty', ENCODING 'UNICODE', HEADER false)",
+            3,
+        );
+        send(&mut conn_a, b'd', "36NemptyN6\n37N\\x4e_okN7\n".as_bytes());
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3c_unicode_alias_upper_N"
+        );
+
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH DELIMITER AS ';' NULL AS 'NA' ENCODING 'utf-8'",
+            3,
+        );
+        send(&mut conn_a, b'd', "38;NA;8\n39;legacy\\;utf8_é;9\n".as_bytes());
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/3c_legacy_combo"
+        );
+
+        let expected_3c: &[(&str, Option<&str>, &str)] = &[
+            ("31", None, "1"),
+            ("32", Some("NULL"), "2"),
+            ("33", Some("é中😀|ok"), "3"),
+            ("34", None, "4"),
+            ("35", Some("a,b"), "5"),
+            ("36", None, "6"),
+            ("37", Some("N_ok"), "7"),
+            ("38", None, "8"),
+            ("39", Some("legacy;utf8_é"), "9"),
+            ("90", Some("base"), "7"),
+        ];
+        let expected_3c_pg: Vec<Vec<u8>> = expected_3c
+            .iter()
+            .map(|(id, v, n)| text_row(&[Some(id), *v, Some(n)]))
+            .collect();
+        let expected_3c_mysql: Vec<Vec<Option<Vec<u8>>>> = expected_3c
+            .iter()
+            .map(|(id, v, n)| {
+                vec![
+                    Some(id.as_bytes().to_vec()),
+                    v.map(|s| s.as_bytes().to_vec()),
+                    Some(n.as_bytes().to_vec()),
+                ]
+            })
+            .collect();
+        let qb_3c = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(ordered_pg_rows(&qb_3c), expected_3c_pg, "{proto_label}/3c: B mismatch");
+        assert_eq!(
+            mysql_query(
+                &mut conn_mysql,
+                "SELECT id, v, n FROM test.wire_copy_in_probe ORDER BY id",
+            ),
+            expected_3c_mysql,
+            "{proto_label}/3c: MySQL mismatch"
+        );
+        assert_client_encoding_utf8(&mut conn_a, &format!("{proto_label}/3c_after"));
+        reset_to_s0(&mut conn_a);
+
+        // ---------------------------------------------------------------------
+        // 3d. client_encoding interaction: startup UTF-8 / UNICODE, runtime
+        //     SET / RESET, and failed SET leaving client_encoding intact.
+        // ---------------------------------------------------------------------
+        for startup_enc in ["UTF-8", "UNICODE"] {
+            let (mut conn_enc, params) = connect_pg_with_encoding(version, startup_enc);
+            assert!(
+                params
+                    .iter()
+                    .any(|(k, v)| k == "client_encoding" && v == "UTF8"),
+                "{proto_label}/3d/{startup_enc}: initial ParameterStatus must normalize to UTF8"
+            );
+            assert_client_encoding_utf8(&mut conn_enc, &format!("{proto_label}/3d/{startup_enc}"));
+            start_copy_in(
+                &mut conn_enc,
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (DELIMITER '|', NULL 'NIL')",
+                3,
+            );
+            send(&mut conn_enc, b'd', "41|é中😀|1\n42|NIL|2\n".as_bytes());
+            send(&mut conn_enc, b'c', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_enc),
+                vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())],
+                "{proto_label}/3d/{startup_enc}: COPY using session client_encoding must succeed"
+            );
+            let qb_enc = pg10_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            );
+            assert_eq!(
+                ordered_pg_rows(&qb_enc),
+                vec![
+                    text_row(&[Some("41"), Some("é中😀"), Some("1")]),
+                    text_row(&[Some("42"), None, Some("2")]),
+                    text_row(&[Some("90"), Some("base"), Some("7")]),
+                ]
+            );
+            reset_to_s0(&mut conn_enc);
+            send(&mut conn_enc, b'X', b"");
+            assert_eq!(conn_enc.read(&mut eof).unwrap(), 0);
+        }
+
+        // Runtime SET/RESET client_encoding + rejected SET client_encoding.
+        pg10_ok(&mut conn_a, "SET client_encoding = 'UTF-8'", b'I');
+        pg10_ok(&mut conn_a, "SET client_encoding = 'UNICODE'", b'I');
+        pg10_ok(&mut conn_a, "RESET client_encoding", b'I');
+        assert_client_encoding_utf8(&mut conn_a, &format!("{proto_label}/3d_runtime_set"));
+
+        for (set_sql, expected_state) in [
+            ("SET client_encoding = 'LATIN1'", "0A000"),
+            ("SET client_encoding = 'SQL_ASCII'", "0A000"),
+            ("SET client_encoding = 'ISO-8859-1'", "0A000"),
+            ("SET client_encoding = 'NoSuchEncoding'", "22023"),
+        ] {
+            let err_msgs = simple_query(&mut conn_a, set_sql);
+            assert_eq!(
+                err_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/3d/{set_sql}"
+            );
+            assert_eq!(error_state(&err_msgs[0].1), Some(expected_state));
+            assert_eq!(err_msgs[1].1, b"I");
+        }
+        assert_client_encoding_utf8(&mut conn_a, &format!("{proto_label}/3d_after_bad_set"));
+
+        // Startup unsupported/invalid client_encoding rejected with FATAL + EOF.
+        for (bad_enc, expected_state) in [
+            ("SQL_ASCII", "0A000"),
+            ("LATIN1", "0A000"),
+            ("ISO-8859-1", "0A000"),
+            ("WIN1252", "0A000"),
+            ("NoSuchEncoding", "22023"),
+        ] {
+            let mut sock = TcpStream::connect(pg_addr).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut startup = version.to_be_bytes().to_vec();
+            startup.extend_from_slice(
+                format!("user\0root\0database\0test\0client_encoding\0{bad_enc}\0\0").as_bytes(),
+            );
+            sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+                .unwrap();
+            sock.write_all(&startup).unwrap();
+            let (tag, body) = read(&mut sock);
+            assert_eq!(
+                tag, b'E',
+                "{proto_label}/3d_startup/{bad_enc}: expected FATAL ErrorResponse"
+            );
+            assert_eq!(error_field(&body, b'S').as_deref(), Some("FATAL"));
+            assert_eq!(error_state(&body), Some(expected_state));
+            assert_eq!(sock.read(&mut eof).unwrap(), 0);
+        }
+
+        // ---------------------------------------------------------------------
+        // 3e. Pre-G rejection of unsupported/invalid ENCODING and illegal text
+        //     DELIMITER/NULL options (both idle I and inside explicit BEGIN).
+        // ---------------------------------------------------------------------
+        let pre_g_reject_cases = [
+            (
+                "enc_sql_ascii",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (ENCODING 'SQL_ASCII')",
+                "0A000",
+            ),
+            (
+                "enc_latin1",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (ENCODING 'LATIN1')",
+                "0A000",
+            ),
+            (
+                "enc_iso_8859_1",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (ENCODING 'ISO-8859-1')",
+                "0A000",
+            ),
+            (
+                "enc_win1252",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (ENCODING 'WIN1252')",
+                "0A000",
+            ),
+            (
+                "enc_windows_1252",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (ENCODING 'WINDOWS-1252')",
+                "0A000",
+            ),
+            (
+                "enc_gbk",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (ENCODING 'GBK')",
+                "0A000",
+            ),
+            (
+                "enc_gb18030",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (ENCODING 'GB18030')",
+                "0A000",
+            ),
+            (
+                "enc_euc_jp",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (ENCODING 'EUC_JP')",
+                "0A000",
+            ),
+            (
+                "enc_sjis",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (ENCODING 'SJIS')",
+                "0A000",
+            ),
+            (
+                "enc_koi8r",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (ENCODING 'KOI8R')",
+                "0A000",
+            ),
+            (
+                "enc_unknown",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (ENCODING 'NO_SUCH_ENC')",
+                "22023",
+            ),
+            (
+                "enc_empty",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (ENCODING '')",
+                "22023",
+            ),
+            (
+                "enc_utf16",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (ENCODING 'UTF16')",
+                "22023",
+            ),
+            (
+                "delim_backslash",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (DELIMITER '\\', NULL 'x')",
+                "22023",
+            ),
+            (
+                "delim_dot",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (DELIMITER '.', NULL 'x')",
+                "22023",
+            ),
+            (
+                "delim_lower_a",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (DELIMITER 'a', NULL 'x')",
+                "22023",
+            ),
+            (
+                "delim_digit_5",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (DELIMITER '5', NULL 'x')",
+                "22023",
+            ),
+            (
+                "delim_in_null",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (DELIMITER '|', NULL 'a|b')",
+                "22023",
+            ),
+            (
+                "delim_N_default_null",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (DELIMITER 'N')",
+                "22023",
+            ),
+            (
+                "default_tab_in_null",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (NULL E'a\\tb')",
+                "22023",
+            ),
+            (
+                "delim_multibyte",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (DELIMITER 'ab')",
+                "0A000",
+            ),
+            (
+                "delim_newline",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (DELIMITER E'\\n')",
+                "0A000",
+            ),
+            (
+                "null_newline",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (NULL E'a\\nb')",
+                "0A000",
+            ),
+        ];
+        for (case_name, bad_sql, expected_state) in pre_g_reject_cases {
+            let msgs = simple_query(&mut conn_a, bad_sql);
+            assert_eq!(
+                msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/3e/{case_name}: must reject before G without emitting G"
+            );
+            assert_eq!(
+                error_state(&msgs[0].1),
+                Some(expected_state),
+                "{proto_label}/3e/{case_name}: SQLSTATE mismatch, body={:?}",
+                String::from_utf8_lossy(&msgs[0].1)
+            );
+            assert!(
+                error_field(&msgs[0].1, b'P').is_some(),
+                "{proto_label}/3e/{case_name}: missing ErrorResponse position P"
+            );
+            assert_eq!(msgs[1].1, b"I");
+        }
+        assert_client_encoding_utf8(&mut conn_a, &format!("{proto_label}/3e_after"));
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // Pre-G rejection inside explicit BEGIN must transition T -> E (no G),
+        // preserve S0, and recover cleanly after ROLLBACK.
+        for (case_name, bad_sql, expected_state) in [
+            (
+                "tx_unsupported_latin1",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (ENCODING 'LATIN1')",
+                "0A000",
+            ),
+            (
+                "tx_delim_in_null",
+                "COPY public.wire_copy_in_probe FROM STDIN WITH (DELIMITER '|', NULL 'a|b')",
+                "22023",
+            ),
+        ] {
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            let msgs = simple_query(&mut conn_a, bad_sql);
+            assert_eq!(
+                msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/3e/{case_name}: must not emit G inside BEGIN"
+            );
+            assert_eq!(error_state(&msgs[0].1), Some(expected_state));
+            assert_eq!(msgs[1].1, b"E");
+            pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+        }
+
+        // ---------------------------------------------------------------------
+        // 3f. Post-G encoding errors (raw Latin-1 0xE9 byte on UTF8 stream,
+        //     invalid UTF-8 in extra column, escaped \xFF, raw NUL) with
+        //     pipelined trailing frames must roll back completely and recover.
+        // ---------------------------------------------------------------------
+        let post_g_encoding_errors: &[(&str, &str, &[&[u8]])] = &[
+            (
+                "raw_latin1_e9_on_utf8",
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (DELIMITER '|', NULL 'NIL', ENCODING 'UTF8')",
+                &[b"51|good_prefix|1\n", b"52|caf\xE9|2\n"],
+            ),
+            (
+                "invalid_utf8_in_extra_col",
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (DELIMITER '|', ENCODING 'UTF-8')",
+                &[b"51|good_prefix|1\n", b"52|ok|2|\xFF\n"],
+            ),
+            (
+                "escaped_invalid_utf8_with_unicode_alias",
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (DELIMITER ';', NULL '', ENCODING 'UNICODE')",
+                &[b"51;good_prefix;1\n", b"52;\\xFF;2\n"],
+            ),
+            (
+                "raw_nul_with_custom_opts",
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (DELIMITER ',', NULL 'NULL', ENCODING 'UTF8')",
+                &[b"51,good_prefix,1\n", b"52,a\0b,2\n"],
+            ),
+        ];
+        for (case_name, sql, chunks) in post_g_encoding_errors {
+            start_copy_in(&mut conn_a, sql, 3);
+            for chunk in *chunks {
+                send(&mut conn_a, b'd', chunk);
+            }
+            // Pipelined Flush + trailing CopyData + CopyDone sent before client reads ErrorResponse.
+            send(&mut conn_a, b'H', b"");
+            send(&mut conn_a, b'd', b"59|in_flight_tail|9\n");
+            send(&mut conn_a, b'c', b"");
+            let msgs = read_until_ready(&mut conn_a);
+            assert_eq!(
+                msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/3f/{case_name}: expected [E, Z] without C"
+            );
+            assert_eq!(error_state(&msgs[0].1), Some("22021"));
+            assert_eq!(msgs[1].1, b"I");
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+            let health = pg10_ok(&mut conn_a, "SELECT 1", b'I');
+            assert_eq!(ordered_pg_rows(&health), vec![text_row(&[Some("1")])]);
+        }
+
+        // Verify a fresh valid COPY succeeds immediately after all rejections.
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (DELIMITER '|', NULL 'NIL', ENCODING 'UTF8')",
+            3,
+        );
+        send(&mut conn_a, b'd', "60|recovered_é|6\n".as_bytes());
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        let qb_after = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            ordered_pg_rows(&qb_after),
+            vec![
+                text_row(&[Some("60"), Some("recovered_é"), Some("6")]),
+                text_row(&[Some("90"), Some("base"), Some("7")]),
+            ]
+        );
+        reset_to_s0(&mut conn_a);
+
+        for sock in [&mut conn_a, &mut conn_b] {
+            send(sock, b'X', b"");
+            assert_eq!(sock.read(&mut eof).unwrap(), 0);
+        }
+    }
+
+    // =========================================================================
+    // 4. Cleanup fixture outside transaction & verify resource counts reset.
+    // =========================================================================
+    let mut cleanup_a = connect_pg(196610);
+    pg10_ok(&mut cleanup_a, "DROP TABLE public.wire_copy_in_probe", b'I');
+    send(&mut cleanup_a, b'X', b"");
+    assert_eq!(cleanup_a.read(&mut eof).unwrap(), 0);
+    drop(conn_mysql);
+    server.0.close();
+    assert_eq!(pg_service.resource_counts(), (0, 0, 0));
+    assert!(TcpStream::connect(pg_addr).is_err());
+    assert!(TcpStream::connect(mysql_addr).is_err());
+}
+
+#[test]
+fn pg_copy_07() {
+    use crate::pg_copy::encode_copy_in_response;
+    use crate::pg_tls_test::{
+        CertificateDirectory, ObservedConnectionDomain, ObservedDriver, client_config,
+        listener_config, start_server_with_runtime, tls_connect,
+    };
+    use astersql_parser_ast::SqlDialect;
+    use astersql_session::runtime::{
+        ConcreteSession, CreateAnalyzeSession, PgDatabaseCommand, PgSchemaCommand,
+    };
+    use aws_lc_rs::{digest, hmac, pbkdf2};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::time::Instant;
+
+    fn io_read(socket: &mut impl Read) -> (u8, Vec<u8>) {
+        let mut header = [0u8; 5];
+        socket.read_exact(&mut header).unwrap();
+        let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        assert!((4..1 << 20).contains(&length), "invalid frame length {length}");
+        let mut body = vec![0u8; length - 4];
+        socket.read_exact(&mut body).unwrap();
+        (header[0], body)
+    }
+
+    fn io_send(socket: &mut impl Write, tag: u8, body: &[u8]) {
+        socket.write_all(&[tag]).unwrap();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(body).unwrap();
+        socket.flush().unwrap();
+    }
+
+    fn io_until_ready(socket: &mut impl Read) -> Vec<(u8, Vec<u8>)> {
+        let mut msgs = Vec::new();
+        loop {
+            let msg = io_read(socket);
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                return msgs;
+            }
+        }
+    }
+
+    fn io_query(socket: &mut (impl Read + Write), sql: &str) -> Vec<(u8, Vec<u8>)> {
+        io_send(socket, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        io_until_ready(socket)
+    }
+
+    #[track_caller]
+    fn io_ok(socket: &mut (impl Read + Write), sql: &str, expected_tx: u8) -> Vec<(u8, Vec<u8>)> {
+        let msgs = io_query(socket, sql);
+        assert!(
+            !msgs.iter().any(|m| m.0 == b'E'),
+            "expected OK for `{sql}`, got {msgs:?}"
+        );
+        assert_eq!(
+            msgs.last(),
+            Some(&(b'Z', vec![expected_tx])),
+            "tx status mismatch for `{sql}`: {msgs:?}"
+        );
+        msgs
+    }
+
+    #[track_caller]
+    fn assert_copy_rejected_pre_g(
+        socket: &mut (impl Read + Write),
+        sql: &str,
+        expected_state: &str,
+        expected_tx: u8,
+        label: &str,
+    ) {
+        let msgs = io_query(socket, sql);
+        assert!(
+            !msgs.iter().any(|m| m.0 == b'G' || m.0 == b'C'),
+            "{label}: COPY must be rejected before G without emitting G/C for `{sql}`: {msgs:?}"
+        );
+        assert_eq!(
+            msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{label}: expected [E, Z] for `{sql}`: {msgs:?}"
+        );
+        assert_eq!(
+            error_state(&msgs[0].1),
+            Some(expected_state),
+            "{label}: SQLSTATE mismatch for `{sql}`, body={:?}",
+            String::from_utf8_lossy(&msgs[0].1)
+        );
+        assert_eq!(
+            msgs[1].1,
+            vec![expected_tx],
+            "{label}: tx status mismatch for `{sql}`"
+        );
+    }
+
+    #[track_caller]
+    fn run_simple_copy_in_ok(
+        socket: &mut (impl Read + Write),
+        sql: &str,
+        expected_cols: usize,
+        payload: &[u8],
+        expected_count: u64,
+        expected_tx: u8,
+        label: &str,
+    ) {
+        io_send(socket, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let first = io_read(socket);
+        assert_eq!(
+            first.0,
+            b'G',
+            "{label}: expected CopyInResponse G for `{sql}`, got tag={:?} body={:?}",
+            first.0 as char,
+            String::from_utf8_lossy(&first.1)
+        );
+        assert_eq!(
+            first.1,
+            encode_copy_in_response(expected_cols, false).unwrap(),
+            "{label}: CopyInResponse body mismatch for `{sql}`"
+        );
+        io_send(socket, b'd', payload);
+        io_send(socket, b'c', b"");
+        let tail = io_until_ready(socket);
+        assert_eq!(
+            tail,
+            vec![
+                (b'C', format!("COPY {expected_count}\0").into_bytes()),
+                (b'Z', vec![expected_tx]),
+            ],
+            "{label}: COPY completion mismatch for `{sql}`"
+        );
+    }
+
+    fn ext_prepare_bind_describe(
+        socket: &mut (impl Read + Write),
+        stmt: &str,
+        portal: &str,
+        sql: &str,
+        label: &str,
+    ) {
+        let mut p_body = [stmt.as_bytes(), b"\0", sql.as_bytes(), b"\0"].concat();
+        p_body.extend_from_slice(&0i16.to_be_bytes());
+        io_send(socket, b'P', &p_body);
+        let mut b_body = [portal.as_bytes(), b"\0", stmt.as_bytes(), b"\0"].concat();
+        b_body.extend_from_slice(&0i16.to_be_bytes());
+        b_body.extend_from_slice(&0i16.to_be_bytes());
+        b_body.extend_from_slice(&0i16.to_be_bytes());
+        io_send(socket, b'B', &b_body);
+        io_send(socket, b'D', &[b"P".as_slice(), portal.as_bytes(), b"\0"].concat());
+        io_send(socket, b'H', b"");
+        assert_eq!(io_read(socket), (b'1', Vec::new()), "{label}: ParseComplete");
+        assert_eq!(io_read(socket), (b'2', Vec::new()), "{label}: BindComplete");
+        assert_eq!(io_read(socket), (b'n', Vec::new()), "{label}: NoData");
+    }
+
+    fn ext_bind_and_execute(
+        socket: &mut (impl Read + Write),
+        stmt: &str,
+        portal: &str,
+        label: &str,
+    ) {
+        let mut b_body = [portal.as_bytes(), b"\0", stmt.as_bytes(), b"\0"].concat();
+        b_body.extend_from_slice(&0i16.to_be_bytes());
+        b_body.extend_from_slice(&0i16.to_be_bytes());
+        b_body.extend_from_slice(&0i16.to_be_bytes());
+        io_send(socket, b'B', &b_body);
+        io_send(socket, b'H', b"");
+        assert_eq!(io_read(socket), (b'2', Vec::new()), "{label}: BindComplete");
+        let mut e_body = [portal.as_bytes(), b"\0"].concat();
+        e_body.extend_from_slice(&0u32.to_be_bytes());
+        io_send(socket, b'E', &e_body);
+        io_send(socket, b'H', b"");
+    }
+
+    fn ext_close(socket: &mut (impl Read + Write), kind: u8, name: &str) {
+        let mut body = vec![kind];
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        io_send(socket, b'C', &body);
+        io_send(socket, b'S', b"");
+        let msgs = io_until_ready(socket);
+        assert_eq!(msgs[0], (b'3', Vec::new()));
+    }
+
+    // =========================================================================
+    // Part 1: Real non-root roles, real object resolution (schemas, search_path,
+    //         quoted/case-sensitive names, 3-part names, temp tables, non-table
+    //         objects), and real PG schema/table/column/role ACL gates across
+    //         protocol 3.0 & 3.2 and Simple (Q) & Extended (P/B/D/E/S) paths.
+    // =========================================================================
+    {
+        let (domain, native) = CreateAnalyzeSession().unwrap();
+        native.execute("CREATE DATABASE pg_copy_07_db").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service = PgService::start(
+            listener,
+            Arc::new(ConcreteSessionDriver::new_for_test(
+                domain.clone(),
+                BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+            )),
+            Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+            false,
+        )
+        .unwrap();
+
+        struct ServiceGuard<'a> {
+            service: &'a PgService,
+            native: &'a ConcreteSession,
+        }
+        impl Drop for ServiceGuard<'_> {
+            fn drop(&mut self) {
+                self.service.close();
+                let _ = self.native.execute("DROP DATABASE IF EXISTS pg_copy_07_db");
+                for role in [
+                    "copy07_owner",
+                    "copy07_tbl_writer",
+                    "copy07_col_writer",
+                    "copy07_reader",
+                    "copy07_group",
+                    "copy07_member",
+                ] {
+                    let _ = self
+                        .native
+                        .execute(&format!("DROP USER IF EXISTS '{role}'@'%'"));
+                }
+            }
+        }
+        let _guard = ServiceGuard {
+            service: &service,
+            native: &native,
+        };
+
+        let connect_as = |version: u32, user: &str| -> TcpStream {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut body = version.to_be_bytes().to_vec();
+            body.extend_from_slice(
+                format!("user\0{user}\0database\0pg_copy_07_db\0\0").as_bytes(),
+            );
+            s.write_all(&((body.len() + 4) as u32).to_be_bytes())
+                .unwrap();
+            s.write_all(&body).unwrap();
+            let msgs = io_until_ready(&mut s);
+            assert!(
+                !msgs.iter().any(|m| m.0 == b'E'),
+                "startup for user `{user}` (version {version}) failed: {msgs:?}"
+            );
+            assert_eq!(msgs.last(), Some(&(b'Z', b"I".to_vec())));
+            s
+        };
+
+        // Setup roles & schemas as bootstrap admin, then create all test objects
+        // as real non-root role `copy07_owner`.
+        let mut admin = connect_as(196610, "root");
+        for sql in [
+            "CREATE ROLE copy07_owner LOGIN",
+            "CREATE ROLE copy07_tbl_writer LOGIN",
+            "CREATE ROLE copy07_col_writer LOGIN",
+            "CREATE ROLE copy07_reader LOGIN",
+            "CREATE ROLE copy07_group NOLOGIN",
+            "CREATE ROLE copy07_member LOGIN",
+            "GRANT USAGE, CREATE ON SCHEMA public TO copy07_owner",
+            "CREATE SCHEMA copy07_ns AUTHORIZATION copy07_owner",
+            "CREATE SCHEMA \"Copy07MixedNs\" AUTHORIZATION copy07_owner",
+            "GRANT copy07_group TO copy07_member WITH INHERIT FALSE, SET TRUE",
+        ] {
+            io_ok(&mut admin, sql, b'I');
+        }
+
+        let mut owner_setup = connect_as(196610, "copy07_owner");
+        for sql in [
+            "CREATE TABLE copy07_ns.t_main (id integer PRIMARY KEY, v text, secret text DEFAULT 'hidden')",
+            "INSERT INTO copy07_ns.t_main VALUES (1, 'seed', 's0')",
+            "CREATE TABLE \"Copy07MixedNs\".\"MixedTbl\" (\"MixedId\" integer PRIMARY KEY, \"MixedVal\" text)",
+            "INSERT INTO \"Copy07MixedNs\".\"MixedTbl\" VALUES (10, 'm0')",
+            "CREATE VIEW copy07_ns.t_view AS SELECT id, v FROM copy07_ns.t_main",
+            "CREATE SEQUENCE copy07_ns.t_seq",
+            "CREATE INDEX copy07_ns_t_main_id_idx ON copy07_ns.t_main (id)",
+            "CREATE TABLE copy07_ns.t_array (id integer, arr integer[])",
+            "CREATE TABLE public.t_shadow (id integer PRIMARY KEY, src text)",
+            "CREATE TABLE copy07_ns.t_shadow (id integer PRIMARY KEY, src text)",
+        ] {
+            io_ok(&mut owner_setup, sql, b'I');
+        }
+        io_send(&mut owner_setup, b'X', b"");
+        let mut eof = [0u8; 1];
+        assert_eq!(owner_setup.read(&mut eof).unwrap(), 0);
+
+        let verify_main_rows = |conn: &mut TcpStream, expected: &[&[Option<&str>]], label: &str| {
+            let msgs = io_ok(
+                conn,
+                "SELECT id, v, secret FROM copy07_ns.t_main ORDER BY id",
+                b'I',
+            );
+            let actual = pg10_rows(&msgs);
+            let want = expected.iter().map(|r| text_row(r)).collect::<Vec<_>>();
+            assert_eq!(actual, want, "{label}: t_main rows mismatch");
+        };
+
+        for (proto_label, version, base_id) in [("v3.0", 196608u32, 100i32), ("v3.2", 196610u32, 200i32)] {
+            let mut owner = connect_as(version, "copy07_owner");
+            let mut observer = connect_as(version, "copy07_owner");
+            let mut tbl_writer = connect_as(version, "copy07_tbl_writer");
+            let mut col_writer = connect_as(version, "copy07_col_writer");
+            let mut reader = connect_as(version, "copy07_reader");
+            let mut member = connect_as(version, "copy07_member");
+
+            // Reset table & grants cleanly for this protocol round.
+            io_ok(&mut owner, "DELETE FROM copy07_ns.t_main WHERE id <> 1", b'I');
+            io_ok(&mut owner, "DELETE FROM \"Copy07MixedNs\".\"MixedTbl\" WHERE \"MixedId\" <> 10", b'I');
+            io_ok(&mut owner, "DELETE FROM public.t_shadow", b'I');
+            io_ok(&mut owner, "DELETE FROM copy07_ns.t_shadow", b'I');
+            for revoke_sql in [
+                "REVOKE ALL ON TABLE copy07_ns.t_main FROM copy07_tbl_writer",
+                "REVOKE ALL ON TABLE copy07_ns.t_main FROM copy07_col_writer",
+                "REVOKE ALL ON TABLE copy07_ns.t_main FROM copy07_reader",
+                "REVOKE ALL ON TABLE copy07_ns.t_main FROM copy07_group",
+                "REVOKE USAGE ON SCHEMA copy07_ns FROM copy07_tbl_writer",
+                "REVOKE USAGE ON SCHEMA copy07_ns FROM copy07_col_writer",
+                "REVOKE USAGE ON SCHEMA copy07_ns FROM copy07_reader",
+                "REVOKE USAGE ON SCHEMA copy07_ns FROM copy07_group",
+                "REVOKE USAGE ON SCHEMA copy07_ns FROM PUBLIC",
+            ] {
+                io_ok(&mut owner, revoke_sql, b'I');
+            }
+
+            // 1. Owner (real non-root role) COPY IN succeeds via Simple Q,
+            //    Extended P/B/D/E/S, 3-part current_db.schema.table, and
+            //    quoted/case-sensitive schema/table/columns.
+            let id1 = base_id + 1;
+            let id2 = base_id + 2;
+            let id3 = base_id + 3;
+            run_simple_copy_in_ok(
+                &mut owner,
+                "COPY copy07_ns.t_main (id, v, secret) FROM STDIN",
+                3,
+                format!("{id1}\towner_q\ts1\n").as_bytes(),
+                1,
+                b'I',
+                &format!("{proto_label}/owner_simple"),
+            );
+            run_simple_copy_in_ok(
+                &mut owner,
+                "COPY pg_copy_07_db.copy07_ns.t_main (id, v) FROM STDIN",
+                2,
+                format!("{id2}\towner_3part\n").as_bytes(),
+                1,
+                b'I',
+                &format!("{proto_label}/owner_3part"),
+            );
+
+            // Extended query COPY IN as non-root owner.
+            ext_prepare_bind_describe(
+                &mut owner,
+                "st_owner",
+                "p_owner",
+                "COPY copy07_ns.t_main (id, v) FROM STDIN",
+                &format!("{proto_label}/owner_ext"),
+            );
+            let mut e_body = b"p_owner\0".to_vec();
+            e_body.extend_from_slice(&0u32.to_be_bytes());
+            io_send(&mut owner, b'E', &e_body);
+            io_send(&mut owner, b'H', b"");
+            assert_eq!(
+                io_read(&mut owner),
+                (b'G', encode_copy_in_response(2, false).unwrap()),
+                "{proto_label}/owner_ext: must emit G"
+            );
+            io_send(&mut owner, b'd', format!("{id3}\towner_ext\n").as_bytes());
+            io_send(&mut owner, b'c', b"");
+            io_send(&mut owner, b'S', b"");
+            assert_eq!(
+                io_until_ready(&mut owner),
+                vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())],
+                "{proto_label}/owner_ext: completion"
+            );
+            ext_close(&mut owner, b'S', "st_owner");
+
+            let id1_s = id1.to_string();
+            let id2_s = id2.to_string();
+            let id3_s = id3.to_string();
+            verify_main_rows(
+                &mut observer,
+                &[
+                    &[Some("1"), Some("seed"), Some("s0")],
+                    &[Some(id1_s.as_str()), Some("owner_q"), Some("s1")],
+                    &[Some(id2_s.as_str()), Some("owner_3part"), Some("hidden")],
+                    &[Some(id3_s.as_str()), Some("owner_ext"), Some("hidden")],
+                ],
+                &format!("{proto_label}/after_owner"),
+            );
+
+            // Quoted/case-sensitive schema, table, and column resolution.
+            let mid = base_id + 10;
+            let mid_s = mid.to_string();
+            run_simple_copy_in_ok(
+                &mut owner,
+                "COPY \"Copy07MixedNs\".\"MixedTbl\" (\"MixedId\", \"MixedVal\") FROM STDIN",
+                2,
+                format!("{mid}\tmixed_ok\n").as_bytes(),
+                1,
+                b'I',
+                &format!("{proto_label}/quoted_case_ok"),
+            );
+            let mixed_rows = io_ok(
+                &mut observer,
+                "SELECT \"MixedId\", \"MixedVal\" FROM \"Copy07MixedNs\".\"MixedTbl\" ORDER BY \"MixedId\"",
+                b'I',
+            );
+            assert_eq!(
+                pg10_rows(&mixed_rows),
+                vec![
+                    text_row(&[Some("10"), Some("m0")]),
+                    text_row(&[Some(mid_s.as_str()), Some("mixed_ok")]),
+                ],
+                "{proto_label}/quoted_case_rows"
+            );
+            // Unquoted column `mixedid` must NOT match quoted `"MixedId"`.
+            assert_copy_rejected_pre_g(
+                &mut owner,
+                "COPY \"Copy07MixedNs\".\"MixedTbl\" (mixedid, \"MixedVal\") FROM STDIN",
+                "42703",
+                b'I',
+                &format!("{proto_label}/unquoted_col_case_mismatch"),
+            );
+            // Unquoted schema/table must NOT match quoted `"Copy07MixedNs"."MixedTbl"`.
+            assert_copy_rejected_pre_g(
+                &mut owner,
+                "COPY copy07mixedns.mixedtbl FROM STDIN",
+                "42P01",
+                b'I',
+                &format!("{proto_label}/unquoted_rel_case_mismatch"),
+            );
+
+            // 2. Real search_path precedence & local temporary table resolution.
+            io_ok(&mut owner, "SET search_path TO copy07_ns, public", b'I');
+            run_simple_copy_in_ok(
+                &mut owner,
+                "COPY t_shadow (id, src) FROM STDIN",
+                2,
+                b"1\tfrom_ns\n",
+                1,
+                b'I',
+                &format!("{proto_label}/search_path_ns_first"),
+            );
+            io_ok(&mut owner, "SET search_path TO public, copy07_ns", b'I');
+            run_simple_copy_in_ok(
+                &mut owner,
+                "COPY t_shadow (id, src) FROM STDIN",
+                2,
+                b"2\tfrom_public\n",
+                1,
+                b'I',
+                &format!("{proto_label}/search_path_public_first"),
+            );
+            assert_eq!(
+                pg10_rows(&io_ok(
+                    &mut observer,
+                    "SELECT id, src FROM copy07_ns.t_shadow ORDER BY id",
+                    b'I',
+                )),
+                vec![text_row(&[Some("1"), Some("from_ns")])],
+                "{proto_label}/search_path_ns_side_effect"
+            );
+            assert_eq!(
+                pg10_rows(&io_ok(
+                    &mut observer,
+                    "SELECT id, src FROM public.t_shadow ORDER BY id",
+                    b'I',
+                )),
+                vec![text_row(&[Some("2"), Some("from_public")])],
+                "{proto_label}/search_path_public_side_effect"
+            );
+
+            // Local temporary table shadows permanent table on unqualified COPY
+            // and is directly addressable via `pg_temp.t_shadow`.
+            io_ok(
+                &mut owner,
+                "CREATE TEMP TABLE t_shadow (id integer PRIMARY KEY, src text)",
+                b'I',
+            );
+            run_simple_copy_in_ok(
+                &mut owner,
+                "COPY t_shadow (id, src) FROM STDIN",
+                2,
+                b"3\ttmp_unqual\n",
+                1,
+                b'I',
+                &format!("{proto_label}/temp_unqual"),
+            );
+            run_simple_copy_in_ok(
+                &mut owner,
+                "COPY pg_temp.t_shadow (id, src) FROM STDIN",
+                2,
+                b"4\ttmp_pg_temp\n",
+                1,
+                b'I',
+                &format!("{proto_label}/temp_pg_temp"),
+            );
+            assert_eq!(
+                pg10_rows(&io_ok(
+                    &mut owner,
+                    "SELECT id, src FROM t_shadow ORDER BY id",
+                    b'I',
+                )),
+                vec![
+                    text_row(&[Some("3"), Some("tmp_unqual")]),
+                    text_row(&[Some("4"), Some("tmp_pg_temp")]),
+                ],
+                "{proto_label}/temp_rows_visible_to_owner"
+            );
+            // Permanent tables untouched & invisible to observer.
+            assert_eq!(
+                pg10_rows(&io_ok(
+                    &mut observer,
+                    "SELECT id, src FROM public.t_shadow ORDER BY id",
+                    b'I',
+                )),
+                vec![text_row(&[Some("2"), Some("from_public")])],
+                "{proto_label}/temp_does_not_leak_to_public"
+            );
+            assert_copy_rejected_pre_g(
+                &mut owner,
+                "COPY pg_temp.no_such_tmp FROM STDIN",
+                "42P01",
+                b'I',
+                &format!("{proto_label}/pg_temp_missing"),
+            );
+            io_ok(&mut owner, "DROP TABLE t_shadow", b'I');
+
+            // 3. Non-table, system-catalog, unknown-object, and cross-db rejections pre-G.
+            let object_rejections = [
+                ("view", "COPY copy07_ns.t_view FROM STDIN", "42809"),
+                ("sequence", "COPY copy07_ns.t_seq FROM STDIN", "42809"),
+                (
+                    "index",
+                    "COPY copy07_ns.copy07_ns_t_main_id_idx FROM STDIN",
+                    "42809",
+                ),
+                (
+                    "pg_catalog_table",
+                    "COPY pg_catalog.pg_class FROM STDIN",
+                    "42501",
+                ),
+                ("unqual_pg_class", "COPY pg_class FROM STDIN", "42501"),
+                (
+                    "pg_catalog_view",
+                    "COPY pg_catalog.pg_indexes FROM STDIN",
+                    "42809",
+                ),
+                (
+                    "info_schema_view",
+                    "COPY information_schema.tables FROM STDIN",
+                    "42809",
+                ),
+                (
+                    "unknown_table",
+                    "COPY copy07_ns.no_such_table FROM STDIN",
+                    "42P01",
+                ),
+                (
+                    "unknown_schema",
+                    "COPY no_such_schema.t_main FROM STDIN",
+                    "42P01",
+                ),
+                (
+                    "unknown_column",
+                    "COPY copy07_ns.t_main (no_such_col) FROM STDIN",
+                    "42703",
+                ),
+                (
+                    "duplicate_column",
+                    "COPY copy07_ns.t_main (id, id) FROM STDIN",
+                    "42701",
+                ),
+                (
+                    "cross_db_3part",
+                    "COPY other_db.copy07_ns.t_main FROM STDIN",
+                    "0A000",
+                ),
+                (
+                    "too_many_dots",
+                    "COPY a.b.c.d FROM STDIN",
+                    "42601",
+                ),
+            ];
+            for (case_name, bad_sql, expected_state) in object_rejections {
+                assert_copy_rejected_pre_g(
+                    &mut owner,
+                    bad_sql,
+                    expected_state,
+                    b'I',
+                    &format!("{proto_label}/obj_reject/{case_name}"),
+                );
+            }
+            // Also verify pre-G view rejection inside explicit BEGIN transitions T -> E cleanly.
+            io_ok(&mut owner, "BEGIN", b'T');
+            assert_copy_rejected_pre_g(
+                &mut owner,
+                "COPY copy07_ns.t_view FROM STDIN",
+                "42809",
+                b'E',
+                &format!("{proto_label}/obj_reject/view_in_tx"),
+            );
+            io_ok(&mut owner, "ROLLBACK", b'I');
+
+            // 4. Non-INSERT privilege (`SELECT, UPDATE, DELETE` only) rejected pre-G with 42501.
+            io_ok(
+                &mut owner,
+                "GRANT USAGE ON SCHEMA copy07_ns TO copy07_reader",
+                b'I',
+            );
+            io_ok(
+                &mut owner,
+                "GRANT SELECT, UPDATE, DELETE ON TABLE copy07_ns.t_main TO copy07_reader",
+                b'I',
+            );
+            assert_copy_rejected_pre_g(
+                &mut reader,
+                "COPY copy07_ns.t_main (id, v) FROM STDIN",
+                "42501",
+                b'I',
+                &format!("{proto_label}/reader_no_insert_simple"),
+            );
+            // Unauthorized user targeting table with unsupported array column still gets 42501
+            // (permission gate before type-capability gate).
+            assert_copy_rejected_pre_g(
+                &mut reader,
+                "COPY copy07_ns.t_array FROM STDIN",
+                "42501",
+                b'I',
+                &format!("{proto_label}/reader_array_acl_before_0a000"),
+            );
+            // Inside explicit BEGIN -> T -> E -> ROLLBACK.
+            io_ok(&mut reader, "BEGIN", b'T');
+            assert_copy_rejected_pre_g(
+                &mut reader,
+                "COPY copy07_ns.t_main (id, v) FROM STDIN",
+                "42501",
+                b'E',
+                &format!("{proto_label}/reader_no_insert_tx"),
+            );
+            io_ok(&mut reader, "ROLLBACK", b'I');
+
+            // 5. Table-level INSERT grant, revoke, and schema USAGE gate (Simple & Extended).
+            // 5a. No schema USAGE -> 42501 pre-G.
+            assert_copy_rejected_pre_g(
+                &mut tbl_writer,
+                "COPY copy07_ns.t_main (id, v) FROM STDIN",
+                "42501",
+                b'I',
+                &format!("{proto_label}/tbl_writer_no_schema_usage"),
+            );
+            // 5b. Schema USAGE granted, still no table INSERT -> 42501 pre-G.
+            io_ok(
+                &mut owner,
+                "GRANT USAGE ON SCHEMA copy07_ns TO copy07_tbl_writer",
+                b'I',
+            );
+            assert_copy_rejected_pre_g(
+                &mut tbl_writer,
+                "COPY copy07_ns.t_main (id, v) FROM STDIN",
+                "42501",
+                b'I',
+                &format!("{proto_label}/tbl_writer_no_table_insert"),
+            );
+            // 5c. Table INSERT granted -> Simple & Extended COPY IN succeed!
+            io_ok(
+                &mut owner,
+                "GRANT INSERT ON TABLE copy07_ns.t_main TO copy07_tbl_writer",
+                b'I',
+            );
+            let id4 = base_id + 4;
+            let id5 = base_id + 5;
+            run_simple_copy_in_ok(
+                &mut tbl_writer,
+                "COPY copy07_ns.t_main (id, v) FROM STDIN",
+                2,
+                format!("{id4}\ttbl_writer_q\n").as_bytes(),
+                1,
+                b'I',
+                &format!("{proto_label}/tbl_writer_granted_simple"),
+            );
+            ext_prepare_bind_describe(
+                &mut tbl_writer,
+                "st_tbl",
+                "p_tbl",
+                "COPY copy07_ns.t_main (id, v) FROM STDIN",
+                &format!("{proto_label}/tbl_writer_granted_ext"),
+            );
+            let mut e_tbl = b"p_tbl\0".to_vec();
+            e_tbl.extend_from_slice(&0u32.to_be_bytes());
+            io_send(&mut tbl_writer, b'E', &e_tbl);
+            io_send(&mut tbl_writer, b'H', b"");
+            assert_eq!(
+                io_read(&mut tbl_writer),
+                (b'G', encode_copy_in_response(2, false).unwrap()),
+                "{proto_label}/tbl_writer_granted_ext: must emit G"
+            );
+            io_send(&mut tbl_writer, b'd', format!("{id5}\ttbl_writer_ext\n").as_bytes());
+            io_send(&mut tbl_writer, b'c', b"");
+            io_send(&mut tbl_writer, b'S', b"");
+            assert_eq!(
+                io_until_ready(&mut tbl_writer),
+                vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())],
+                "{proto_label}/tbl_writer_granted_ext: completion"
+            );
+
+            // 5d. REVOKE INSERT -> both Simple Q AND re-executing prepared `st_tbl`
+            //     must reject pre-G with 42501 and insert zero rows!
+            io_ok(
+                &mut owner,
+                "REVOKE INSERT ON TABLE copy07_ns.t_main FROM copy07_tbl_writer",
+                b'I',
+            );
+            assert_copy_rejected_pre_g(
+                &mut tbl_writer,
+                "COPY copy07_ns.t_main (id, v) FROM STDIN",
+                "42501",
+                b'I',
+                &format!("{proto_label}/tbl_writer_revoked_simple"),
+            );
+            ext_bind_and_execute(
+                &mut tbl_writer,
+                "st_tbl",
+                "p_tbl_revoked",
+                &format!("{proto_label}/tbl_writer_revoked_ext"),
+            );
+            let rev_err = io_read(&mut tbl_writer);
+            assert_eq!(
+                rev_err.0, b'E',
+                "{proto_label}/tbl_writer_revoked_ext: expected E pre-G, got {rev_err:?}"
+            );
+            assert_eq!(error_state(&rev_err.1), Some("42501"));
+            io_send(&mut tbl_writer, b'S', b"");
+            assert_eq!(io_until_ready(&mut tbl_writer), vec![(b'Z', b"I".to_vec())]);
+            ext_close(&mut tbl_writer, b'S', "st_tbl");
+
+            // 5e. Re-grant table INSERT, then REVOKE schema USAGE:
+            //     explicit schema.table -> 42501; search_path unqualified -> 42P01.
+            io_ok(
+                &mut owner,
+                "GRANT INSERT ON TABLE copy07_ns.t_main TO copy07_tbl_writer",
+                b'I',
+            );
+            io_ok(
+                &mut owner,
+                "REVOKE USAGE ON SCHEMA copy07_ns FROM copy07_tbl_writer",
+                b'I',
+            );
+            assert_copy_rejected_pre_g(
+                &mut tbl_writer,
+                "COPY copy07_ns.t_main (id, v) FROM STDIN",
+                "42501",
+                b'I',
+                &format!("{proto_label}/tbl_writer_revoked_schema_explicit"),
+            );
+            io_ok(&mut tbl_writer, "SET search_path TO copy07_ns", b'I');
+            assert_copy_rejected_pre_g(
+                &mut tbl_writer,
+                "COPY t_main (id, v) FROM STDIN",
+                "42P01",
+                b'I',
+                &format!("{proto_label}/tbl_writer_revoked_schema_search_path"),
+            );
+
+            // 6. Column-level INSERT ONLY grant & revoke (no table-level INSERT!).
+            io_ok(
+                &mut owner,
+                "GRANT USAGE ON SCHEMA copy07_ns TO copy07_col_writer",
+                b'I',
+            );
+            io_ok(
+                &mut owner,
+                "GRANT INSERT (id, v) ON TABLE copy07_ns.t_main TO copy07_col_writer",
+                b'I',
+            );
+            let id6 = base_id + 6;
+            let id7 = base_id + 7;
+            // Allowed subset (id, v) succeeds; ungranted `secret` and full-table COPY fail pre-G.
+            run_simple_copy_in_ok(
+                &mut col_writer,
+                "COPY copy07_ns.t_main (id, v) FROM STDIN",
+                2,
+                format!("{id6}\tcol_writer_ok\n").as_bytes(),
+                1,
+                b'I',
+                &format!("{proto_label}/col_writer_subset_ok"),
+            );
+            assert_copy_rejected_pre_g(
+                &mut col_writer,
+                "COPY copy07_ns.t_main (id, v, secret) FROM STDIN",
+                "42501",
+                b'I',
+                &format!("{proto_label}/col_writer_ungranted_secret"),
+            );
+            assert_copy_rejected_pre_g(
+                &mut col_writer,
+                "COPY copy07_ns.t_main FROM STDIN",
+                "42501",
+                b'I',
+                &format!("{proto_label}/col_writer_implicit_all_cols"),
+            );
+            assert_copy_rejected_pre_g(
+                &mut col_writer,
+                "COPY copy07_ns.t_main (secret) FROM STDIN",
+                "42501",
+                b'I',
+                &format!("{proto_label}/col_writer_only_secret"),
+            );
+            // Revoke column `v` only -> `(id, v)` fails 42501 pre-G, `(id)` still succeeds!
+            io_ok(
+                &mut owner,
+                "REVOKE INSERT (v) ON TABLE copy07_ns.t_main FROM copy07_col_writer",
+                b'I',
+            );
+            assert_copy_rejected_pre_g(
+                &mut col_writer,
+                "COPY copy07_ns.t_main (id, v) FROM STDIN",
+                "42501",
+                b'I',
+                &format!("{proto_label}/col_writer_revoked_v"),
+            );
+            run_simple_copy_in_ok(
+                &mut col_writer,
+                "COPY copy07_ns.t_main (id) FROM STDIN",
+                1,
+                format!("{id7}\n").as_bytes(),
+                1,
+                b'I',
+                &format!("{proto_label}/col_writer_id_still_ok"),
+            );
+            // Revoke column `id` -> `(id)` now rejected 42501 pre-G.
+            io_ok(
+                &mut owner,
+                "REVOKE INSERT (id) ON TABLE copy07_ns.t_main FROM copy07_col_writer",
+                b'I',
+            );
+            assert_copy_rejected_pre_g(
+                &mut col_writer,
+                "COPY copy07_ns.t_main (id) FROM STDIN",
+                "42501",
+                b'I',
+                &format!("{proto_label}/col_writer_revoked_all"),
+            );
+
+            // 7. SET ROLE / RESET ROLE identity propagation (INHERIT FALSE, SET TRUE).
+            io_ok(
+                &mut owner,
+                "GRANT USAGE ON SCHEMA copy07_ns TO copy07_group",
+                b'I',
+            );
+            io_ok(
+                &mut owner,
+                "GRANT INSERT ON TABLE copy07_ns.t_main TO copy07_group",
+                b'I',
+            );
+            // Without SET ROLE, NOINHERIT member is denied pre-G with 42501.
+            assert_copy_rejected_pre_g(
+                &mut member,
+                "COPY copy07_ns.t_main (id, v) FROM STDIN",
+                "42501",
+                b'I',
+                &format!("{proto_label}/member_before_set_role"),
+            );
+            // After SET ROLE copy07_group, COPY IN succeeds under the active role identity!
+            let id8 = base_id + 8;
+            io_ok(&mut member, "SET ROLE copy07_group", b'I');
+            run_simple_copy_in_ok(
+                &mut member,
+                "COPY copy07_ns.t_main (id, v) FROM STDIN",
+                2,
+                format!("{id8}\tset_role_ok\n").as_bytes(),
+                1,
+                b'I',
+                &format!("{proto_label}/member_after_set_role"),
+            );
+            // After RESET ROLE, COPY IN is denied again pre-G with 42501!
+            io_ok(&mut member, "RESET ROLE", b'I');
+            assert_copy_rejected_pre_g(
+                &mut member,
+                "COPY copy07_ns.t_main (id, v) FROM STDIN",
+                "42501",
+                b'I',
+                &format!("{proto_label}/member_after_reset_role"),
+            );
+
+            // Confirm exact final row set (no phantom rows from any denied COPY).
+            let id4_s = id4.to_string();
+            let id5_s = id5.to_string();
+            let id6_s = id6.to_string();
+            let id7_s = id7.to_string();
+            let id8_s = id8.to_string();
+            verify_main_rows(
+                &mut observer,
+                &[
+                    &[Some("1"), Some("seed"), Some("s0")],
+                    &[Some(id1_s.as_str()), Some("owner_q"), Some("s1")],
+                    &[Some(id2_s.as_str()), Some("owner_3part"), Some("hidden")],
+                    &[Some(id3_s.as_str()), Some("owner_ext"), Some("hidden")],
+                    &[Some(id4_s.as_str()), Some("tbl_writer_q"), Some("hidden")],
+                    &[Some(id5_s.as_str()), Some("tbl_writer_ext"), Some("hidden")],
+                    &[Some(id6_s.as_str()), Some("col_writer_ok"), Some("hidden")],
+                    &[Some(id7_s.as_str()), None, Some("hidden")],
+                    &[Some(id8_s.as_str()), Some("set_role_ok"), Some("hidden")],
+                ],
+                &format!("{proto_label}/final_rows"),
+            );
+
+            for sock in [
+                &mut owner,
+                &mut observer,
+                &mut tbl_writer,
+                &mut col_writer,
+                &mut reader,
+                &mut member,
+            ] {
+                io_send(sock, b'X', b"");
+                assert_eq!(sock.read(&mut eof).unwrap(), 0);
+            }
+        }
+
+        io_send(&mut admin, b'X', b"");
+        assert_eq!(admin.read(&mut eof).unwrap(), 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while service.resource_counts().1 != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "Part 1 PG socket cleanup timed out: {:?}",
+                service.resource_counts()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(_guard);
+        assert_eq!(service.resource_counts(), (0, 0, 0));
+    }
+
+    // =========================================================================
+    // Part 2: Real TLS + SCRAM-SHA-256 non-root authentication (`SecureUnsupported`)
+    //         proving authenticated session identity flows into COPY IN ACL gates
+    //         and shared session writes without falling back to dev `root`.
+    // =========================================================================
+    {
+        let (domain, native) = CreateAnalyzeSession().unwrap();
+        crate::pg_conn_test::import_scram_user(&native, "copy07_scram_writer");
+        crate::pg_conn_test::import_scram_user(&native, "copy07_scram_denied");
+
+        let mut pg_admin = ConcreteSession::new_with_dialect(domain.clone(), SqlDialect::PostgreSQL);
+        pg_admin.SetAuthenticatedUser("root".into(), true);
+        pg_admin.execute("CREATE DATABASE pg_copy_07_scram").unwrap();
+        pg_admin.execute("USE pg_copy_07_scram").unwrap();
+        pg_admin
+            .pg_schema_command(&PgSchemaCommand::Owner {
+                schema: "public".into(),
+                owner: "root".into(),
+            })
+            .unwrap();
+        pg_admin.pg_database_role_id("copy07_scram_writer").unwrap();
+        pg_admin.pg_database_role_id("copy07_scram_denied").unwrap();
+        pg_admin
+            .execute("CREATE TABLE scram_copy_t (id integer PRIMARY KEY, v text)")
+            .unwrap();
+        pg_admin
+            .execute("INSERT INTO scram_copy_t VALUES (1, 'scram_seed')")
+            .unwrap();
+        for user in ["copy07_scram_writer", "copy07_scram_denied"] {
+            pg_admin
+                .pg_database_facts(Some(&PgDatabaseCommand::Privileges {
+                    database: "pg_copy_07_scram".into(),
+                    role: user.into(),
+                    public: false,
+                    privileges: "CONNECT".into(),
+                    grant: true,
+                    grant_option: false,
+                    cascade: false,
+                }))
+                .unwrap();
+            pg_admin
+                .pg_schema_privilege_command(&PgSchemaCommand::Privileges {
+                    schema: "public".into(),
+                    grantee: user.into(),
+                    public: false,
+                    privileges: "USAGE".into(),
+                    grant: true,
+                    grant_option: false,
+                    cascade: false,
+                })
+                .unwrap();
+        }
+        pg_admin
+            .pg_schema_privilege_command(&PgSchemaCommand::TablePrivileges {
+                sequence: false,
+                columns: Vec::new(),
+                schema: Some("public".into()),
+                table: "scram_copy_t".into(),
+                grantee: "copy07_scram_writer".into(),
+                public: false,
+                privileges: "INSERT".into(),
+                grant: true,
+                grant_option: false,
+                cascade: false,
+            })
+            .unwrap();
+
+        let certificates = CertificateDirectory::self_signed();
+        let cert = certificates.0.join("cert.pem");
+        let key = certificates.0.join("key.pem");
+        let client_tls = client_config(&cert);
+        let config = listener_config(&cert, &key);
+        let driver = Arc::new(ObservedDriver::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::SecureUnsupported,
+        )));
+        let ids = Arc::new(ObservedConnectionDomain::new(Arc::new(
+            CanonicalConnectionDomain::new(domain.clone()),
+        )));
+        let server = start_server_with_runtime(config, driver, ids.clone());
+        let addr = server.0.postgres_listener_addr().unwrap();
+        let pg_service = server.0.postgres_service_for_test();
+
+        let scram_connect = |user: &str| {
+            let mut socket = tls_connect(addr, &client_tls);
+            let mut startup = 196610u32.to_be_bytes().to_vec();
+            startup.extend_from_slice(
+                format!("user\0{user}\0database\0pg_copy_07_scram\0\0").as_bytes(),
+            );
+            socket
+                .write_all(&((startup.len() + 4) as u32).to_be_bytes())
+                .unwrap();
+            socket.write_all(&startup).unwrap();
+            socket.flush().unwrap();
+
+            let (tag, body) = io_read(&mut socket);
+            assert_eq!(tag, b'R', "expected AuthenticationSASL for `{user}`");
+            assert_eq!(u32::from_be_bytes(body[..4].try_into().unwrap()), 10);
+            assert_eq!(&body[4..], b"SCRAM-SHA-256\0\0");
+
+            let gs2 = "n,,";
+            let first_bare = format!("n={user},r=copy07-nonce");
+            let first_msg = format!("{gs2}{first_bare}");
+            let mut initial = b"SCRAM-SHA-256\0".to_vec();
+            initial.extend_from_slice(&(first_msg.len() as u32).to_be_bytes());
+            initial.extend_from_slice(first_msg.as_bytes());
+            io_send(&mut socket, b'p', &initial);
+
+            let (tag, body) = io_read(&mut socket);
+            assert_eq!(tag, b'R', "expected AuthenticationSASLContinue for `{user}`");
+            assert_eq!(u32::from_be_bytes(body[..4].try_into().unwrap()), 11);
+            let server_first = String::from_utf8(body[4..].to_vec()).unwrap();
+            let fields: Vec<_> = server_first.split(',').collect();
+            assert_eq!(fields.len(), 3);
+            let nonce = fields[0].strip_prefix("r=").unwrap();
+            let salt = fields[1].strip_prefix("s=").unwrap();
+            let final_bare = format!("c={},r={nonce}", STANDARD.encode(gs2));
+            let transcript = format!("{first_bare},{server_first},{final_bare}");
+            let mut salted = [0u8; 32];
+            pbkdf2::derive(
+                pbkdf2::PBKDF2_HMAC_SHA256,
+                4096.try_into().unwrap(),
+                &STANDARD.decode(salt).unwrap(),
+                b"pencil",
+                &mut salted,
+            );
+            let sign = |k: &[u8], d: &[u8]| hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, k), d);
+            let client_key = sign(&salted, b"Client Key");
+            let stored_key = digest::digest(&digest::SHA256, client_key.as_ref());
+            let client_sig = sign(stored_key.as_ref(), transcript.as_bytes());
+            let proof: Vec<u8> = client_key
+                .as_ref()
+                .iter()
+                .zip(client_sig.as_ref())
+                .map(|(a, b)| a ^ b)
+                .collect();
+            let server_key = sign(&salted, b"Server Key");
+            let expected_sig = format!(
+                "v={}",
+                STANDARD.encode(sign(server_key.as_ref(), transcript.as_bytes()).as_ref())
+            );
+            let client_final = format!("{final_bare},p={}", STANDARD.encode(proof));
+            io_send(&mut socket, b'p', client_final.as_bytes());
+
+            let (tag, body) = io_read(&mut socket);
+            assert_eq!(tag, b'R', "expected AuthenticationSASLFinal for `{user}`");
+            assert_eq!(u32::from_be_bytes(body[..4].try_into().unwrap()), 12);
+            assert_eq!(&body[4..], expected_sig.as_bytes());
+
+            let msgs = io_until_ready(&mut socket);
+            assert!(
+                msgs.iter()
+                    .any(|m| m.0 == b'R' && m.1 == 0u32.to_be_bytes()),
+                "missing AuthenticationOk for `{user}`"
+            );
+            assert_eq!(msgs.last(), Some(&(b'Z', b"I".to_vec())));
+            socket
+        };
+
+        // Denied SCRAM user: rejected pre-G with 42501, zero rows added.
+        let mut scram_denied = scram_connect("copy07_scram_denied");
+        assert_copy_rejected_pre_g(
+            &mut scram_denied,
+            "COPY public.scram_copy_t (id, v) FROM STDIN",
+            "42501",
+            b'I',
+            "tls_scram/denied_user",
+        );
+        io_send(&mut scram_denied, b'X', b"");
+        let mut eof = [0u8; 1];
+        assert_eq!(scram_denied.read(&mut eof).unwrap(), 0);
+
+        // Authorized SCRAM user: receives G, imports row into shared storage!
+        let mut scram_writer = scram_connect("copy07_scram_writer");
+        run_simple_copy_in_ok(
+            &mut scram_writer,
+            "COPY public.scram_copy_t (id, v) FROM STDIN",
+            2,
+            b"2\tfrom_tls_scram\n",
+            1,
+            b'I',
+            "tls_scram/authorized_user",
+        );
+        io_send(&mut scram_writer, b'X', b"");
+        assert_eq!(scram_writer.read(&mut eof).unwrap(), 0);
+
+        // Independent shared storage verification via native session.
+        let mut rs = native
+            .execute("SELECT id, v FROM pg_copy_07_scram.scram_copy_t ORDER BY id")
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let mut rows = Vec::new();
+        while let Some(row) = rs.next_row().unwrap() {
+            rows.push(row);
+        }
+        rs.close().unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec!["1".to_owned(), "scram_seed".to_owned()],
+                vec!["2".to_owned(), "from_tls_scram".to_owned()],
+            ],
+            "tls_scram: shared storage must reflect only authorized SCRAM COPY row"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pg_service.resource_counts().1 != 0 || ids.allocated_count() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "Part 2 TLS+SCRAM cleanup timed out"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        server.0.close();
+        assert_eq!(pg_service.resource_counts(), (0, 0, 0));
+    }
+}
+
+#[test]
+fn pg_copy_08() {
+    use crate::pg_client_integration_test::{mysql_handshake, mysql_query};
+    use crate::pg_copy::{CopyCsvDecoder, CopyEncoding, encode_copy_in_response};
+
+    struct CopyCsvTestDriver;
+    impl crate::server::ServerDriver for CopyCsvTestDriver {
+        fn name(&self) -> &str {
+            "tidb"
+        }
+    }
+    struct CopyCsvTestDomain;
+    impl crate::server::Domain for CopyCsvTestDomain {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            1
+        }
+    }
+
+    // =========================================================================
+    // 1. Pure unit tests on CopyCsvDecoder: single-chunk vs 1-byte chunk splits
+    //    with empty chunks, quoted commas/doubled quotes/embedded CRLF/LF/CR,
+    //    unquoted NULL vs quoted empty string `""`, PG18 CSV `\.` literal data
+    //    rule, custom ESCAPE/NULL, bounded record buffer (54000), malformed/
+    //    unterminated quotes (22P04), column count errors (22P04), and UTF-8 /
+    //    NUL validation (22021).
+    // =========================================================================
+    {
+        let cols = || vec!["id".into(), "v".into(), "n".into()];
+        let full_payload: &[u8] = concat!(
+            "1,\"hello, world\",10\r\n",
+            "2,\"say \"\"hi\"\" \"\"there\"\"\",20\n",
+            "3,\"line1\r\nline2\nline3\rline4\",30\r",
+            "4,\"\",40\n",
+            "5,,50\n",
+            "6,\"\u{00E9},\u{4E2D}\r\n\"\"\u{1F600}\"\"\",60\r\n",
+            "7,\\.,70\n",
+            "8,\"\\.\",80\n",
+            "9,\"a\"\"\r\n\",90\n",
+            "10,\"\"\"\"\"\",",
+        )
+        .as_bytes();
+
+        let expected_rows = vec![
+            vec![Some("1".into()), Some("hello, world".into()), Some("10".into())],
+            vec![
+                Some("2".into()),
+                Some("say \"hi\" \"there\"".into()),
+                Some("20".into()),
+            ],
+            vec![
+                Some("3".into()),
+                Some("line1\r\nline2\nline3\rline4".into()),
+                Some("30".into()),
+            ],
+            vec![Some("4".into()), Some("".into()), Some("40".into())],
+            vec![Some("5".into()), None, Some("50".into())],
+            vec![
+                Some("6".into()),
+                Some("é,中\r\n\"😀\"".into()),
+                Some("60".into()),
+            ],
+            vec![Some("7".into()), Some("\\.".into()), Some("70".into())],
+            vec![Some("8".into()), Some("\\.".into()), Some("80".into())],
+            vec![Some("9".into()), Some("a\"\r\n".into()), Some("90".into())],
+            vec![Some("10".into()), Some("\"\"".into()), None],
+        ];
+
+        // 1a. Single-chunk decode matches expected rows.
+        let mut single = CopyCsvDecoder::new(b',', Vec::new(), b'"', b'"', cols())
+            .with_encoding(CopyEncoding::Utf8);
+        assert_eq!(single.encoding(), CopyEncoding::Utf8);
+        let mut got_single = single.feed(full_payload).unwrap();
+        if let Some(last) = single.finish().unwrap() {
+            got_single.push(last);
+        }
+        assert_eq!(got_single, expected_rows, "single-chunk CSV decode mismatch");
+        assert_eq!(single.buffered_bytes(), 0);
+        assert!(!single.in_quote());
+
+        // 1b. 1-byte-per-chunk decode with interleaved empty chunks matches identically.
+        let mut bytewise = CopyCsvDecoder::new(b',', Vec::new(), b'"', b'"', cols());
+        let mut got_bytewise = Vec::new();
+        for &b in full_payload {
+            got_bytewise.extend(bytewise.feed(&[]).unwrap());
+            got_bytewise.extend(bytewise.feed(&[b]).unwrap());
+            got_bytewise.extend(bytewise.feed(&[]).unwrap());
+        }
+        if let Some(last) = bytewise.finish().unwrap() {
+            got_bytewise.push(last);
+        }
+        assert_eq!(
+            got_bytewise, expected_rows,
+            "bytewise CSV chunked decode with empty chunks must match single-chunk"
+        );
+        assert_eq!(bytewise.buffered_bytes(), 0);
+        assert!(!bytewise.in_quote());
+
+        // 1c. PG 18 CSV `\.` literal data rule on a 1-column stream + empty lines vs `""`.
+        {
+            let mut one_col =
+                CopyCsvDecoder::new(b',', Vec::new(), b'"', b'"', vec!["v".into()]);
+            let mut rows = Vec::new();
+            for chunk in [
+                &b"first\r"[..],
+                b"",
+                b"\n\\",
+                b".\n",
+                b"\n",
+                b"\"\"\r\n",
+                b"after_dot",
+            ] {
+                rows.extend(one_col.feed(chunk).unwrap());
+            }
+            if let Some(last) = one_col.finish().unwrap() {
+                rows.push(last);
+            }
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Some("first".into())],
+                    vec![Some("\\.".into())],
+                    vec![None],
+                    vec![Some("".into())],
+                    vec![Some("after_dot".into())],
+                ],
+                "PG18 CSV 1-col stream must treat \\. as literal data, empty line as NULL, and \"\" as empty string"
+            );
+
+            // Empty CSV stream produces 0 rows.
+            let mut empty_dec =
+                CopyCsvDecoder::new(b',', Vec::new(), b'"', b'"', vec!["v".into()]);
+            assert_eq!(empty_dec.feed(b"").unwrap().len(), 0);
+            assert_eq!(empty_dec.finish().unwrap(), None);
+
+            // Lone `\.` line on 3-column table is NOT EOF — it fails missing-column check (22P04).
+            let mut three_col = CopyCsvDecoder::new(b',', Vec::new(), b'"', b'"', cols());
+            let err = three_col.feed(b"\\.\n").unwrap_err();
+            assert_eq!(
+                err.state, "22P04",
+                "PG18 CSV lone \\. on 3-col table must fail with 22P04, not end-of-data"
+            );
+        }
+
+        // 1d. Custom ESCAPE (`\`), QUOTE, DELIMITER, and NULL rules (byte-by-byte).
+        {
+            let payload = concat!(
+                "1|\"a\\\"b\r\nc\\\\d\\e\"|10\n",
+                "2|\"ends_with_bs\\\\\"|20\n",
+                "3|unquoted\\bs|30\n",
+                "4|NULL|\"NULL\"\n",
+                "5||\"\"\n",
+            )
+            .as_bytes();
+            let mut custom =
+                CopyCsvDecoder::new(b'|', b"NULL".to_vec(), b'"', b'\\', cols());
+            let mut rows = Vec::new();
+            for &b in payload {
+                rows.extend(custom.feed(&[b]).unwrap());
+            }
+            if let Some(last) = custom.finish().unwrap() {
+                rows.push(last);
+            }
+            assert_eq!(
+                rows,
+                vec![
+                    vec![
+                        Some("1".into()),
+                        Some("a\"b\r\nc\\d\\e".into()),
+                        Some("10".into()),
+                    ],
+                    vec![
+                        Some("2".into()),
+                        Some("ends_with_bs\\".into()),
+                        Some("20".into()),
+                    ],
+                    vec![
+                        Some("3".into()),
+                        Some("unquoted\\bs".into()),
+                        Some("30".into()),
+                    ],
+                    vec![Some("4".into()), None, Some("NULL".into())],
+                    vec![Some("5".into()), Some("".into()), Some("".into())],
+                ],
+                "custom ESCAPE/DELIMITER/NULL CSV decode mismatch"
+            );
+        }
+
+        // 1e. Bounded record buffer: accepts exact limit, resets after record, rejects overflow with 54000.
+        {
+            let mut bounded = CopyCsvDecoder::with_max_line_bytes(
+                b',',
+                Vec::new(),
+                b'"',
+                b'"',
+                vec!["v".into()],
+                8,
+            );
+            assert_eq!(bounded.feed(b"\"1234").unwrap().len(), 0);
+            assert_eq!(bounded.buffered_bytes(), 5);
+            assert!(bounded.in_quote());
+            assert_eq!(
+                bounded.feed(b"56\"\n").unwrap(),
+                vec![vec![Some("123456".into())]]
+            );
+            assert_eq!(bounded.buffered_bytes(), 0);
+            assert!(!bounded.in_quote());
+
+            // Multiline unclosed quoted field exceeding max_line_bytes fails with 54000.
+            assert_eq!(bounded.feed(b"\"ab\ncd\n").unwrap().len(), 0);
+            assert_eq!(bounded.buffered_bytes(), 7);
+            let over = bounded.feed(b"ef").unwrap_err();
+            assert_eq!(
+                over.state, "54000",
+                "CSV record buffer overflow must return 54000"
+            );
+        }
+
+        // 1f. Malformed quotes, unterminated quotes, column mismatches (22P04),
+        //     and NUL / invalid UTF-8 rejections (22021).
+        let bad_default_cases: &[(&str, &[u8], &str)] = &[
+            ("unterminated_eof", b"1,\"unterminated", "22P04"),
+            (
+                "unterminated_multiline_eof",
+                b"1,\"line1\n2,normal,20\n",
+                "22P04",
+            ),
+            ("unterminated_after_doubled_quote", b"1,\"a\"\"b", "22P04"),
+            ("trailing_chars_after_quote", b"1,\"abc\"def,10\n", "22P04"),
+            ("trailing_space_after_quote", b"1,\"abc\" ,10\n", "22P04"),
+            ("quote_in_unquoted_field", b"1,ab\"cd\",10\n", "22P04"),
+            ("leading_space_before_quote", b"1, \"abc\",10\n", "22P04"),
+            ("too_few_cols", b"1,only_two\n", "22P04"),
+            ("too_many_cols", b"1,a,10,extra\n", "22P04"),
+            ("trailing_comma_extra_col", b"1,a,10,\n", "22P04"),
+            ("empty_line_multi_col", b"\n", "22P04"),
+            ("raw_nul_unquoted", b"1,a\0b,10\n", "22021"),
+            ("raw_nul_quoted", b"1,\"a\0b\",10\n", "22021"),
+            ("invalid_utf8_ff_unquoted", b"1,\xFF,10\n", "22021"),
+            ("invalid_utf8_ff_quoted", b"1,\"\xFF\",10\n", "22021"),
+            ("invalid_utf8_cont", b"1,\"\x80\",10\n", "22021"),
+            ("overlong_utf8", b"1,\"\xC0\xAF\",10\n", "22021"),
+            ("surrogate_utf8", b"1,\"\xED\xA0\x80\",10\n", "22021"),
+            ("truncated_utf8", b"1,\"\xE4\xB8\",10\n", "22021"),
+            ("invalid_utf8_unterminated_quote", b"1,\"\xFF", "22021"),
+        ];
+        for (name, bytes, expected_state) in bad_default_cases {
+            let mut dec = CopyCsvDecoder::new(b',', Vec::new(), b'"', b'"', cols());
+            let err = dec
+                .feed(bytes)
+                .and_then(|_| dec.finish().map(|_| ()))
+                .expect_err(&format!("CSV unit case `{name}` must fail"));
+            assert_eq!(
+                err.state, *expected_state,
+                "CSV unit case `{name}` SQLSTATE mismatch: {err:?}"
+            );
+        }
+
+        // Custom escape unterminated quotes at EOF (`\"` or trailing `\`).
+        for (name, bytes) in [
+            ("custom_escape_dangling_escaped_quote", b"1,\"abc\\\"".as_slice()),
+            ("custom_escape_dangling_backslash", b"1,\"abc\\".as_slice()),
+            ("custom_escape_double_quote_not_escape", b"1,\"a\"\"b\",10\n".as_slice()),
+        ] {
+            let mut dec = CopyCsvDecoder::new(b',', Vec::new(), b'"', b'\\', cols());
+            let err = dec
+                .feed(bytes)
+                .and_then(|_| dec.finish().map(|_| ()))
+                .expect_err(&format!("custom escape case `{name}` must fail"));
+            assert_eq!(
+                err.state, "22P04",
+                "custom escape case `{name}` SQLSTATE mismatch: {err:?}"
+            );
+        }
+    }
+
+    // =========================================================================
+    // 2. Live dual PG (3.0 & 3.2) + MySQL server over shared ConcreteSessionDriver
+    //    & storage: Simple Q & Extended P/B/D/E/H/S CSV COPY IN, cross-frame
+    //    quoted/multiline/UTF-8/CRLF records, NULL vs `""`, PG18 `\.` literal,
+    //    rollback after good rows, I/T/E recovery, mid-COPY EOF, and cleanup.
+    // =========================================================================
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            postgres_port: Some(0),
+            status: crate::server::StatusConfig {
+                report_status: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(CopyCsvTestDriver),
+    );
+    server
+        .set_connection_runtime(driver, Arc::new(CanonicalConnectionDomain::new(domain)))
+        .unwrap();
+    server.run(Arc::new(CopyCsvTestDomain)).unwrap();
+
+    struct DualServerGuard(Arc<crate::server::Server>);
+    impl Drop for DualServerGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let server = DualServerGuard(server);
+    let pg_addr = server.0.postgres_listener_addr().unwrap();
+    let mysql_addr = server.0.listener_addr().unwrap();
+    let pg_service = server.0.postgres_service_for_test();
+
+    let connect_pg = |version: u32| -> TcpStream {
+        let mut sock = TcpStream::connect(pg_addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let startup = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0test\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0",
+        ]
+        .concat();
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        assert_eq!(read(&mut sock).0, b'R');
+        loop {
+            let (tag, body) = read(&mut sock);
+            if tag == b'Z' {
+                assert_eq!(body, b"I");
+                return sock;
+            }
+        }
+    };
+
+    let mut conn_mysql = TcpStream::connect(mysql_addr).unwrap();
+    conn_mysql
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    mysql_handshake(&mut conn_mysql);
+
+    let read_until_ready = |sock: &mut TcpStream| -> Vec<(u8, Vec<u8>)> {
+        let mut msgs = Vec::new();
+        loop {
+            let msg = read(sock);
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                return msgs;
+            }
+        }
+    };
+
+    let ordered_pg_rows = |msgs: &[(u8, Vec<u8>)]| -> Vec<Vec<u8>> {
+        msgs.iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| m.1.clone())
+            .collect()
+    };
+
+    let start_simple_copy_in = |sock: &mut TcpStream, sql: &str, expected_cols: usize| {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let (tag, body) = read(sock);
+        assert_eq!(
+            tag,
+            b'G',
+            "expected CopyInResponse G for `{sql}`, got `{}` ({:?})",
+            tag as char,
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            body,
+            encode_copy_in_response(expected_cols, false).unwrap(),
+            "CopyInResponse G format/column codes mismatch for `{sql}`"
+        );
+    };
+
+    let start_extended_copy_in =
+        |sock: &mut TcpStream, stmt: &str, portal: &str, sql: &str, expected_cols: usize| {
+            parse(sock, stmt, sql, &[]);
+            // Request binary result format code `1` on Bind to prove Bind result
+            // format codes do NOT alter COPY format (G stays overall=0, cols=0).
+            let mut b_body = [portal.as_bytes(), b"\0", stmt.as_bytes(), b"\0"].concat();
+            b_body.extend_from_slice(&0i16.to_be_bytes()); // param format count
+            b_body.extend_from_slice(&0i16.to_be_bytes()); // param value count
+            b_body.extend_from_slice(&1i16.to_be_bytes()); // result format count = 1
+            b_body.extend_from_slice(&1i16.to_be_bytes()); // binary result format
+            send(sock, b'B', &b_body);
+            send(sock, b'D', &[b"P".as_slice(), portal.as_bytes(), b"\0"].concat());
+            send(sock, b'H', b"");
+            assert_eq!(read(sock), (b'1', Vec::new()), "ParseComplete");
+            assert_eq!(read(sock), (b'2', Vec::new()), "BindComplete");
+            assert_eq!(read(sock), (b'n', Vec::new()), "Describe Portal -> NoData");
+            let mut e_body = [portal.as_bytes(), b"\0"].concat();
+            e_body.extend_from_slice(&0u32.to_be_bytes());
+            send(sock, b'E', &e_body);
+            send(sock, b'H', b"");
+            let (tag, body) = read(sock);
+            assert_eq!(
+                tag,
+                b'G',
+                "extended expected CopyInResponse G for `{sql}`, got `{}` ({:?})",
+                tag as char,
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(
+                body,
+                encode_copy_in_response(expected_cols, false).unwrap(),
+                "extended CopyInResponse G must remain format=0 for CSV"
+            );
+        };
+
+    let close_extended_stmt = |sock: &mut TcpStream, stmt: &str| {
+        let mut body = vec![b'S'];
+        body.extend_from_slice(stmt.as_bytes());
+        body.push(0);
+        send(sock, b'C', &body);
+        send(sock, b'S', b"");
+        let msgs = read_until_ready(sock);
+        assert_eq!(msgs[0], (b'3', Vec::new()));
+        assert_eq!(msgs.last().unwrap().1, b"I");
+    };
+
+    let reset_to_s0 = |sock: &mut TcpStream| {
+        pg10_ok(
+            sock,
+            "DELETE FROM public.wire_copy_in_csv_probe WHERE id <> 90",
+            b'I',
+        );
+        pg10_ok(sock, "DELETE FROM public.wire_copy_in_csv_onecol", b'I');
+    };
+
+    let assert_s0_everywhere = |a: &mut TcpStream, b: &mut TcpStream, m: &mut TcpStream| {
+        let expected_pg = vec![text_row(&[Some("90"), Some("base"), Some("7")])];
+        let qa = pg10_ok(
+            a,
+            "SELECT id, v, n FROM public.wire_copy_in_csv_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(ordered_pg_rows(&qa), expected_pg, "A must observe S0 only");
+        let qb = pg10_ok(
+            b,
+            "SELECT id, v, n FROM public.wire_copy_in_csv_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(ordered_pg_rows(&qb), expected_pg, "B must observe S0 only");
+        let qm = mysql_query(
+            m,
+            "SELECT id, v, n FROM test.wire_copy_in_csv_probe ORDER BY id",
+        );
+        assert_eq!(
+            qm,
+            vec![vec![
+                Some(b"90".to_vec()),
+                Some(b"base".to_vec()),
+                Some(b"7".to_vec()),
+            ]],
+            "MySQL must observe S0 only"
+        );
+    };
+
+    // Create baseline S0 tables outside transaction.
+    let mut setup_a = connect_pg(196610);
+    pg10_ok(
+        &mut setup_a,
+        "CREATE TABLE public.wire_copy_in_csv_probe (id integer PRIMARY KEY, v text, n integer NOT NULL DEFAULT 7)",
+        b'I',
+    );
+    pg10_ok(
+        &mut setup_a,
+        "INSERT INTO public.wire_copy_in_csv_probe VALUES (90, 'base', 7)",
+        b'I',
+    );
+    pg10_ok(
+        &mut setup_a,
+        "CREATE TABLE public.wire_copy_in_csv_onecol (v text)",
+        b'I',
+    );
+    send(&mut setup_a, b'X', b"");
+    let mut eof = [0u8; 1];
+    assert_eq!(setup_a.read(&mut eof).unwrap(), 0);
+
+    for (proto_label, version) in [("proto_3_0", 196608u32), ("proto_3_2", 196610u32)] {
+        let mut conn_a = connect_pg(version);
+        let mut conn_b = connect_pg(version);
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // 2a. Simple Query (Q) cross-frame default CSV with commas, doubled quotes,
+        //     quoted CRLF/LF/CR, multiline records, UTF-8 2/3/4-byte splits across
+        //     frames, empty `d` packets, unquoted empty NULL vs `""` empty string,
+        //     PG18 `\.` literal data, and final row without trailing newline.
+        start_simple_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_csv_probe (id, v, n) FROM STDIN WITH (FORMAT csv)",
+            3,
+        );
+        let targeted_csv_chunks: &[&[u8]] = &[
+            b"",                         // leading empty d
+            b"1,\"hello",                // split inside quoted field before comma
+            b", world\",10\r",           // split inside unquoted CRLF
+            b"",                         // empty d between CR and LF
+            b"\n2,\"say \"",             // split right between doubled quotes ""
+            b"\"hi\"\"\",20\n",          // closing doubled quote + LF
+            b"3,\"line1\r",              // split right between quoted CR and LF
+            b"\nline2\nline3\rline4",    // quoted LF + quoted CR inside single record
+            b"\",30\r",                  // CR-only record terminator
+            b"4,\"",                     // split inside quoted empty string ""
+            b"\",40\n5,",                // quoted "" vs unquoted empty NULL
+            b",50\n6,\"\xC3",            // 2-byte UTF-8 'é' byte 1 inside quote
+            b"\xA9,\xE4",                // 'é' byte 2 + comma + 3-byte '中' byte 1
+            b"\xB8",                     // '中' byte 2
+            b"\xAD\r\n\"\"\xF0",         // '中' byte 3 + quoted CRLF + "" + 4-byte '😀' byte 1
+            b"\x9F",                     // '😀' byte 2
+            b"\x98",                     // '😀' byte 3
+            b"\x80\"\"\",60\r\n",        // '😀' byte 4 + doubled quote + closing quote + CRLF
+            b"7,\\",                     // PG18 CSV `\.` unquoted split across frames
+            b".,70\n8,\"\\.\"",          // PG18 CSV `"\."` quoted literal
+            b",80\n9,\"no_eol,last\",89", // multi-row single d + no trailing newline
+            b"",                         // trailing empty d
+        ];
+        for chunk in targeted_csv_chunks {
+            send(&mut conn_a, b'd', chunk);
+        }
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 9\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/2a: COPY count must be 9 logical rows (not packets or physical lines)"
+        );
+
+        let expected_2a: &[(&str, Option<&str>, &str)] = &[
+            ("1", Some("hello, world"), "10"),
+            ("2", Some("say \"hi\""), "20"),
+            ("3", Some("line1\r\nline2\nline3\rline4"), "30"),
+            ("4", Some(""), "40"),
+            ("5", None, "50"),
+            ("6", Some("é,中\r\n\"😀\""), "60"),
+            ("7", Some("\\."), "70"),
+            ("8", Some("\\."), "80"),
+            ("9", Some("no_eol,last"), "89"),
+            ("90", Some("base"), "7"),
+        ];
+        let expected_2a_pg: Vec<Vec<u8>> = expected_2a
+            .iter()
+            .map(|(id, v, n)| text_row(&[Some(id), *v, Some(n)]))
+            .collect();
+        let expected_2a_mysql: Vec<Vec<Option<Vec<u8>>>> = expected_2a
+            .iter()
+            .map(|(id, v, n)| {
+                vec![
+                    Some(id.as_bytes().to_vec()),
+                    v.map(|s| s.as_bytes().to_vec()),
+                    Some(n.as_bytes().to_vec()),
+                ]
+            })
+            .collect();
+
+        let sel_a = pg10_ok(
+            &mut conn_a,
+            "SELECT id, v, n FROM public.wire_copy_in_csv_probe ORDER BY id",
+            b'I',
+        );
+        let desc_a = pg10_description(&sel_a[0].1);
+        assert_eq!(
+            desc_a
+                .iter()
+                .map(|(name, oid, _, _, _, _)| (name.as_str(), *oid))
+                .collect::<Vec<_>>(),
+            vec![("id", 23), ("v", 25), ("n", 23)],
+            "{proto_label}/2a: RowDescription OIDs mismatch"
+        );
+        assert_eq!(
+            ordered_pg_rows(&sel_a),
+            expected_2a_pg,
+            "{proto_label}/2a: A readback mismatch"
+        );
+        let sel_b = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_csv_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            ordered_pg_rows(&sel_b),
+            expected_2a_pg,
+            "{proto_label}/2a: independent B readback mismatch"
+        );
+        assert_eq!(
+            mysql_query(
+                &mut conn_mysql,
+                "SELECT id, v, n FROM test.wire_copy_in_csv_probe ORDER BY id",
+            ),
+            expected_2a_mysql,
+            "{proto_label}/2a: MySQL readback mismatch"
+        );
+
+        // Also verify legacy `COPY ... FROM STDIN CSV` syntax and column subset (DEFAULT applied).
+        start_simple_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_csv_probe (id, v) FROM STDIN CSV",
+            2,
+        );
+        send(&mut conn_a, b'd', b"10,\"legacy,csv\"\n11,\n12,\"\"\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 3\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/2a_legacy: COPY 3 mismatch"
+        );
+        let sel_legacy = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_csv_probe WHERE id IN (10, 11, 12) ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            ordered_pg_rows(&sel_legacy),
+            vec![
+                text_row(&[Some("10"), Some("legacy,csv"), Some("7")]),
+                text_row(&[Some("11"), None, Some("7")]),
+                text_row(&[Some("12"), Some(""), Some("7")]),
+            ],
+            "{proto_label}/2a_legacy: default + NULL vs empty string readback mismatch"
+        );
+        reset_to_s0(&mut conn_a);
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // 2b. 1-column table: PG 18 CSV lone `\.` line is literal data (NOT EOF),
+        //     empty line is NULL, `""` is empty string, and subsequent rows continue.
+        start_simple_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_csv_onecol FROM STDIN WITH (FORMAT csv)",
+            1,
+        );
+        for chunk in [
+            &b"1_first\n\\"[..],
+            b".\r",
+            b"\n\n",
+            b"\"\"\n",
+            b"5_after_dot\n",
+        ] {
+            send(&mut conn_a, b'd', chunk);
+        }
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 5\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/2b: 1-col CSV must import all 5 rows including literal \\."
+        );
+        let one_a = pg10_ok(
+            &mut conn_a,
+            "SELECT v, CASE WHEN v IS NULL THEN 'IS_NULL' WHEN v = '' THEN 'IS_EMPTY' ELSE v END FROM public.wire_copy_in_csv_onecol ORDER BY CASE WHEN v IS NULL THEN 1 ELSE 0 END, v",
+            b'I',
+        );
+        let expected_one = vec![
+            text_row(&[Some(""), Some("IS_EMPTY")]),
+            text_row(&[Some("1_first"), Some("1_first")]),
+            text_row(&[Some("5_after_dot"), Some("5_after_dot")]),
+            text_row(&[Some("\\."), Some("\\.")]),
+            text_row(&[None, Some("IS_NULL")]),
+        ];
+        assert_eq!(
+            ordered_pg_rows(&one_a),
+            expected_one,
+            "{proto_label}/2b: 1-col readback on A mismatch"
+        );
+        let one_b = pg10_ok(
+            &mut conn_b,
+            "SELECT v, CASE WHEN v IS NULL THEN 'IS_NULL' WHEN v = '' THEN 'IS_EMPTY' ELSE v END FROM public.wire_copy_in_csv_onecol ORDER BY CASE WHEN v IS NULL THEN 1 ELSE 0 END, v",
+            b'I',
+        );
+        assert_eq!(
+            ordered_pg_rows(&one_b),
+            expected_one,
+            "{proto_label}/2b: 1-col readback on B mismatch"
+        );
+        reset_to_s0(&mut conn_a);
+
+        // 2c. Extended Query (P/B/D/E/H/S) cross-frame CSV COPY IN (even with
+        //     binary Bind result format code 1).
+        start_extended_copy_in(
+            &mut conn_a,
+            "st_csv_ext",
+            "p_csv_ext",
+            "COPY public.wire_copy_in_csv_probe (id, v, n) FROM STDIN WITH (FORMAT csv)",
+            3,
+        );
+        for chunk in [
+            &b"21,\"ext,row1\r"[..],
+            b"\n\"\"quoted\"\"\",210\n",
+            b"22,,220\n23,\"\",230\n",
+            b"24,\\.,240\r\n25,\"\xE4",
+            b"\xB8\xAD\xF0\x9F\x98\x80\",250",
+        ] {
+            send(&mut conn_a, b'd', chunk);
+        }
+        send(&mut conn_a, b'c', b"");
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 5\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/2c: extended CSV COPY must return COPY 5 + Z(I)"
+        );
+        close_extended_stmt(&mut conn_a, "st_csv_ext");
+
+        let expected_2c = vec![
+            text_row(&[Some("21"), Some("ext,row1\r\n\"quoted\""), Some("210")]),
+            text_row(&[Some("22"), None, Some("220")]),
+            text_row(&[Some("23"), Some(""), Some("230")]),
+            text_row(&[Some("24"), Some("\\."), Some("240")]),
+            text_row(&[Some("25"), Some("中😀"), Some("250")]),
+            text_row(&[Some("90"), Some("base"), Some("7")]),
+        ];
+        let ext_b = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_csv_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            ordered_pg_rows(&ext_b),
+            expected_2c,
+            "{proto_label}/2c: extended CSV readback on B mismatch"
+        );
+        reset_to_s0(&mut conn_a);
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // 2d. Failure after good CSV rows -> atomic rollback (no partial rows),
+        //     both Simple Q and Extended P/B/E/S, in implicit (I) and explicit (T->E->ROLLBACK).
+        let rollback_cases: &[(&str, &[&[u8]], &str)] = &[
+            (
+                "unterminated_quote_after_good_rows",
+                &[
+                    b"31,\"good,row1\",310\n",
+                    b"32,\"good\r\nrow2\",320\n",
+                    b"33,\"unterminated\nstill_inside_quote",
+                ],
+                "22P04",
+            ),
+            (
+                "malformed_trailing_after_quote_with_inflight_tail",
+                &[
+                    b"31,\"good,row1\",310\n",
+                    b"32,\"bad\"tail,320\n",
+                    b"33,\"in_flight_ignored\",330\n",
+                ],
+                "22P04",
+            ),
+            (
+                "lone_dot_line_not_eof_on_3col",
+                &[b"31,\"good,row1\",310\n", b"\\.\n"],
+                "22P04",
+            ),
+            (
+                "quoted_empty_into_integer",
+                &[b"31,\"good,row1\",310\n", b"32,\"ok\",\"\"\n"],
+                "22P02",
+            ),
+            (
+                "unquoted_null_into_not_null_col",
+                &[b"31,\"good,row1\",310\n", b"32,\"ok\",\n"],
+                "23502",
+            ),
+            (
+                "invalid_utf8_in_quoted_field",
+                &[b"31,\"good,row1\",310\n", b"32,\"bad\xFF\",320\n"],
+                "22021",
+            ),
+            (
+                "nul_byte_in_quoted_field",
+                &[b"31,\"good,row1\",310\n", b"32,\"a\0b\",320\n"],
+                "22021",
+            ),
+        ];
+
+        for (case_name, chunks, expected_state) in rollback_cases {
+            // Simple Query Q in implicit transaction (I -> E -> Z(I))
+            start_simple_copy_in(
+                &mut conn_a,
+                "COPY public.wire_copy_in_csv_probe (id, v, n) FROM STDIN WITH (FORMAT csv)",
+                3,
+            );
+            for chunk in *chunks {
+                send(&mut conn_a, b'd', chunk);
+            }
+            send(&mut conn_a, b'c', b"");
+            let msgs = read_until_ready(&mut conn_a);
+            assert_eq!(
+                msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/2d/Q/{case_name}: must return [E, Z] without C"
+            );
+            assert_eq!(
+                error_state(&msgs[0].1),
+                Some(*expected_state),
+                "{proto_label}/2d/Q/{case_name}: SQLSTATE mismatch, body={:?}",
+                String::from_utf8_lossy(&msgs[0].1)
+            );
+            assert_eq!(msgs[1].1, b"I", "{proto_label}/2d/Q/{case_name}: Z must be I");
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+            // Extended Query in implicit transaction (P/B/D/E/H -> G -> d* -> c -> S -> [E, Z(I)])
+            start_extended_copy_in(
+                &mut conn_a,
+                "st_csv_fail",
+                "p_csv_fail",
+                "COPY public.wire_copy_in_csv_probe (id, v, n) FROM STDIN WITH (FORMAT csv)",
+                3,
+            );
+            for chunk in *chunks {
+                send(&mut conn_a, b'd', chunk);
+            }
+            send(&mut conn_a, b'c', b"");
+            send(&mut conn_a, b'S', b"");
+            let ext_msgs = read_until_ready(&mut conn_a);
+            assert_eq!(
+                ext_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/2d/Ext/{case_name}: must return [E, Z] without C"
+            );
+            assert_eq!(
+                error_state(&ext_msgs[0].1),
+                Some(*expected_state),
+                "{proto_label}/2d/Ext/{case_name}: SQLSTATE mismatch"
+            );
+            assert_eq!(
+                ext_msgs[1].1, b"I",
+                "{proto_label}/2d/Ext/{case_name}: Z must be I"
+            );
+            close_extended_stmt(&mut conn_a, "st_csv_fail");
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+        }
+
+        // Explicit transaction T -> unterminated quote failure -> E -> 25P02 -> ROLLBACK -> I,
+        // verified on both Simple Q and Extended Query.
+        for mode in ["Q", "Ext"] {
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            pg10_ok(
+                &mut conn_a,
+                "INSERT INTO public.wire_copy_in_csv_probe VALUES (40, 'pre_copy_in_tx', 40)",
+                b'T',
+            );
+            if mode == "Q" {
+                start_simple_copy_in(
+                    &mut conn_a,
+                    "COPY public.wire_copy_in_csv_probe (id, v, n) FROM STDIN WITH (FORMAT csv)",
+                    3,
+                );
+            } else {
+                start_extended_copy_in(
+                    &mut conn_a,
+                    "st_csv_tx_fail",
+                    "p_csv_tx_fail",
+                    "COPY public.wire_copy_in_csv_probe (id, v, n) FROM STDIN WITH (FORMAT csv)",
+                    3,
+                );
+            }
+            send(&mut conn_a, b'd', b"41,\"good_in_tx\",41\n");
+            send(&mut conn_a, b'd', b"42,\"unterminated_in_tx");
+            send(&mut conn_a, b'c', b"");
+            if mode == "Ext" {
+                send(&mut conn_a, b'S', b"");
+            }
+            let fail_msgs = read_until_ready(&mut conn_a);
+            assert_eq!(
+                fail_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/2d/tx_{mode}: must return [E, Z]"
+            );
+            assert_eq!(error_state(&fail_msgs[0].1), Some("22P04"));
+            assert_eq!(
+                fail_msgs[1].1, b"E",
+                "{proto_label}/2d/tx_{mode}: failed COPY inside BEGIN must enter E"
+            );
+
+            // Subsequent COPY inside E must fail pre-G with 25P02.
+            let aborted = simple_query(
+                &mut conn_a,
+                "COPY public.wire_copy_in_csv_probe (id, v, n) FROM STDIN WITH (FORMAT csv)",
+            );
+            assert_eq!(
+                aborted.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z']
+            );
+            assert_eq!(error_state(&aborted[0].1), Some("25P02"));
+            assert_eq!(aborted[1].1, b"E");
+
+            pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+            if mode == "Ext" {
+                close_extended_stmt(&mut conn_a, "st_csv_tx_fail");
+            }
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+        }
+
+        // 2e. Explicit BEGIN visibility: A sees uncommitted CSV rows, B sees only S0
+        //     until COMMIT; ROLLBACK variant leaves S0.
+        pg10_ok(&mut conn_a, "BEGIN", b'T');
+        start_simple_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_csv_probe (id, v, n) FROM STDIN WITH (FORMAT csv)",
+            3,
+        );
+        send(&mut conn_a, b'd', b"51,\"tx,multi\r\nline\",51\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"T".to_vec())]
+        );
+        let a_in_tx = pg10_ok(
+            &mut conn_a,
+            "SELECT id, v, n FROM public.wire_copy_in_csv_probe ORDER BY id",
+            b'T',
+        );
+        assert_eq!(
+            ordered_pg_rows(&a_in_tx),
+            vec![
+                text_row(&[Some("51"), Some("tx,multi\r\nline"), Some("51")]),
+                text_row(&[Some("90"), Some("base"), Some("7")]),
+            ],
+            "{proto_label}/2e: A must see uncommitted CSV row"
+        );
+        let b_before_commit = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_csv_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            ordered_pg_rows(&b_before_commit),
+            vec![text_row(&[Some("90"), Some("base"), Some("7")])],
+            "{proto_label}/2e: B must still see only S0 before COMMIT"
+        );
+        pg10_ok(&mut conn_a, "COMMIT", b'I');
+        let b_after_commit = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_csv_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            ordered_pg_rows(&b_after_commit),
+            vec![
+                text_row(&[Some("51"), Some("tx,multi\r\nline"), Some("51")]),
+                text_row(&[Some("90"), Some("base"), Some("7")]),
+            ],
+            "{proto_label}/2e: B must see committed CSV row"
+        );
+        reset_to_s0(&mut conn_a);
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // 2f. Pre-G rejections for still-unopened CSV options (FORCE_NULL / FORCE_NOT_NULL)
+        //     stay enforced. (CSV HEADER / HEADER MATCH are opened and verified in
+        //     `pg_copy_09`; FORMAT binary is opened and verified in `pg_copy_10`.)
+        for (label, sql) in [
+            (
+                "csv_force_null_unopened",
+                "COPY public.wire_copy_in_csv_probe FROM STDIN WITH (FORMAT csv, FORCE_NULL (v))",
+            ),
+            (
+                "csv_force_not_null_unopened",
+                "COPY public.wire_copy_in_csv_probe FROM STDIN WITH (FORMAT csv, FORCE_NOT_NULL (v))",
+            ),
+        ] {
+            let msgs = simple_query(&mut conn_a, sql);
+            assert_eq!(
+                msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/2f/{label}: must reject pre-G without G"
+            );
+            assert_eq!(error_state(&msgs[0].1), Some("0A000"));
+            assert_eq!(msgs[1].1, b"I");
+        }
+
+        // 2g. Mid-COPY disconnect (EOF inside quoted record after good CSV row)
+        //     must not commit partial rows; fresh connection A2 succeeds cleanly.
+        {
+            let mut conn_a2 = connect_pg(version);
+            start_simple_copy_in(
+                &mut conn_a2,
+                "COPY public.wire_copy_in_csv_probe (id, v, n) FROM STDIN WITH (FORMAT csv)",
+                3,
+            );
+            send(&mut conn_a2, b'd', b"61,\"good_before_eof\",61\n62,\"open_quote");
+            drop(conn_a2);
+        }
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+        let mut conn_a2 = connect_pg(version);
+        start_simple_copy_in(
+            &mut conn_a2,
+            "COPY public.wire_copy_in_csv_probe (id, v, n) FROM STDIN WITH (FORMAT csv)",
+            3,
+        );
+        send(&mut conn_a2, b'd', b"63,\"reconnected,csv\",63\n");
+        send(&mut conn_a2, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a2),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        reset_to_s0(&mut conn_a2);
+        assert_s0_everywhere(&mut conn_a2, &mut conn_b, &mut conn_mysql);
+
+        for sock in [&mut conn_a, &mut conn_b, &mut conn_a2] {
+            send(sock, b'X', b"");
+            assert_eq!(sock.read(&mut eof).unwrap(), 0);
+        }
+    }
+
+    // 3. Clean up fixture tables outside transaction, close all connections & server,
+    //    and confirm PG service resource counts return to (0, 0, 0).
+    let mut cleanup_a = connect_pg(196610);
+    pg10_ok(
+        &mut cleanup_a,
+        "DROP TABLE public.wire_copy_in_csv_probe",
+        b'I',
+    );
+    pg10_ok(
+        &mut cleanup_a,
+        "DROP TABLE public.wire_copy_in_csv_onecol",
+        b'I',
+    );
+    send(&mut cleanup_a, b'X', b"");
+    assert_eq!(cleanup_a.read(&mut eof).unwrap(), 0);
+    drop(conn_mysql);
+    server.0.close();
+    assert_eq!(pg_service.resource_counts(), (0, 0, 0));
+    assert!(TcpStream::connect(pg_addr).is_err());
+    assert!(TcpStream::connect(mysql_addr).is_err());
+}
+
+#[test]
+fn pg_copy_09() {
+    use crate::pg_client_integration_test::{mysql_handshake, mysql_query};
+    use crate::pg_copy::{
+        CopyCsvDecoder, CopyEncoding, CopyHeader, encode_copy_in_response, validate_copy_in_open,
+    };
+
+    struct CopyCsvOptTestDriver;
+    impl crate::server::ServerDriver for CopyCsvOptTestDriver {
+        fn name(&self) -> &str {
+            "tidb"
+        }
+    }
+    struct CopyCsvOptTestDomain;
+    impl crate::server::Domain for CopyCsvOptTestDomain {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            1
+        }
+    }
+
+    // =========================================================================
+    // 1. Pure parser, option validation, capability gating, and CopyCsvDecoder
+    //    unit tests for HEADER, HEADER MATCH, QUOTE, ESCAPE, DELIMITER, NULL,
+    //    ENCODING, and explicit pre-G rejection of un-opened FORCE_NULL /
+    //    FORCE_NOT_NULL.
+    // =========================================================================
+    {
+        // 1a. Valid CSV COPY IN option syntax (modern & legacy) parses and opens.
+        let valid_open_cases: &[(&str, CopyHeader, u8, u8, u8, &str)] = &[
+            (
+                "COPY public.t FROM STDIN WITH (FORMAT csv, HEADER)",
+                CopyHeader::On,
+                b',',
+                b'"',
+                b'"',
+                "",
+            ),
+            (
+                "COPY public.t FROM STDIN WITH (FORMAT csv, HEADER true)",
+                CopyHeader::On,
+                b',',
+                b'"',
+                b'"',
+                "",
+            ),
+            (
+                "COPY public.t FROM STDIN WITH (FORMAT csv, HEADER 'on')",
+                CopyHeader::On,
+                b',',
+                b'"',
+                b'"',
+                "",
+            ),
+            (
+                "COPY public.t FROM STDIN WITH (FORMAT csv, HEADER 1)",
+                CopyHeader::On,
+                b',',
+                b'"',
+                b'"',
+                "",
+            ),
+            (
+                "COPY public.t FROM STDIN WITH (FORMAT csv, HEADER false)",
+                CopyHeader::Off,
+                b',',
+                b'"',
+                b'"',
+                "",
+            ),
+            (
+                "COPY public.t FROM STDIN WITH (FORMAT csv, HEADER 0)",
+                CopyHeader::Off,
+                b',',
+                b'"',
+                b'"',
+                "",
+            ),
+            (
+                "COPY public.t FROM STDIN WITH (FORMAT csv, HEADER match)",
+                CopyHeader::Match,
+                b',',
+                b'"',
+                b'"',
+                "",
+            ),
+            (
+                "COPY public.t FROM STDIN WITH (FORMAT csv, HEADER 'MATCH')",
+                CopyHeader::Match,
+                b',',
+                b'"',
+                b'"',
+                "",
+            ),
+            (
+                "COPY public.t FROM STDIN WITH (FORMAT csv, QUOTE '''')",
+                CopyHeader::Off,
+                b',',
+                b'\'',
+                b'\'',
+                "",
+            ),
+            (
+                "COPY public.t FROM STDIN WITH (FORMAT csv, DELIMITER ';', QUOTE '~', ESCAPE '$', NULL '∅', HEADER match, ENCODING 'UNICODE')",
+                CopyHeader::Match,
+                b';',
+                b'~',
+                b'$',
+                "∅",
+            ),
+            (
+                "COPY public.t FROM STDIN WITH (FORMAT csv, DELIMITER '|', QUOTE '\"', ESCAPE '|', NULL 'NIL')",
+                CopyHeader::Off,
+                b'|',
+                b'"',
+                b'|',
+                "NIL",
+            ),
+            (
+                "COPY public.t FROM STDIN CSV HEADER DELIMITER '|' NULL 'NA' QUOTE '''' ESCAPE '\\' ENCODING 'UTF8'",
+                CopyHeader::On,
+                b'|',
+                b'\'',
+                b'\\',
+                "NA",
+            ),
+            (
+                "COPY public.t FROM STDIN WITH CSV HEADER DELIMITER AS ';' NULL AS 'NIL' QUOTE AS '~' ESCAPE AS '$'",
+                CopyHeader::On,
+                b';',
+                b'~',
+                b'$',
+                "NIL",
+            ),
+            (
+                "COPY public.t FROM STDIN USING DELIMITERS '|' WITH CSV HEADER QUOTE ''''",
+                CopyHeader::On,
+                b'|',
+                b'\'',
+                b'\'',
+                "",
+            ),
+        ];
+        for (sql, want_hdr, want_delim, want_quote, want_escape, want_null) in valid_open_cases {
+            let directive = crate::pg_sql::parse_copy_directive(sql)
+                .unwrap_or_else(|e| panic!("valid CSV option SQL must parse: `{sql}`: {e:?}"))
+                .expect("COPY must return Some");
+            let stmt = validate_copy_in_open(&directive)
+                .unwrap_or_else(|e| panic!("valid CSV option SQL must open: `{sql}`: {e:?}"));
+            assert_eq!(stmt.options.effective_header(), *want_hdr, "{sql}");
+            assert_eq!(stmt.options.effective_delimiter(), *want_delim, "{sql}");
+            assert_eq!(stmt.options.effective_quote(), *want_quote, "{sql}");
+            assert_eq!(stmt.options.effective_escape(), *want_escape, "{sql}");
+            assert_eq!(stmt.options.effective_null(), *want_null, "{sql}");
+            assert_eq!(
+                stmt.options.effective_encoding("UTF8"),
+                Ok(CopyEncoding::Utf8),
+                "{sql}"
+            );
+        }
+
+        // 1b. Invalid / conflicting CSV options rejected at parse/validation time
+        //     with exact SQLSTATE and non-None source position.
+        let invalid_parse_cases: &[(&str, &str, &str)] = &[
+            (
+                "delim_eq_quote_explicit",
+                "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER '|', QUOTE '|')",
+                "0A000",
+            ),
+            (
+                "delim_eq_default_quote",
+                "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER '\"')",
+                "0A000",
+            ),
+            (
+                "quote_eq_default_delim",
+                "COPY t FROM STDIN WITH (FORMAT csv, QUOTE ',')",
+                "0A000",
+            ),
+            (
+                "null_contains_custom_delim",
+                "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER '|', NULL 'a|b')",
+                "0A000",
+            ),
+            (
+                "null_contains_custom_quote",
+                "COPY t FROM STDIN WITH (FORMAT csv, QUOTE '''', NULL 'a''b')",
+                "0A000",
+            ),
+            (
+                "null_contains_default_quote",
+                "COPY t FROM STDIN WITH (FORMAT csv, NULL 'a\"b')",
+                "0A000",
+            ),
+            (
+                "quote_empty",
+                "COPY t FROM STDIN WITH (FORMAT csv, QUOTE '')",
+                "0A000",
+            ),
+            (
+                "quote_two_bytes",
+                "COPY t FROM STDIN WITH (FORMAT csv, QUOTE 'ab')",
+                "0A000",
+            ),
+            (
+                "quote_multibyte_utf8",
+                "COPY t FROM STDIN WITH (FORMAT csv, QUOTE 'é')",
+                "0A000",
+            ),
+            (
+                "quote_newline",
+                "COPY t FROM STDIN WITH (FORMAT csv, QUOTE E'\\n')",
+                "0A000",
+            ),
+            (
+                "quote_cr",
+                "COPY t FROM STDIN WITH (FORMAT csv, QUOTE E'\\r')",
+                "0A000",
+            ),
+            (
+                "escape_empty",
+                "COPY t FROM STDIN WITH (FORMAT csv, ESCAPE '')",
+                "0A000",
+            ),
+            (
+                "escape_two_bytes",
+                "COPY t FROM STDIN WITH (FORMAT csv, ESCAPE 'ab')",
+                "0A000",
+            ),
+            (
+                "escape_multibyte_utf8",
+                "COPY t FROM STDIN WITH (FORMAT csv, ESCAPE 'é')",
+                "0A000",
+            ),
+            (
+                "delim_empty",
+                "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER '')",
+                "0A000",
+            ),
+            (
+                "delim_cr",
+                "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER E'\\r')",
+                "0A000",
+            ),
+            (
+                "null_newline",
+                "COPY t FROM STDIN WITH (FORMAT csv, NULL E'a\\nb')",
+                "0A000",
+            ),
+            (
+                "header_invalid_word",
+                "COPY t FROM STDIN WITH (FORMAT csv, HEADER bogus)",
+                "22023",
+            ),
+            (
+                "header_invalid_number",
+                "COPY t FROM STDIN WITH (FORMAT csv, HEADER 2)",
+                "22023",
+            ),
+            (
+                "duplicate_header_match",
+                "COPY t FROM STDIN WITH (FORMAT csv, HEADER true, HEADER match)",
+                "42601",
+            ),
+            (
+                "duplicate_quote",
+                "COPY t FROM STDIN WITH (FORMAT csv, QUOTE '\"', QUOTE '''')",
+                "42601",
+            ),
+            (
+                "duplicate_escape",
+                "COPY t FROM STDIN WITH (FORMAT csv, ESCAPE '\"', ESCAPE '\\')",
+                "42601",
+            ),
+            (
+                "header_match_on_to",
+                "COPY t TO STDOUT WITH (FORMAT csv, HEADER match)",
+                "0A000",
+            ),
+            (
+                "unsupported_csv_encoding",
+                "COPY t FROM STDIN WITH (FORMAT csv, ENCODING 'LATIN1')",
+                "0A000",
+            ),
+            (
+                "invalid_csv_encoding",
+                "COPY t FROM STDIN WITH (FORMAT csv, ENCODING 'NO_SUCH_ENC')",
+                "22023",
+            ),
+        ];
+        for (name, sql, expected_state) in invalid_parse_cases {
+            let err = crate::pg_sql::parse_copy_directive(sql)
+                .expect_err(&format!("invalid CSV option `{name}` must fail: {sql}"));
+            assert_eq!(
+                err.state, *expected_state,
+                "invalid CSV option `{name}` SQLSTATE mismatch: {err:?}"
+            );
+            assert!(
+                err.pg_position(sql).is_some(),
+                "invalid CSV option `{name}` must carry source position"
+            );
+        }
+
+        // Un-opened options (FORCE_NULL / FORCE_NOT_NULL, text HEADER) parse cleanly
+        // and explicitly reject pre-G with 0A000 at validate_copy_in_open.
+        for (name, sql) in [
+            (
+                "force_null_col",
+                "COPY public.t FROM STDIN WITH (FORMAT csv, FORCE_NULL (v))",
+            ),
+            (
+                "force_null_star",
+                "COPY public.t FROM STDIN WITH (FORMAT csv, FORCE_NULL *)",
+            ),
+            (
+                "force_not_null_col",
+                "COPY public.t FROM STDIN WITH (FORMAT csv, FORCE_NOT_NULL (v))",
+            ),
+            (
+                "force_not_null_star",
+                "COPY public.t FROM STDIN WITH (FORMAT csv, FORCE_NOT_NULL *)",
+            ),
+            (
+                "force_not_null_legacy",
+                "COPY public.t FROM STDIN CSV FORCE NOT NULL v",
+            ),
+            (
+                "text_header_true",
+                "COPY public.t FROM STDIN WITH (FORMAT text, HEADER true)",
+            ),
+            (
+                "text_header_match",
+                "COPY public.t FROM STDIN WITH (FORMAT text, HEADER match)",
+            ),
+        ] {
+            let directive = crate::pg_sql::parse_copy_directive(sql)
+                .unwrap_or_else(|e| panic!("`{name}` should parse into AST: {e:?}"))
+                .expect("COPY must return Some");
+            let err = validate_copy_in_open(&directive)
+                .expect_err(&format!("`{name}` must reject pre-G with 0A000"));
+            assert_eq!(err.state, "0A000", "`{name}` SQLSTATE mismatch: {err:?}");
+            assert!(
+                err.pg_position(sql).is_some(),
+                "`{name}` rejection must carry source position"
+            );
+        }
+
+        // 1c. CopyCsvDecoder unit tests for HEADER true (CopyHeader::On).
+        {
+            let cols = || vec!["id".into(), "v".into(), "n".into()];
+
+            // Arbitrary header (including different names / wrong column count /
+            // multiline quoted header) is skipped and NOT counted as a data row.
+            let payload = b"\"ignored\r\nheader_col\"\r\n1,\"row1\",10\n2,,20";
+            let mut dec = CopyCsvDecoder::new(b',', Vec::new(), b'"', b'"', cols())
+                .with_header(CopyHeader::On);
+            assert_eq!(dec.header(), CopyHeader::On);
+            assert!(!dec.header_consumed());
+            let mut rows = Vec::new();
+            for &b in payload {
+                rows.extend(dec.feed(&[]).unwrap());
+                rows.extend(dec.feed(&[b]).unwrap());
+            }
+            if let Some(last) = dec.finish().unwrap() {
+                rows.push(last);
+            }
+            assert!(dec.header_consumed());
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Some("1".into()), Some("row1".into()), Some("10".into())],
+                    vec![Some("2".into()), None, Some("20".into())],
+                ],
+                "HEADER true must skip multiline header and decode only data rows"
+            );
+
+            // Empty first line skipped as header; following data row imported.
+            let mut dec = CopyCsvDecoder::new(b',', Vec::new(), b'"', b'"', cols())
+                .with_header(CopyHeader::On);
+            assert_eq!(
+                dec.feed(b"\n1,after_empty_hdr,10\n").unwrap(),
+                vec![vec![
+                    Some("1".into()),
+                    Some("after_empty_hdr".into()),
+                    Some("10".into()),
+                ]]
+            );
+            assert_eq!(dec.finish().unwrap(), None);
+
+            // Header-only (with and without trailing newline) & 0-byte empty stream -> 0 rows.
+            for input in [b"".as_slice(), b"id,v,n", b"id,v,n\n", b"id,v,n\r\n"] {
+                let mut dec = CopyCsvDecoder::new(b',', Vec::new(), b'"', b'"', cols())
+                    .with_header(CopyHeader::On);
+                let mut got = dec.feed(input).unwrap();
+                if let Some(last) = dec.finish().unwrap() {
+                    got.push(last);
+                }
+                assert!(
+                    got.is_empty(),
+                    "HEADER true header-only/empty input {:?} must emit 0 rows",
+                    String::from_utf8_lossy(input)
+                );
+            }
+
+            // HEADER true still enforces UTF-8, NUL, quote termination, and buffer limit.
+            for (name, bad, expected) in [
+                ("hdr_invalid_utf8", b"id,\xFF,n\n1,a,10\n".as_slice(), "22021"),
+                ("hdr_nul_byte", b"id,a\0b,n\n1,a,10\n".as_slice(), "22021"),
+                (
+                    "hdr_unterminated_quote",
+                    b"\"id,v,n\n1,a,10\n".as_slice(),
+                    "22P04",
+                ),
+            ] {
+                let mut dec = CopyCsvDecoder::new(b',', Vec::new(), b'"', b'"', cols())
+                    .with_header(CopyHeader::On);
+                let err = dec
+                    .feed(bad)
+                    .and_then(|_| dec.finish().map(|_| ()))
+                    .expect_err(&format!("HEADER true case `{name}` must fail"));
+                assert_eq!(err.state, expected, "HEADER true `{name}` SQLSTATE mismatch");
+            }
+            let mut bounded = CopyCsvDecoder::with_max_line_bytes(
+                b',',
+                Vec::new(),
+                b'"',
+                b'"',
+                cols(),
+                6,
+            )
+            .with_header(CopyHeader::On);
+            assert_eq!(bounded.feed(b"1234567\n").unwrap_err().state, "54000");
+        }
+
+        // 1d. CopyCsvDecoder unit tests for HEADER match (CopyHeader::Match).
+        {
+            let special_cols = || vec!["col;1".into(), "a~b$c".into(), "中文列".into()];
+            let payload =
+                "~col;1~;~a$~b$$c~;中文列\r\n1;~val;1~;NA\n2;~~;~NA~".as_bytes();
+            let mut dec = CopyCsvDecoder::new(
+                b';',
+                b"NA".to_vec(),
+                b'~',
+                b'$',
+                special_cols(),
+            )
+            .with_header(CopyHeader::Match);
+            let mut rows = Vec::new();
+            for &b in payload {
+                rows.extend(dec.feed(&[b]).unwrap());
+            }
+            if let Some(last) = dec.finish().unwrap() {
+                rows.push(last);
+            }
+            assert!(dec.header_consumed());
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Some("1".into()), Some("val;1".into()), None],
+                    vec![Some("2".into()), Some("".into()), Some("NA".into())],
+                ],
+                "HEADER match with custom DELIMITER/QUOTE/ESCAPE/NULL/UTF-8 mismatch"
+            );
+
+            // NULL string equal to column name: quoted `"id"` matches; unquoted `id` is NULL -> fails 22P04.
+            let cols = || vec!["id".into(), "v".into()];
+            let mut ok_quoted_null =
+                CopyCsvDecoder::new(b',', b"id".to_vec(), b'"', b'"', cols())
+                    .with_header(CopyHeader::Match);
+            assert_eq!(
+                ok_quoted_null.feed(b"\"id\",v\n1,ok\n").unwrap(),
+                vec![vec![Some("1".into()), Some("ok".into())]]
+            );
+            let mut bad_unquoted_null =
+                CopyCsvDecoder::new(b',', b"id".to_vec(), b'"', b'"', cols())
+                    .with_header(CopyHeader::Match);
+            assert_eq!(
+                bad_unquoted_null.feed(b"id,v\n1,ok\n").unwrap_err().state,
+                "22P04"
+            );
+
+            // Header-only matching & 0-byte empty stream -> 0 rows.
+            for input in [b"".as_slice(), b"id,v", b"id,v\n"] {
+                let mut dec = CopyCsvDecoder::new(b',', Vec::new(), b'"', b'"', cols())
+                    .with_header(CopyHeader::Match);
+                let mut got = dec.feed(input).unwrap();
+                if let Some(last) = dec.finish().unwrap() {
+                    got.push(last);
+                }
+                assert!(got.is_empty());
+            }
+
+            // HEADER match rejection cases: every mismatch returns 22P04 and yields NO rows.
+            for (name, bad) in [
+                ("wrong_name", b"id,wrong\n1,good\n".as_slice()),
+                ("wrong_name_no_eol", b"id,wrong".as_slice()),
+                ("wrong_case", b"ID,v\n1,good\n".as_slice()),
+                ("swapped_order", b"v,id\n1,good\n".as_slice()),
+                ("extra_whitespace", b" id ,v\n1,good\n".as_slice()),
+                ("too_few_cols", b"id\n1,good\n".as_slice()),
+                ("too_many_cols", b"id,v,extra\n1,good\n".as_slice()),
+                ("empty_line", b"\n1,good\n".as_slice()),
+                ("null_field_in_header", b",v\n1,good\n".as_slice()),
+                ("malformed_quote_in_header", b"\"id\"x,v\n1,good\n".as_slice()),
+            ] {
+                let mut dec = CopyCsvDecoder::new(b',', Vec::new(), b'"', b'"', cols())
+                    .with_header(CopyHeader::Match);
+                let err = dec
+                    .feed(bad)
+                    .and_then(|_| dec.finish().map(|_| ()))
+                    .expect_err(&format!("HEADER match case `{name}` must fail"));
+                assert_eq!(
+                    err.state, "22P04",
+                    "HEADER match `{name}` SQLSTATE mismatch: {err:?}"
+                );
+            }
+        }
+
+        // 1e. CopyCsvDecoder unit tests for custom QUOTE / ESCAPE / DELIMITER / NULL
+        //     combinations (default ESCAPE=QUOTE, custom ESCAPE=DELIMITER, space
+        //     delimiter, multibyte UTF-8 NULL, distinguishing NULL vs empty string).
+        {
+            let cols = || vec!["id".into(), "v".into(), "n".into()];
+
+            // QUOTE '\'' with default ESCAPE = '\'' (doubled single quotes).
+            let mut dec = CopyCsvDecoder::new(b',', Vec::new(), b'\'', b'\'', cols());
+            let mut rows = Vec::new();
+            for &b in b"1,'it''s ''fine''',10\n2,'',20\n3,,30\n" {
+                rows.extend(dec.feed(&[b]).unwrap());
+            }
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Some("1".into()), Some("it's 'fine'".into()), Some("10".into())],
+                    vec![Some("2".into()), Some("".into()), Some("20".into())],
+                    vec![Some("3".into()), None, Some("30".into())],
+                ]
+            );
+
+            // DELIMITER ' ', QUOTE '|', ESCAPE '$', NULL 'NA': empty unquoted field is "" (NOT NULL).
+            let mut dec = CopyCsvDecoder::new(b' ', b"NA".to_vec(), b'|', b'$', cols());
+            let mut rows = Vec::new();
+            for &b in b"1 |a b $|c$| $$d| 10\n2 NA 20\n3 |NA| 30\n4  40\n5 || 50\n" {
+                rows.extend(dec.feed(&[b]).unwrap());
+            }
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Some("1".into()), Some("a b |c| $d".into()), Some("10".into())],
+                    vec![Some("2".into()), None, Some("20".into())],
+                    vec![Some("3".into()), Some("NA".into()), Some("30".into())],
+                    vec![Some("4".into()), Some("".into()), Some("40".into())],
+                    vec![Some("5".into()), Some("".into()), Some("50".into())],
+                ]
+            );
+
+            // ESCAPE == DELIMITER ('|'), QUOTE '"': `|"` and `||` inside quotes, `|` delimiter outside.
+            let mut dec = CopyCsvDecoder::new(b'|', b"NIL".to_vec(), b'"', b'|', cols());
+            assert_eq!(
+                dec.feed(b"1|\"a|\"b||c|x\"|10\n2|NIL|20\n3|\"NIL\"|30\n")
+                    .unwrap(),
+                vec![
+                    vec![Some("1".into()), Some("a\"b|c|x".into()), Some("10".into())],
+                    vec![Some("2".into()), None, Some("20".into())],
+                    vec![Some("3".into()), Some("NIL".into()), Some("30".into())],
+                ]
+            );
+
+            // Multibyte UTF-8 NULL '∅' split byte-by-byte across chunks.
+            let mut dec = CopyCsvDecoder::new(b';', "∅".as_bytes().to_vec(), b'"', b'"', cols());
+            let mut rows = Vec::new();
+            for &b in "1;∅;10\n2;\"∅\";20\n3;;30\n".as_bytes() {
+                rows.extend(dec.feed(&[b]).unwrap());
+            }
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Some("1".into()), None, Some("10".into())],
+                    vec![Some("2".into()), Some("∅".into()), Some("20".into())],
+                    vec![Some("3".into()), Some("".into()), Some("30".into())],
+                ]
+            );
+        }
+    }
+
+    // =========================================================================
+    // 2. Live dual PG (3.0 & 3.2) + MySQL server over shared ConcreteSessionDriver
+    //    & storage: HEADER, HEADER MATCH, QUOTE, ESCAPE, DELIMITER, NULL, ENCODING
+    //    individually and combined across Simple Q and Extended P/B/D/E/H/S,
+    //    header mismatch atomic rollback (0 good rows committed), explicit BEGIN
+    //    visibility/E->ROLLBACK, pre-G FORCE_NULL/FORCE_NOT_NULL/conflict rejections,
+    //    mid-header EOF cleanup, and teardown.
+    // =========================================================================
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            postgres_port: Some(0),
+            status: crate::server::StatusConfig {
+                report_status: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(CopyCsvOptTestDriver),
+    );
+    server
+        .set_connection_runtime(driver, Arc::new(CanonicalConnectionDomain::new(domain)))
+        .unwrap();
+    server.run(Arc::new(CopyCsvOptTestDomain)).unwrap();
+
+    struct DualServerGuard(Arc<crate::server::Server>);
+    impl Drop for DualServerGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let server = DualServerGuard(server);
+    let pg_addr = server.0.postgres_listener_addr().unwrap();
+    let mysql_addr = server.0.listener_addr().unwrap();
+    let pg_service = server.0.postgres_service_for_test();
+
+    let connect_pg = |version: u32| -> TcpStream {
+        let mut sock = TcpStream::connect(pg_addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let startup = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0test\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0",
+        ]
+        .concat();
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        assert_eq!(read(&mut sock).0, b'R');
+        loop {
+            let (tag, body) = read(&mut sock);
+            if tag == b'Z' {
+                assert_eq!(body, b"I");
+                return sock;
+            }
+        }
+    };
+
+    let mut conn_mysql = TcpStream::connect(mysql_addr).unwrap();
+    conn_mysql
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    mysql_handshake(&mut conn_mysql);
+
+    let read_until_ready = |sock: &mut TcpStream| -> Vec<(u8, Vec<u8>)> {
+        let mut msgs = Vec::new();
+        loop {
+            let msg = read(sock);
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                return msgs;
+            }
+        }
+    };
+
+    let ordered_pg_rows = |msgs: &[(u8, Vec<u8>)]| -> Vec<Vec<u8>> {
+        msgs.iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| m.1.clone())
+            .collect()
+    };
+
+    let start_simple_copy_in = |sock: &mut TcpStream, sql: &str, expected_cols: usize| {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let (tag, body) = read(sock);
+        assert_eq!(
+            tag,
+            b'G',
+            "expected CopyInResponse G for `{sql}`, got `{}` ({:?})",
+            tag as char,
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            body,
+            encode_copy_in_response(expected_cols, false).unwrap(),
+            "CopyInResponse G mismatch for `{sql}`"
+        );
+    };
+
+    let start_extended_copy_in =
+        |sock: &mut TcpStream, stmt: &str, portal: &str, sql: &str, expected_cols: usize| {
+            parse(sock, stmt, sql, &[]);
+            let mut b_body = [portal.as_bytes(), b"\0", stmt.as_bytes(), b"\0"].concat();
+            b_body.extend_from_slice(&0i16.to_be_bytes());
+            b_body.extend_from_slice(&0i16.to_be_bytes());
+            b_body.extend_from_slice(&1i16.to_be_bytes());
+            b_body.extend_from_slice(&1i16.to_be_bytes());
+            send(sock, b'B', &b_body);
+            send(sock, b'D', &[b"P".as_slice(), portal.as_bytes(), b"\0"].concat());
+            send(sock, b'H', b"");
+            assert_eq!(read(sock), (b'1', Vec::new()), "ParseComplete");
+            assert_eq!(read(sock), (b'2', Vec::new()), "BindComplete");
+            assert_eq!(read(sock), (b'n', Vec::new()), "Describe Portal -> NoData");
+            let mut e_body = [portal.as_bytes(), b"\0"].concat();
+            e_body.extend_from_slice(&0u32.to_be_bytes());
+            send(sock, b'E', &e_body);
+            send(sock, b'H', b"");
+            let (tag, body) = read(sock);
+            assert_eq!(
+                tag,
+                b'G',
+                "extended expected CopyInResponse G for `{sql}`, got `{}` ({:?})",
+                tag as char,
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(
+                body,
+                encode_copy_in_response(expected_cols, false).unwrap(),
+                "extended CopyInResponse G mismatch for `{sql}`"
+            );
+        };
+
+    let close_extended_stmt = |sock: &mut TcpStream, stmt: &str| {
+        let mut body = vec![b'S'];
+        body.extend_from_slice(stmt.as_bytes());
+        body.push(0);
+        send(sock, b'C', &body);
+        send(sock, b'S', b"");
+        let msgs = read_until_ready(sock);
+        assert_eq!(msgs[0], (b'3', Vec::new()));
+        assert_eq!(msgs.last().unwrap().1, b"I");
+    };
+
+    let reset_to_s0 = |sock: &mut TcpStream| {
+        pg10_ok(
+            sock,
+            "DELETE FROM public.wire_copy_in_csv_opt_probe WHERE id <> 90",
+            b'I',
+        );
+        pg10_ok(
+            sock,
+            "DELETE FROM public.wire_copy_in_csv_opt_mixed WHERE \"MixedId\" <> 90",
+            b'I',
+        );
+        pg10_ok(sock, "DELETE FROM public.wire_copy_in_csv_opt_text", b'I');
+    };
+
+    let assert_s0_everywhere = |a: &mut TcpStream, b: &mut TcpStream, m: &mut TcpStream| {
+        let expected_probe_pg = vec![text_row(&[Some("90"), Some("base"), Some("7")])];
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                a,
+                "SELECT id, v, n FROM public.wire_copy_in_csv_opt_probe ORDER BY id",
+                b'I',
+            )),
+            expected_probe_pg,
+            "A must observe probe S0 only"
+        );
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                b,
+                "SELECT id, v, n FROM public.wire_copy_in_csv_opt_probe ORDER BY id",
+                b'I',
+            )),
+            expected_probe_pg,
+            "B must observe probe S0 only"
+        );
+        assert_eq!(
+            mysql_query(
+                m,
+                "SELECT id, v, n FROM test.wire_copy_in_csv_opt_probe ORDER BY id",
+            ),
+            vec![vec![
+                Some(b"90".to_vec()),
+                Some(b"base".to_vec()),
+                Some(b"7".to_vec()),
+            ]],
+            "MySQL must observe probe S0 only"
+        );
+
+        let expected_mixed_pg = vec![text_row(&[Some("90"), Some("mbase"), Some("def")])];
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                b,
+                "SELECT \"MixedId\", \"MixedVal\", tag FROM public.wire_copy_in_csv_opt_mixed ORDER BY \"MixedId\"",
+                b'I',
+            )),
+            expected_mixed_pg,
+            "B must observe mixed S0 only"
+        );
+    };
+
+    // Create baseline S0 tables outside transaction.
+    let mut setup_a = connect_pg(196610);
+    pg10_ok(
+        &mut setup_a,
+        "CREATE TABLE public.wire_copy_in_csv_opt_probe (id integer PRIMARY KEY, v text, n integer NOT NULL DEFAULT 7)",
+        b'I',
+    );
+    pg10_ok(
+        &mut setup_a,
+        "INSERT INTO public.wire_copy_in_csv_opt_probe VALUES (90, 'base', 7)",
+        b'I',
+    );
+    pg10_ok(
+        &mut setup_a,
+        "CREATE TABLE public.wire_copy_in_csv_opt_mixed (\"MixedId\" integer PRIMARY KEY, \"MixedVal\" text, tag text NOT NULL DEFAULT 'def')",
+        b'I',
+    );
+    pg10_ok(
+        &mut setup_a,
+        "INSERT INTO public.wire_copy_in_csv_opt_mixed VALUES (90, 'mbase', 'def')",
+        b'I',
+    );
+    pg10_ok(
+        &mut setup_a,
+        "CREATE TABLE public.wire_copy_in_csv_opt_text (v text)",
+        b'I',
+    );
+    send(&mut setup_a, b'X', b"");
+    let mut eof = [0u8; 1];
+    assert_eq!(setup_a.read(&mut eof).unwrap(), 0);
+
+    for (proto_label, version) in [("proto_3_0", 196608u32), ("proto_3_2", 196610u32)] {
+        let mut conn_a = connect_pg(version);
+        let mut conn_b = connect_pg(version);
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // ---------------------------------------------------------------------
+        // 2a. HEADER true / omitted value / false / legacy CSV HEADER:
+        //     HEADER is skipped (even multiline or arbitrary names) and NEVER
+        //     counted in `COPY n`; header-only & empty stream return COPY 0.
+        // ---------------------------------------------------------------------
+        start_simple_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_csv_opt_probe (id, v, n) FROM STDIN WITH (FORMAT csv, HEADER true)",
+            3,
+        );
+        for chunk in [
+            &b"\"arbitrary\r"[..],
+            b"\nheader\",extra1,extra2,extra3\r",
+            b"\n1,\"hdr_ok,1\",11\n2,,22\n3,\"\",33",
+        ] {
+            send(&mut conn_a, b'd', chunk);
+        }
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 3\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/2a/header_true: HEADER must not be counted in COPY 3"
+        );
+        let sel_2a = pg10_ok(
+            &mut conn_b,
+            "SELECT id, v, n FROM public.wire_copy_in_csv_opt_probe ORDER BY id",
+            b'I',
+        );
+        assert_eq!(
+            pg10_description(&sel_2a[0].1)
+                .iter()
+                .map(|(name, oid, _, _, _, _)| (name.as_str(), *oid))
+                .collect::<Vec<_>>(),
+            vec![("id", 23), ("v", 25), ("n", 23)]
+        );
+        assert_eq!(
+            ordered_pg_rows(&sel_2a),
+            vec![
+                text_row(&[Some("1"), Some("hdr_ok,1"), Some("11")]),
+                text_row(&[Some("2"), None, Some("22")]),
+                text_row(&[Some("3"), Some(""), Some("33")]),
+                text_row(&[Some("90"), Some("base"), Some("7")]),
+            ],
+            "{proto_label}/2a/header_true: B readback mismatch"
+        );
+        reset_to_s0(&mut conn_a);
+
+        // Header-only (with and without trailing newline) & 0-byte empty stream -> COPY 0.
+        for (sub, payload) in [
+            ("empty_stream", b"".as_slice()),
+            ("header_only_no_eol", b"id,v,n".as_slice()),
+            ("header_only_crlf", b"id,v,n\r\n".as_slice()),
+        ] {
+            start_simple_copy_in(
+                &mut conn_a,
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN WITH (FORMAT csv, HEADER)",
+                3,
+            );
+            if !payload.is_empty() {
+                send(&mut conn_a, b'd', payload);
+            }
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 0\0".to_vec()), (b'Z', b"I".to_vec())],
+                "{proto_label}/2a/{sub}: must return COPY 0"
+            );
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+        }
+
+        // All-text table: HEADER false imports first line as data (COPY 2),
+        // while HEADER true skips it (COPY 1).
+        start_simple_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_csv_opt_text FROM STDIN WITH (FORMAT csv, HEADER false)",
+            1,
+        );
+        send(&mut conn_a, b'd', b"v\nactual_row\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT v FROM public.wire_copy_in_csv_opt_text ORDER BY v",
+                b'I',
+            )),
+            vec![text_row(&[Some("actual_row")]), text_row(&[Some("v")])],
+            "{proto_label}/2a/header_false: must import header text as row"
+        );
+        reset_to_s0(&mut conn_a);
+
+        start_extended_copy_in(
+            &mut conn_a,
+            "st_csv_hdr_on",
+            "p_csv_hdr_on",
+            "COPY public.wire_copy_in_csv_opt_text FROM STDIN WITH (FORMAT csv, HEADER true)",
+            1,
+        );
+        send(&mut conn_a, b'd', b"v\nactual_row\n");
+        send(&mut conn_a, b'c', b"");
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        close_extended_stmt(&mut conn_a, "st_csv_hdr_on");
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT v FROM public.wire_copy_in_csv_opt_text ORDER BY v",
+                b'I',
+            )),
+            vec![text_row(&[Some("actual_row")])],
+            "{proto_label}/2a/ext_header_true: must skip header row"
+        );
+        reset_to_s0(&mut conn_a);
+
+        // ---------------------------------------------------------------------
+        // 2b. HEADER MATCH: exact table order, reordered explicit column subset,
+        //     quoted case-sensitive column names, header-only COPY 0, and
+        //     header mismatch with good data rows -> 22P04 & 0 good rows committed
+        //     across both Simple Q and Extended P/B/D/E/H/S (implicit I & BEGIN T).
+        // ---------------------------------------------------------------------
+        // Reordered explicit column subset `(v, id)` with quoted header; omitted `n` gets DEFAULT 7.
+        start_simple_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_csv_opt_probe (v, id) FROM STDIN WITH (FORMAT csv, HEADER match)",
+            2,
+        );
+        send(&mut conn_a, b'd', b"\"v\",id\r\n");
+        send(&mut conn_a, b'd', b"\"matched_reordered\",10\n,11\n\"\",12\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 3\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/2b/reordered_match: must copy 3 rows (excluding header)"
+        );
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_csv_opt_probe ORDER BY id",
+                b'I',
+            )),
+            vec![
+                text_row(&[Some("10"), Some("matched_reordered"), Some("7")]),
+                text_row(&[Some("11"), None, Some("7")]),
+                text_row(&[Some("12"), Some(""), Some("7")]),
+                text_row(&[Some("90"), Some("base"), Some("7")]),
+            ]
+        );
+        reset_to_s0(&mut conn_a);
+
+        // Mixed-case quoted columns: exact case succeeds, wrong case fails 22P04.
+        start_extended_copy_in(
+            &mut conn_a,
+            "st_csv_mixed_match",
+            "p_csv_mixed_match",
+            "COPY public.wire_copy_in_csv_opt_mixed FROM STDIN WITH (FORMAT csv, HEADER match)",
+            3,
+        );
+        send(&mut conn_a, b'd', b"\"MixedId\",MixedVal,tag\n15,m15,t15\n");
+        send(&mut conn_a, b'c', b"");
+        send(&mut conn_a, b'S', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        close_extended_stmt(&mut conn_a, "st_csv_mixed_match");
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT \"MixedId\", \"MixedVal\", tag FROM public.wire_copy_in_csv_opt_mixed ORDER BY \"MixedId\"",
+                b'I',
+            )),
+            vec![
+                text_row(&[Some("15"), Some("m15"), Some("t15")]),
+                text_row(&[Some("90"), Some("mbase"), Some("def")]),
+            ]
+        );
+        reset_to_s0(&mut conn_a);
+
+        // Mixed-case mismatch (`mixedid` instead of `MixedId`) with good row -> 22P04, no rows committed.
+        start_simple_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_csv_opt_mixed FROM STDIN WITH (FORMAT csv, HEADER match)",
+            3,
+        );
+        send(&mut conn_a, b'd', b"mixedid,MixedVal,tag\n16,should_not_commit,t16\n");
+        send(&mut conn_a, b'c', b"");
+        let mixed_err = read_until_ready(&mut conn_a);
+        assert_eq!(
+            mixed_err.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z']
+        );
+        assert_eq!(error_state(&mixed_err[0].1), Some("22P04"));
+        assert_eq!(mixed_err[1].1, b"I");
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // NULL 'id' with HEADER match: quoted `"id"` matches, unquoted `id` (NULL) fails 22P04.
+        start_simple_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_csv_opt_probe (id, v, n) FROM STDIN WITH (FORMAT csv, HEADER match, NULL 'id')",
+            3,
+        );
+        send(&mut conn_a, b'd', b"\"id\",v,n\n17,id,17\n18,\"id\",18\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_csv_opt_probe WHERE id IN (17, 18) ORDER BY id",
+                b'I',
+            )),
+            vec![
+                text_row(&[Some("17"), None, Some("17")]),
+                text_row(&[Some("18"), Some("id"), Some("18")]),
+            ]
+        );
+        reset_to_s0(&mut conn_a);
+
+        // Header-only matching & 0-byte empty stream with HEADER match -> COPY 0.
+        for (sub, payload) in [
+            ("match_empty", b"".as_slice()),
+            ("match_header_only", b"id,v,n".as_slice()),
+        ] {
+            start_simple_copy_in(
+                &mut conn_a,
+                "COPY public.wire_copy_in_csv_opt_probe (id, v, n) FROM STDIN WITH (FORMAT csv, HEADER match)",
+                3,
+            );
+            if !payload.is_empty() {
+                send(&mut conn_a, b'd', payload);
+            }
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 0\0".to_vec()), (b'Z', b"I".to_vec())],
+                "{proto_label}/2b/{sub}: must return COPY 0"
+            );
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+        }
+
+        // Header mismatch variants followed by good data rows (same frame + in-flight
+        // trailing frames) on BOTH Simple Q and Extended P/B/D/E/H/S -> 22P04, ZERO rows committed.
+        let header_mismatch_cases: &[(&str, &str, usize, &[&[u8]])] = &[
+            (
+                "wrong_col_name_with_good_rows",
+                "COPY public.wire_copy_in_csv_opt_probe (id, v, n) FROM STDIN WITH (FORMAT csv, HEADER match)",
+                3,
+                &[b"id,wrong_v,n\n", b"21,good1,21\n", b"22,good2,22\n"],
+            ),
+            (
+                "wrong_order_on_subset",
+                "COPY public.wire_copy_in_csv_opt_probe (v, id) FROM STDIN WITH (FORMAT csv, HEADER match)",
+                2,
+                &[b"id,v\n21,good1\n"],
+            ),
+            (
+                "wrong_case_uppercase",
+                "COPY public.wire_copy_in_csv_opt_probe (id, v, n) FROM STDIN WITH (FORMAT csv, HEADER match)",
+                3,
+                &[b"ID,v,n\n21,good1,21\n"],
+            ),
+            (
+                "too_few_header_cols",
+                "COPY public.wire_copy_in_csv_opt_probe (id, v, n) FROM STDIN WITH (FORMAT csv, HEADER match)",
+                3,
+                &[b"id,v\n21,good1,21\n"],
+            ),
+            (
+                "too_many_header_cols",
+                "COPY public.wire_copy_in_csv_opt_probe (id, v, n) FROM STDIN WITH (FORMAT csv, HEADER match)",
+                3,
+                &[b"id,v,n,extra\n21,good1,21\n"],
+            ),
+            (
+                "empty_line_header",
+                "COPY public.wire_copy_in_csv_opt_probe (id, v, n) FROM STDIN WITH (FORMAT csv, HEADER match)",
+                3,
+                &[b"\n21,good1,21\n"],
+            ),
+            (
+                "unquoted_null_matching_col_name",
+                "COPY public.wire_copy_in_csv_opt_probe (id, v, n) FROM STDIN WITH (FORMAT csv, HEADER match, NULL 'id')",
+                3,
+                &[b"id,v,n\n21,good1,21\n"],
+            ),
+            (
+                "wrong_header_no_eol",
+                "COPY public.wire_copy_in_csv_opt_probe (id, v, n) FROM STDIN WITH (FORMAT csv, HEADER match)",
+                3,
+                &[b"id,nope,n"],
+            ),
+        ];
+        for (case_name, sql, expected_cols, chunks) in header_mismatch_cases {
+            // Simple Query Q
+            start_simple_copy_in(&mut conn_a, sql, *expected_cols);
+            for chunk in *chunks {
+                send(&mut conn_a, b'd', chunk);
+            }
+            send(&mut conn_a, b'c', b"");
+            let msgs = read_until_ready(&mut conn_a);
+            assert_eq!(
+                msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/2b/Q/{case_name}: must fail with [E, Z] without C"
+            );
+            assert_eq!(
+                error_state(&msgs[0].1),
+                Some("22P04"),
+                "{proto_label}/2b/Q/{case_name}: expected 22P04"
+            );
+            assert_eq!(msgs[1].1, b"I");
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+            // Extended Query P/B/D/E/H/S
+            start_extended_copy_in(&mut conn_a, "st_hdr_bad", "p_hdr_bad", sql, *expected_cols);
+            for chunk in *chunks {
+                send(&mut conn_a, b'd', chunk);
+            }
+            send(&mut conn_a, b'c', b"");
+            send(&mut conn_a, b'S', b"");
+            let ext_msgs = read_until_ready(&mut conn_a);
+            assert_eq!(
+                ext_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/2b/Ext/{case_name}: must fail with [E, Z] without C"
+            );
+            assert_eq!(
+                error_state(&ext_msgs[0].1),
+                Some("22P04"),
+                "{proto_label}/2b/Ext/{case_name}: expected 22P04"
+            );
+            assert_eq!(ext_msgs[1].1, b"I");
+            close_extended_stmt(&mut conn_a, "st_hdr_bad");
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+        }
+
+        // Header mismatch inside explicit BEGIN (T -> E -> 25P02 -> ROLLBACK -> I).
+        for mode in ["Q", "Ext"] {
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            pg10_ok(
+                &mut conn_a,
+                "INSERT INTO public.wire_copy_in_csv_opt_probe VALUES (25, 'pre_tx', 25)",
+                b'T',
+            );
+            let sql = "COPY public.wire_copy_in_csv_opt_probe (id, v, n) FROM STDIN WITH (FORMAT csv, HEADER match)";
+            if mode == "Q" {
+                start_simple_copy_in(&mut conn_a, sql, 3);
+            } else {
+                start_extended_copy_in(&mut conn_a, "st_hdr_tx", "p_hdr_tx", sql, 3);
+            }
+            send(&mut conn_a, b'd', b"id,bad_col,n\n");
+            send(&mut conn_a, b'd', b"26,good_row,26\n");
+            send(&mut conn_a, b'c', b"");
+            if mode == "Ext" {
+                send(&mut conn_a, b'S', b"");
+            }
+            let msgs = read_until_ready(&mut conn_a);
+            assert_eq!(
+                msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/2b/tx_{mode}: must return [E, Z]"
+            );
+            assert_eq!(error_state(&msgs[0].1), Some("22P04"));
+            assert_eq!(msgs[1].1, b"E");
+
+            let aborted = simple_query(&mut conn_a, sql);
+            assert_eq!(
+                aborted.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z']
+            );
+            assert_eq!(error_state(&aborted[0].1), Some("25P02"));
+            assert_eq!(aborted[1].1, b"E");
+
+            pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+            if mode == "Ext" {
+                close_extended_stmt(&mut conn_a, "st_hdr_tx");
+            }
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+        }
+
+        // ---------------------------------------------------------------------
+        // 2c. QUOTE, ESCAPE, DELIMITER, NULL, ENCODING individually and combined
+        //     (modern + legacy syntax, Simple Q + Extended P/B/D/E/H/S, chunk
+        //     splits, NULL vs empty distinction, explicit BEGIN visibility).
+        // ---------------------------------------------------------------------
+        // Custom QUOTE '''' (default ESCAPE = ''''): doubled single quote & embedded comma/newline.
+        start_simple_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_csv_opt_probe (id, v, n) FROM STDIN WITH (FORMAT csv, QUOTE '''')",
+            3,
+        );
+        for chunk in [
+            &b"31,'it'"[..],
+            b"'s, ''ok''\r",
+            b"\nline2',31\n32,'',32\n33,,33\n",
+        ] {
+            send(&mut conn_a, b'd', chunk);
+        }
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 3\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_csv_opt_probe WHERE id IN (31, 32, 33) ORDER BY id",
+                b'I',
+            )),
+            vec![
+                text_row(&[Some("31"), Some("it's, 'ok'\r\nline2"), Some("31")]),
+                text_row(&[Some("32"), Some(""), Some("32")]),
+                text_row(&[Some("33"), None, Some("33")]),
+            ],
+            "{proto_label}/2c/quote_single: readback mismatch"
+        );
+        reset_to_s0(&mut conn_a);
+
+        // Custom QUOTE '''', ESCAPE '\': `\'` and `\\` unescape, `\x` stays literal,
+        // unquoted `\` stays literal, and `''` fails 22P04 atomically.
+        start_simple_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_csv_opt_probe (id, v, n) FROM STDIN WITH (FORMAT csv, QUOTE '''', ESCAPE '\\')",
+            3,
+        );
+        for chunk in [
+            &b"34,'a\\"[..],
+            b"'b\\\\c\\x',34\n35,unquoted\\bs,35\n",
+        ] {
+            send(&mut conn_a, b'd', chunk);
+        }
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_csv_opt_probe WHERE id IN (34, 35) ORDER BY id",
+                b'I',
+            )),
+            vec![
+                text_row(&[Some("34"), Some("a'b\\c\\x"), Some("34")]),
+                text_row(&[Some("35"), Some("unquoted\\bs"), Some("35")]),
+            ]
+        );
+        reset_to_s0(&mut conn_a);
+
+        // When ESCAPE != QUOTE, doubled quote `''` after good row fails 22P04 with 0 rows committed.
+        start_simple_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_csv_opt_probe (id, v, n) FROM STDIN WITH (FORMAT csv, QUOTE '''', ESCAPE '\\')",
+            3,
+        );
+        send(&mut conn_a, b'd', b"36,'good',36\n37,'bad''quote',37\n");
+        send(&mut conn_a, b'c', b"");
+        let esc_err = read_until_ready(&mut conn_a);
+        assert_eq!(
+            esc_err.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z']
+        );
+        assert_eq!(error_state(&esc_err[0].1), Some("22P04"));
+        assert_eq!(esc_err[1].1, b"I");
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // Full combination: DELIMITER ';', QUOTE '~', ESCAPE '$', NULL '∅',
+        // HEADER match, ENCODING 'UNICODE' across Simple Q and Extended P/B/D/E/H/S.
+        let combo_sql = "COPY public.wire_copy_in_csv_opt_probe (id, v, n) FROM STDIN WITH (FORMAT csv, DELIMITER ';', QUOTE '~', ESCAPE '$', NULL '∅', HEADER match, ENCODING 'UNICODE')";
+        let combo_chunks: &[&[u8]] = &[
+            b"~id~;v;n\r",
+            b"\n41;~a;b $~q$~ $$d\r",
+            b"\n\xE4",             // 3-byte UTF-8 '中' byte 1
+            b"\xB8\xAD~;41\n42;\xE2", // '∅' byte 1 (unquoted NULL split across frames!)
+            b"\x88\x85;42\n43;~\xE2\x88",
+            b"\x85~;43\n44;;44\n45;~~;45",
+        ];
+        let expected_combo_pg = vec![
+            text_row(&[Some("41"), Some("a;b ~q~ $d\r\n中"), Some("41")]),
+            text_row(&[Some("42"), None, Some("42")]),
+            text_row(&[Some("43"), Some("∅"), Some("43")]),
+            text_row(&[Some("44"), Some(""), Some("44")]),
+            text_row(&[Some("45"), Some(""), Some("45")]),
+            text_row(&[Some("90"), Some("base"), Some("7")]),
+        ];
+        let expected_combo_mysql = vec![
+            vec![
+                Some(b"41".to_vec()),
+                Some("a;b ~q~ $d\r\n中".as_bytes().to_vec()),
+                Some(b"41".to_vec()),
+            ],
+            vec![Some(b"42".to_vec()), None, Some(b"42".to_vec())],
+            vec![
+                Some(b"43".to_vec()),
+                Some("∅".as_bytes().to_vec()),
+                Some(b"43".to_vec()),
+            ],
+            vec![Some(b"44".to_vec()), Some(b"".to_vec()), Some(b"44".to_vec())],
+            vec![Some(b"45".to_vec()), Some(b"".to_vec()), Some(b"45".to_vec())],
+            vec![
+                Some(b"90".to_vec()),
+                Some(b"base".to_vec()),
+                Some(b"7".to_vec()),
+            ],
+        ];
+
+        for mode in ["Q", "Ext"] {
+            if mode == "Q" {
+                start_simple_copy_in(&mut conn_a, combo_sql, 3);
+            } else {
+                start_extended_copy_in(&mut conn_a, "st_csv_combo", "p_csv_combo", combo_sql, 3);
+            }
+            for chunk in combo_chunks {
+                send(&mut conn_a, b'd', chunk);
+            }
+            send(&mut conn_a, b'c', b"");
+            if mode == "Ext" {
+                send(&mut conn_a, b'S', b"");
+            }
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 5\0".to_vec()), (b'Z', b"I".to_vec())],
+                "{proto_label}/2c/combo_{mode}: COPY count must be 5 (excluding header)"
+            );
+            if mode == "Ext" {
+                close_extended_stmt(&mut conn_a, "st_csv_combo");
+            }
+            assert_eq!(
+                ordered_pg_rows(&pg10_ok(
+                    &mut conn_a,
+                    "SELECT id, v, n FROM public.wire_copy_in_csv_opt_probe ORDER BY id",
+                    b'I',
+                )),
+                expected_combo_pg,
+                "{proto_label}/2c/combo_{mode}: A readback mismatch"
+            );
+            assert_eq!(
+                ordered_pg_rows(&pg10_ok(
+                    &mut conn_b,
+                    "SELECT id, v, n FROM public.wire_copy_in_csv_opt_probe ORDER BY id",
+                    b'I',
+                )),
+                expected_combo_pg,
+                "{proto_label}/2c/combo_{mode}: B readback mismatch"
+            );
+            assert_eq!(
+                mysql_query(
+                    &mut conn_mysql,
+                    "SELECT id, v, n FROM test.wire_copy_in_csv_opt_probe ORDER BY id",
+                ),
+                expected_combo_mysql,
+                "{proto_label}/2c/combo_{mode}: MySQL readback mismatch"
+            );
+            // Session client_encoding remains UTF8 (not mutated by COPY ENCODING 'UNICODE').
+            assert_eq!(
+                ordered_pg_rows(&pg10_ok(&mut conn_a, "SHOW client_encoding", b'I')),
+                vec![text_row(&[Some("UTF8")])]
+            );
+            reset_to_s0(&mut conn_a);
+        }
+
+        // Legacy CSV options syntax end-to-end (CSV HEADER DELIMITER NULL QUOTE ESCAPE ENCODING).
+        start_simple_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_csv_opt_probe (id, v, n) FROM STDIN CSV HEADER DELIMITER '|' NULL 'NA' QUOTE '''' ESCAPE '\\' ENCODING 'UTF8'",
+            3,
+        );
+        send(
+            &mut conn_a,
+            b'd',
+            b"ignored|hdr|line\n46|'a|b\\'c\\\\'|46\n47|NA|47\n48|'NA'|48\n49||49\n",
+        );
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 4\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_csv_opt_probe WHERE id IN (46, 47, 48, 49) ORDER BY id",
+                b'I',
+            )),
+            vec![
+                text_row(&[Some("46"), Some("a|b'c\\"), Some("46")]),
+                text_row(&[Some("47"), None, Some("47")]),
+                text_row(&[Some("48"), Some("NA"), Some("48")]),
+                text_row(&[Some("49"), Some(""), Some("49")]),
+            ],
+            "{proto_label}/2c/legacy_combo: NULL vs empty vs quoted NULL mismatch"
+        );
+        reset_to_s0(&mut conn_a);
+
+        // Explicit BEGIN transaction visibility with combined CSV options + COMMIT & ROLLBACK.
+        pg10_ok(&mut conn_a, "BEGIN", b'T');
+        start_simple_copy_in(&mut conn_a, combo_sql, 3);
+        send(&mut conn_a, b'd', b"id;v;n\n51;~in_tx$~row~;51\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"T".to_vec())]
+        );
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                &mut conn_a,
+                "SELECT id, v, n FROM public.wire_copy_in_csv_opt_probe ORDER BY id",
+                b'T',
+            )),
+            vec![
+                text_row(&[Some("51"), Some("in_tx~row"), Some("51")]),
+                text_row(&[Some("90"), Some("base"), Some("7")]),
+            ]
+        );
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_csv_opt_probe ORDER BY id",
+                b'I',
+            )),
+            vec![text_row(&[Some("90"), Some("base"), Some("7")])]
+        );
+        pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        pg10_ok(&mut conn_a, "BEGIN", b'T');
+        start_simple_copy_in(&mut conn_a, combo_sql, 3);
+        send(&mut conn_a, b'd', b"id;v;n\n52;~committed$~row~;52\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"T".to_vec())]
+        );
+        pg10_ok(&mut conn_a, "COMMIT", b'I');
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_csv_opt_probe ORDER BY id",
+                b'I',
+            )),
+            vec![
+                text_row(&[Some("52"), Some("committed~row"), Some("52")]),
+                text_row(&[Some("90"), Some("base"), Some("7")]),
+            ]
+        );
+        reset_to_s0(&mut conn_a);
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // ---------------------------------------------------------------------
+        // 2d. Pre-G rejections on BOTH Simple Q and Extended P/S:
+        //     FORCE_NULL / FORCE_NOT_NULL (un-opened: explicitly rejected with
+        //     0A000, PG success target preserved; never conflating NULL & ""),
+        //     option conflicts, invalid HEADER, and text HEADER.
+        // ---------------------------------------------------------------------
+        let pre_g_rejections: &[(&str, &str, &str)] = &[
+            (
+                "force_null_col",
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN WITH (FORMAT csv, FORCE_NULL (v))",
+                "0A000",
+            ),
+            (
+                "force_null_star",
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN WITH (FORMAT csv, FORCE_NULL *)",
+                "0A000",
+            ),
+            (
+                "force_not_null_col",
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN WITH (FORMAT csv, FORCE_NOT_NULL (v))",
+                "0A000",
+            ),
+            (
+                "force_not_null_star",
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN WITH (FORMAT csv, FORCE_NOT_NULL *)",
+                "0A000",
+            ),
+            (
+                "force_not_null_legacy",
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN CSV FORCE NOT NULL v",
+                "0A000",
+            ),
+            (
+                "delim_eq_quote",
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN WITH (FORMAT csv, DELIMITER ',', QUOTE ',')",
+                "0A000",
+            ),
+            (
+                "delim_eq_default_quote",
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN WITH (FORMAT csv, DELIMITER '\"')",
+                "0A000",
+            ),
+            (
+                "null_contains_delim",
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN WITH (FORMAT csv, DELIMITER '|', NULL 'a|b')",
+                "0A000",
+            ),
+            (
+                "null_contains_quote",
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN WITH (FORMAT csv, QUOTE '''', NULL 'a''b')",
+                "0A000",
+            ),
+            (
+                "quote_newline",
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN WITH (FORMAT csv, QUOTE E'\\n')",
+                "0A000",
+            ),
+            (
+                "invalid_header",
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN WITH (FORMAT csv, HEADER bogus)",
+                "22023",
+            ),
+            (
+                "duplicate_header",
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN WITH (FORMAT csv, HEADER true, HEADER match)",
+                "42601",
+            ),
+            (
+                "text_header_true",
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN WITH (FORMAT text, HEADER true)",
+                "0A000",
+            ),
+            (
+                "text_header_match",
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN WITH (FORMAT text, HEADER match)",
+                "0A000",
+            ),
+            (
+                "csv_unsupported_encoding",
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN WITH (FORMAT csv, ENCODING 'LATIN1')",
+                "0A000",
+            ),
+            (
+                "csv_invalid_encoding",
+                "COPY public.wire_copy_in_csv_opt_probe FROM STDIN WITH (FORMAT csv, ENCODING 'NO_SUCH_ENC')",
+                "22023",
+            ),
+        ];
+        for (label, sql, expected_state) in pre_g_rejections {
+            // Simple Query Q
+            let q_msgs = simple_query(&mut conn_a, sql);
+            assert_eq!(
+                q_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/2d/Q/{label}: must reject pre-G without G"
+            );
+            assert_eq!(
+                error_state(&q_msgs[0].1),
+                Some(*expected_state),
+                "{proto_label}/2d/Q/{label}: SQLSTATE mismatch"
+            );
+            assert_eq!(q_msgs[1].1, b"I");
+
+            // Extended Query Parse + Sync
+            parse(&mut conn_a, "st_rej", sql, &[]);
+            send(&mut conn_a, b'S', b"");
+            let ext_msgs = read_until_ready(&mut conn_a);
+            assert_eq!(
+                ext_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/2d/Ext/{label}: Parse must reject pre-G without G"
+            );
+            assert_eq!(
+                error_state(&ext_msgs[0].1),
+                Some(*expected_state),
+                "{proto_label}/2d/Ext/{label}: SQLSTATE mismatch"
+            );
+            assert_eq!(ext_msgs[1].1, b"I");
+        }
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // ---------------------------------------------------------------------
+        // 2e. Mid-COPY disconnect inside quoted header / after good row leaves
+        //     no partial rows; fresh connection A2 succeeds cleanly.
+        // ---------------------------------------------------------------------
+        {
+            let mut conn_hdr_eof = connect_pg(version);
+            start_simple_copy_in(&mut conn_hdr_eof, combo_sql, 3);
+            send(&mut conn_hdr_eof, b'd', b"~id");
+            drop(conn_hdr_eof);
+        }
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+        {
+            let mut conn_a2 = connect_pg(version);
+            start_simple_copy_in(&mut conn_a2, combo_sql, 3);
+            send(&mut conn_a2, b'd', b"id;v;n\n61;~good_before_eof~;61\n62;~open");
+            drop(conn_a2);
+        }
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+        let mut conn_a2 = connect_pg(version);
+        start_simple_copy_in(&mut conn_a2, combo_sql, 3);
+        send(&mut conn_a2, b'd', b"id;v;n\n63;~reconnected$~ok~;63\n");
+        send(&mut conn_a2, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a2),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        reset_to_s0(&mut conn_a2);
+        assert_s0_everywhere(&mut conn_a2, &mut conn_b, &mut conn_mysql);
+
+        for sock in [&mut conn_a, &mut conn_b, &mut conn_a2] {
+            send(sock, b'X', b"");
+            assert_eq!(sock.read(&mut eof).unwrap(), 0);
+        }
+    }
+
+    // =========================================================================
+    // 3. Clean up fixture tables outside transaction, close all connections &
+    //    server, and confirm PG service resource counts return to (0, 0, 0).
+    // =========================================================================
+    let mut cleanup_a = connect_pg(196610);
+    pg10_ok(
+        &mut cleanup_a,
+        "DROP TABLE public.wire_copy_in_csv_opt_probe",
+        b'I',
+    );
+    pg10_ok(
+        &mut cleanup_a,
+        "DROP TABLE public.wire_copy_in_csv_opt_mixed",
+        b'I',
+    );
+    pg10_ok(
+        &mut cleanup_a,
+        "DROP TABLE public.wire_copy_in_csv_opt_text",
+        b'I',
+    );
+    send(&mut cleanup_a, b'X', b"");
+    assert_eq!(cleanup_a.read(&mut eof).unwrap(), 0);
+    drop(conn_mysql);
+    server.0.close();
+    assert_eq!(pg_service.resource_counts(), (0, 0, 0));
+    assert!(TcpStream::connect(pg_addr).is_err());
+    assert!(TcpStream::connect(mysql_addr).is_err());
+}
+
+#[test]
+fn pg_copy_10() {
+    use crate::pg_client_integration_test::{mysql_handshake, mysql_query};
+    use crate::pg_copy::{
+        COPY_BINARY_FIXED_HEADER_LEN, COPY_BINARY_SIGNATURE, CopyBinaryDecoder, CopyFormat,
+        encode_copy_in_response, validate_copy_in_open,
+    };
+
+    struct CopyBinaryTestDriver;
+    impl crate::server::ServerDriver for CopyBinaryTestDriver {
+        fn name(&self) -> &str {
+            "tidb"
+        }
+    }
+    struct CopyBinaryTestDomain;
+    impl crate::server::Domain for CopyBinaryTestDomain {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            1
+        }
+    }
+
+    let build_binary_stream =
+        |flags: u32, ext: &[u8], rows: &[Vec<Option<Vec<u8>>>], include_trailer: bool| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&COPY_BINARY_SIGNATURE);
+            out.extend_from_slice(&flags.to_be_bytes());
+            out.extend_from_slice(&(ext.len() as i32).to_be_bytes());
+            out.extend_from_slice(ext);
+            assert_eq!(out.len(), COPY_BINARY_FIXED_HEADER_LEN + ext.len());
+            for row in rows {
+                out.extend_from_slice(&(row.len() as i16).to_be_bytes());
+                for field in row {
+                    match field {
+                        None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+                        Some(bytes) => {
+                            out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                            out.extend_from_slice(bytes);
+                        }
+                    }
+                }
+            }
+            if include_trailer {
+                out.extend_from_slice(&(-1i16).to_be_bytes());
+            }
+            out
+        };
+
+    // =========================================================================
+    // 1. Pure unit tests: binary COPY open gate, CopyInResponse G encoding
+    //    (overall=1, all column format codes=1), and CopyBinaryDecoder framing
+    //    (19-byte fixed header, extension area, compatible low flags, NULL/-1,
+    //    empty/0, zero-row header+trailer, arbitrary 1-byte/empty chunk splits).
+    // =========================================================================
+    {
+        // 1a. Binary COPY IN syntax opens cleanly; incompatible text/CSV options stay rejected.
+        for (label, sql) in [
+            (
+                "modern_binary",
+                "COPY public.t (id, v) FROM STDIN WITH (FORMAT binary)",
+            ),
+            ("legacy_binary", "COPY BINARY public.t (id, v) FROM STDIN"),
+            (
+                "binary_utf8_encoding",
+                "COPY public.t FROM STDIN WITH (FORMAT binary, ENCODING 'UTF8')",
+            ),
+        ] {
+            let directive = crate::pg_sql::parse_copy_directive(sql)
+                .unwrap_or_else(|e| panic!("`{label}` must parse: {e:?}"))
+                .expect("COPY must return Some");
+            let stmt = validate_copy_in_open(&directive)
+                .unwrap_or_else(|e| panic!("`{label}` must open: {e:?}"));
+            assert_eq!(
+                stmt.options.effective_format(),
+                CopyFormat::Binary,
+                "`{label}` effective format must be Binary"
+            );
+        }
+
+        for (label, sql) in [
+            (
+                "binary_delimiter",
+                "COPY public.t FROM STDIN WITH (FORMAT binary, DELIMITER ',')",
+            ),
+            (
+                "binary_null",
+                "COPY public.t FROM STDIN WITH (FORMAT binary, NULL '')",
+            ),
+            (
+                "binary_header",
+                "COPY public.t FROM STDIN WITH (FORMAT binary, HEADER true)",
+            ),
+            (
+                "binary_quote",
+                "COPY public.t FROM STDIN WITH (FORMAT binary, QUOTE '\"')",
+            ),
+        ] {
+            let err = crate::pg_sql::parse_copy_directive(sql)
+                .expect_err(&format!("`{label}` must reject"));
+            assert_eq!(err.state, "0A000", "`{label}` SQLSTATE mismatch: {err:?}");
+        }
+
+        // 1b. CopyInResponse G body for binary mode: overall=1, N cols, each code=1.
+        let g0 = encode_copy_in_response(0, true).unwrap();
+        assert_eq!(g0, vec![1, 0, 0]);
+        let g3 = encode_copy_in_response(3, true).unwrap();
+        assert_eq!(g3, vec![1, 0, 3, 0, 1, 0, 1, 0, 1]);
+        assert_eq!(g3.len() + 4, 7 + 2 * 3, "G wire length must be 7 + 2*N");
+
+        // 1c. CopyBinaryDecoder across 1-byte splits, empty chunks, extension area,
+        //     compatible low-16-bit flags, NULL vs empty payload, and zero rows.
+        let ext_bytes = b"\x00ext\xffheader\x01\x02";
+        let input_rows = vec![
+            vec![
+                Some(42i32.to_be_bytes().to_vec()),
+                Some(b"hello".to_vec()),
+                Some(Vec::new()),
+            ],
+            vec![
+                Some((-7i32).to_be_bytes().to_vec()),
+                None,
+                Some(b"\x00\xff\x01".to_vec()),
+            ],
+        ];
+        let stream = build_binary_stream(0x0000_0005, ext_bytes, &input_rows, true);
+        let mut decoder = CopyBinaryDecoder::new(3);
+        let mut decoded = Vec::new();
+        for &byte in &stream {
+            decoded.extend(decoder.feed(&[]).unwrap());
+            decoded.extend(decoder.feed(&[byte]).unwrap());
+        }
+        decoder.finish().unwrap();
+        assert_eq!(decoder.header_flags(), 0x0000_0005);
+        assert_eq!(decoder.header_ext_len(), ext_bytes.len());
+        assert!(decoder.trailer_seen());
+        assert_eq!(decoded, input_rows);
+
+        // Zero-row stream (header + extension + -1 trailer) yields 0 rows cleanly.
+        let empty_stream = build_binary_stream(0, b"abc", &[], true);
+        let mut empty_dec = CopyBinaryDecoder::new(3);
+        assert!(empty_dec.feed(&empty_stream).unwrap().is_empty());
+        assert!(empty_dec.trailer_seen());
+        empty_dec.finish().unwrap();
+    }
+
+    // =========================================================================
+    // 2. Live dual PG (3.0 & 3.2) + MySQL server over shared ConcreteSessionDriver
+    //    & storage:
+    //    - Simple Q & Extended P/B/D/E/H/S (both text & binary Bind result format)
+    //    - 19-byte fixed header, non-empty extension area, compatible low flags
+    //    - Arbitrary frame splits (1-byte, mid-header, mid-int4, mid-UTF8,
+    //      mid-trailer) + empty CopyData + ignored Flush/Sync during active COPY
+    //    - Zero-row header+trailer -> COPY 0
+    //    - Column metadata drives decoding (NO payload guessing / NO text fallback)
+    //    - Supported PG binary type matrix: bool, int2, int4, int8, float4,
+    //      float8, numeric(12,3), text, varchar(8), char(4), bytea, date, time,
+    //      timestamp, timestamptz, interval, json, jsonb (including NULL & empty)
+    //    - Unsupported column types (int[] array, TypePgUuid without row storage)
+    //      reject pre-G with 0A000 without text fallback
+    //    - Explicit BEGIN visibility (A vs fresh B & MySQL), COMMIT, ROLLBACK,
+    //      mid-stream type/length error atomic rollback & E->ROLLBACK recovery,
+    //      mid-COPY EOF rollback + A2 reconnect, and full resource cleanup.
+    // =========================================================================
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+
+    // Create real catalog/storage fixtures for TypePgJson/TypePgJsonb (no SQL
+    // DDL keyword yet) and TypePgUuid (no row_codec storage yet -> pre-G 0A000).
+    {
+        let make_col = |id: i64, name: &str, offset: isize, tp: u8| {
+            let mut col = astersql_meta_model::ColumnInfo {
+                ID: id,
+                Name: astersql_parser_ast::NewCIStr(name),
+                Offset: offset,
+                State: astersql_meta_model::StatePublic,
+                ..Default::default()
+            };
+            col.FieldType.SetType(tp);
+            col
+        };
+        domain
+            .ddl_create_table(
+                "test",
+                astersql_meta_model::TableInfo {
+                    Name: astersql_parser_ast::NewCIStr("wire_copy_in_bin_json"),
+                    Columns: vec![
+                        make_col(1, "id", 0, astersql_parser_mysql::r#type::TypeLong),
+                        make_col(2, "j", 1, astersql_parser_mysql::r#type::TypePgJson),
+                        make_col(3, "jb", 2, astersql_parser_mysql::r#type::TypePgJsonb),
+                    ],
+                    State: astersql_meta_model::StatePublic,
+                    ExactName: true,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        domain
+            .ddl_create_table(
+                "test",
+                astersql_meta_model::TableInfo {
+                    Name: astersql_parser_ast::NewCIStr("wire_copy_in_bin_uuid_unsupported"),
+                    Columns: vec![
+                        make_col(1, "id", 0, astersql_parser_mysql::r#type::TypeLong),
+                        make_col(2, "u", 1, astersql_parser_mysql::r#type::TypePgUuid),
+                    ],
+                    State: astersql_meta_model::StatePublic,
+                    ExactName: true,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+    }
+
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            postgres_port: Some(0),
+            status: crate::server::StatusConfig {
+                report_status: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(CopyBinaryTestDriver),
+    );
+    server
+        .set_connection_runtime(driver, Arc::new(CanonicalConnectionDomain::new(domain)))
+        .unwrap();
+    server.run(Arc::new(CopyBinaryTestDomain)).unwrap();
+
+    struct DualServerGuard(Arc<crate::server::Server>);
+    impl Drop for DualServerGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let server = DualServerGuard(server);
+    let pg_addr = server.0.postgres_listener_addr().unwrap();
+    let mysql_addr = server.0.listener_addr().unwrap();
+    let pg_service = server.0.postgres_service_for_test();
+
+    let connect_pg = |version: u32| -> TcpStream {
+        let mut sock = TcpStream::connect(pg_addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let startup = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0test\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0",
+        ]
+        .concat();
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        assert_eq!(read(&mut sock).0, b'R');
+        loop {
+            let (tag, body) = read(&mut sock);
+            if tag == b'Z' {
+                assert_eq!(body, b"I");
+                return sock;
+            }
+        }
+    };
+
+    let mut conn_mysql = TcpStream::connect(mysql_addr).unwrap();
+    conn_mysql
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    mysql_handshake(&mut conn_mysql);
+
+    let read_until_ready = |sock: &mut TcpStream| -> Vec<(u8, Vec<u8>)> {
+        let mut msgs = Vec::new();
+        loop {
+            let msg = read(sock);
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                return msgs;
+            }
+        }
+    };
+
+    let ordered_pg_rows = |msgs: &[(u8, Vec<u8>)]| -> Vec<Vec<u8>> {
+        msgs.iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| m.1.clone())
+            .collect()
+    };
+
+    let start_simple_binary_copy_in = |sock: &mut TcpStream, sql: &str, expected_cols: usize| {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let (tag, body) = read(sock);
+        assert_eq!(
+            tag,
+            b'G',
+            "expected CopyInResponse G for `{sql}`, got `{}` ({:?})",
+            tag as char,
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            body,
+            encode_copy_in_response(expected_cols, true).unwrap(),
+            "binary CopyInResponse G must have overall=1 and all col codes=1 for `{sql}`"
+        );
+    };
+
+    let start_extended_binary_copy_in = |sock: &mut TcpStream,
+                                         stmt: &str,
+                                         portal: &str,
+                                         sql: &str,
+                                         expected_cols: usize,
+                                         bind_result_fmt: i16| {
+        parse(sock, stmt, sql, &[]);
+        let mut b_body = [portal.as_bytes(), b"\0", stmt.as_bytes(), b"\0"].concat();
+        b_body.extend_from_slice(&0i16.to_be_bytes());
+        b_body.extend_from_slice(&0i16.to_be_bytes());
+        b_body.extend_from_slice(&1i16.to_be_bytes());
+        b_body.extend_from_slice(&bind_result_fmt.to_be_bytes());
+        send(sock, b'B', &b_body);
+        send(sock, b'D', &[b"P".as_slice(), portal.as_bytes(), b"\0"].concat());
+        send(sock, b'H', b"");
+        assert_eq!(read(sock), (b'1', Vec::new()), "ParseComplete");
+        assert_eq!(read(sock), (b'2', Vec::new()), "BindComplete");
+        assert_eq!(read(sock), (b'n', Vec::new()), "Describe Portal -> NoData");
+        let mut e_body = [portal.as_bytes(), b"\0"].concat();
+        e_body.extend_from_slice(&0u32.to_be_bytes());
+        send(sock, b'E', &e_body);
+        send(sock, b'H', b"");
+        let (tag, body) = read(sock);
+        assert_eq!(
+            tag,
+            b'G',
+            "extended expected CopyInResponse G for `{sql}`, got `{}` ({:?})",
+            tag as char,
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            body,
+            encode_copy_in_response(expected_cols, true).unwrap(),
+            "extended binary CopyInResponse G must ignore Bind result format {bind_result_fmt}"
+        );
+    };
+
+    let close_extended_stmt = |sock: &mut TcpStream, stmt: &str| {
+        let mut body = vec![b'S'];
+        body.extend_from_slice(stmt.as_bytes());
+        body.push(0);
+        send(sock, b'C', &body);
+        send(sock, b'S', b"");
+        let msgs = read_until_ready(sock);
+        assert_eq!(msgs[0], (b'3', Vec::new()));
+        assert_eq!(msgs.last().unwrap().1, b"I");
+    };
+
+    // Create SQL fixture tables and seed baseline S0.
+    let mut eof = [0u8; 1];
+    {
+        let mut setup = connect_pg(196610);
+        pg10_ok(
+            &mut setup,
+            "CREATE TABLE public.wire_copy_in_bin_probe (id integer PRIMARY KEY, v text, n integer DEFAULT 77)",
+            b'I',
+        );
+        pg10_ok(
+            &mut setup,
+            "INSERT INTO public.wire_copy_in_bin_probe VALUES (90, 'base', 7)",
+            b'I',
+        );
+        pg10_ok(
+            &mut setup,
+            "CREATE TABLE public.wire_copy_in_bin_types (id integer PRIMARY KEY, b boolean, i2 smallint, i8 bigint, f4 real, f8 double precision, num numeric(12,3), txt text, vc varchar(8), ch char(4), bin bytea, dt date, tm time, ts timestamp, tstz timestamp with time zone, iv interval)",
+            b'I',
+        );
+        pg10_ok(
+            &mut setup,
+            "CREATE TABLE public.wire_copy_in_bin_array (id integer PRIMARY KEY, arr integer[])",
+            b'I',
+        );
+        send(&mut setup, b'X', b"");
+        assert_eq!(setup.read(&mut eof).unwrap(), 0);
+    }
+
+    let reset_to_s0 = |sock: &mut TcpStream| {
+        pg10_ok(
+            sock,
+            "DELETE FROM public.wire_copy_in_bin_probe WHERE id <> 90",
+            b'I',
+        );
+        pg10_ok(sock, "DELETE FROM public.wire_copy_in_bin_types", b'I');
+        pg10_ok(sock, "DELETE FROM public.wire_copy_in_bin_json", b'I');
+        pg10_ok(sock, "DELETE FROM public.wire_copy_in_bin_array", b'I');
+    };
+
+    let assert_s0_everywhere = |a: &mut TcpStream, b: &mut TcpStream, m: &mut TcpStream| {
+        let expected_pg = vec![text_row(&[Some("90"), Some("base"), Some("7")])];
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                a,
+                "SELECT id, v, n FROM public.wire_copy_in_bin_probe ORDER BY id",
+                b'I',
+            )),
+            expected_pg,
+            "A must see probe S0 only"
+        );
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                b,
+                "SELECT id, v, n FROM public.wire_copy_in_bin_probe ORDER BY id",
+                b'I',
+            )),
+            expected_pg,
+            "B must see probe S0 only"
+        );
+        assert_eq!(
+            mysql_query(
+                m,
+                "SELECT id, v, n FROM test.wire_copy_in_bin_probe ORDER BY id"
+            ),
+            vec![vec![
+                Some(b"90".to_vec()),
+                Some(b"base".to_vec()),
+                Some(b"7".to_vec()),
+            ]],
+            "MySQL must see probe S0 only"
+        );
+    };
+
+    for (proto_label, version) in [("pg3.0", 196608u32), ("pg3.2", 196610u32)] {
+        let mut conn_a = connect_pg(version);
+        let mut conn_b = connect_pg(version);
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+        // ---------------------------------------------------------------------
+        // 2a. Zero-row binary stream (19-byte header + extension + -1 trailer)
+        //     on Simple Q and Extended P/B/D/E/H/S -> COPY 0, S0 unchanged.
+        // ---------------------------------------------------------------------
+        {
+            let zero_stream = build_binary_stream(0x0000_0001, b"ext0", &[], true);
+            start_simple_binary_copy_in(
+                &mut conn_a,
+                "COPY public.wire_copy_in_bin_probe (id, v, n) FROM STDIN WITH (FORMAT binary)",
+                3,
+            );
+            // Split right inside the 19-byte header and extension and trailer.
+            for chunk in zero_stream.chunks(3) {
+                send(&mut conn_a, b'd', b"");
+                send(&mut conn_a, b'd', chunk);
+            }
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 0\0".to_vec()), (b'Z', b"I".to_vec())],
+                "{proto_label}/2a: simple zero-row binary stream must return COPY 0"
+            );
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+            // Extended query with Bind text result format (0): G still uses binary (1).
+            start_extended_binary_copy_in(
+                &mut conn_a,
+                "s_bin_zero",
+                "p_bin_zero",
+                "COPY public.wire_copy_in_bin_probe (id, v, n) FROM STDIN WITH (FORMAT binary)",
+                3,
+                0,
+            );
+            send(&mut conn_a, b'd', &zero_stream);
+            send(&mut conn_a, b'c', b"");
+            send(&mut conn_a, b'S', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 0\0".to_vec()), (b'Z', b"I".to_vec())],
+                "{proto_label}/2a: extended zero-row binary stream must return COPY 0"
+            );
+            close_extended_stmt(&mut conn_a, "s_bin_zero");
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+        }
+
+        // ---------------------------------------------------------------------
+        // 2b. Core binary import: 19-byte header + extension + network-order
+        //     int4/text + NULL (-1) vs empty (0) + metadata-driven decoding
+        //     (same 4 bytes `b"0042"` decoded as big-endian int4 808465458 in
+        //     `n` vs literal `"0042"` in `v`), split 1 byte per CopyData frame,
+        //     with ignored Flush/Sync during active COPY; plus legacy `COPY BINARY`
+        //     and column-reordered/omitted-default import.
+        // ---------------------------------------------------------------------
+        {
+            let probe_rows = vec![
+                // Row 1: id=1, v="0042", n=i32::from_be_bytes(*b"0042")=808465458
+                vec![
+                    Some(1i32.to_be_bytes().to_vec()),
+                    Some(b"0042".to_vec()),
+                    Some(b"0042".to_vec()),
+                ],
+                // Row 2: id=2, v="" (empty, len 0 != NULL), n=NULL (len -1)
+                vec![
+                    Some(2i32.to_be_bytes().to_vec()),
+                    Some(Vec::new()),
+                    None,
+                ],
+                // Row 3: id=3, v="hello\t世界\n\\N" (raw UTF-8, no text unescape), n=-42
+                vec![
+                    Some(3i32.to_be_bytes().to_vec()),
+                    Some("hello\t世界\n\\N".as_bytes().to_vec()),
+                    Some((-42i32).to_be_bytes().to_vec()),
+                ],
+            ];
+            let stream = build_binary_stream(0x0000_0007, b"\x00\xffext_data!", &probe_rows, true);
+            start_simple_binary_copy_in(
+                &mut conn_a,
+                "COPY public.wire_copy_in_bin_probe (id, v, n) FROM STDIN WITH (FORMAT binary)",
+                3,
+            );
+            // Send 1 byte per CopyData frame with interleaved empty d, Flush (H), Sync (S).
+            for (idx, &byte) in stream.iter().enumerate() {
+                if idx % 17 == 0 {
+                    send(&mut conn_a, b'd', b"");
+                }
+                if idx == 10 {
+                    send(&mut conn_a, b'H', b"");
+                }
+                if idx == 25 {
+                    send(&mut conn_a, b'S', b"");
+                }
+                send(&mut conn_a, b'd', &[byte]);
+            }
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 3\0".to_vec()), (b'Z', b"I".to_vec())],
+                "{proto_label}/2b: 1-byte-split binary import must return COPY 3"
+            );
+
+            // Legacy `COPY BINARY` with column subset (omitted `n` uses DEFAULT 77)
+            // and column reorder `(v, id)` via Extended query (Bind binary result fmt=1).
+            let legacy_rows = vec![vec![
+                Some(b"reordered".to_vec()),
+                Some(4i32.to_be_bytes().to_vec()),
+            ]];
+            let legacy_stream = build_binary_stream(0, b"", &legacy_rows, true);
+            start_extended_binary_copy_in(
+                &mut conn_a,
+                "s_bin_legacy",
+                "p_bin_legacy",
+                "COPY BINARY public.wire_copy_in_bin_probe (v, id) FROM STDIN",
+                2,
+                1,
+            );
+            send(&mut conn_a, b'd', &legacy_stream[..11]);
+            send(&mut conn_a, b'd', &legacy_stream[11..22]);
+            send(&mut conn_a, b'd', &legacy_stream[22..]);
+            send(&mut conn_a, b'c', b"");
+            send(&mut conn_a, b'S', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())],
+                "{proto_label}/2b: extended legacy COPY BINARY must return COPY 1"
+            );
+            close_extended_stmt(&mut conn_a, "s_bin_legacy");
+
+            let expected = vec![
+                text_row(&[Some("1"), Some("0042"), Some("808465458")]),
+                text_row(&[Some("2"), Some(""), None]),
+                text_row(&[Some("3"), Some("hello\t世界\n\\N"), Some("-42")]),
+                text_row(&[Some("4"), Some("reordered"), Some("77")]),
+                text_row(&[Some("90"), Some("base"), Some("7")]),
+            ];
+            assert_eq!(
+                ordered_pg_rows(&pg10_ok(
+                    &mut conn_b,
+                    "SELECT id, v, n FROM public.wire_copy_in_bin_probe ORDER BY id",
+                    b'I',
+                )),
+                expected,
+                "{proto_label}/2b: B must see exact binary-imported rows"
+            );
+            reset_to_s0(&mut conn_a);
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+        }
+
+        // ---------------------------------------------------------------------
+        // 2c. Full supported PG binary type matrix:
+        //     bool(16), int2(21), int4(23), int8(20), float4(700), float8(701),
+        //     numeric(1700), text(25), varchar(1043), char(1042), bytea(17),
+        //     date(1082), time(1083), timestamp(1114), timestamptz(1184),
+        //     interval(1186), plus json(114) & jsonb(3802).
+        // ---------------------------------------------------------------------
+        {
+            // Numeric binary helper: ndigits(u16 BE), weight(i16 BE), sign(u16 BE),
+            // dscale(u16 BE), digits[ndigits](u16 BE).
+            let encode_numeric_bin = |weight: i16, sign: u16, dscale: u16, digits: &[u16]| {
+                let mut b = Vec::with_capacity(8 + digits.len() * 2);
+                b.extend_from_slice(&(digits.len() as u16).to_be_bytes());
+                b.extend_from_slice(&weight.to_be_bytes());
+                b.extend_from_slice(&sign.to_be_bytes());
+                b.extend_from_slice(&dscale.to_be_bytes());
+                for &d in digits {
+                    b.extend_from_slice(&d.to_be_bytes());
+                }
+                b
+            };
+            // Interval binary helper: micros(i64 BE) + days(i32 BE) + months(i32 BE).
+            let encode_interval_bin = |months: i32, days: i32, micros: i64| {
+                let mut b = Vec::with_capacity(16);
+                b.extend_from_slice(&micros.to_be_bytes());
+                b.extend_from_slice(&days.to_be_bytes());
+                b.extend_from_slice(&months.to_be_bytes());
+                b
+            };
+
+            let row1 = vec![
+                Some(1i32.to_be_bytes().to_vec()),                             // id (int4)
+                Some(vec![1u8]),                                               // b (bool = true)
+                Some((-32768i16).to_be_bytes().to_vec()),                      // i2 (int2)
+                Some(9_223_372_036_854_775_807i64.to_be_bytes().to_vec()),     // i8 (int8)
+                Some(3.5f32.to_bits().to_be_bytes().to_vec()),                 // f4 (float4)
+                Some((-125.75f64).to_bits().to_be_bytes().to_vec()),           // f8 (float8)
+                Some(encode_numeric_bin(1, 0x0000, 3, &[1, 2345, 6700])),      // num = 12345.670
+                Some("utf8-€-🦀".as_bytes().to_vec()),                         // txt (text)
+                Some(b"vc_ok".to_vec()),                                       // vc (varchar(8))
+                Some(b"ab".to_vec()),                                          // ch (char(4) -> "ab  ")
+                Some(vec![0x00, 0xff, 0x01, 0x7f]),                            // bin (bytea raw)
+                Some(1i32.to_be_bytes().to_vec()),                             // dt (2000-01-02)
+                Some(45_296_000_000i64.to_be_bytes().to_vec()),                // tm (12:34:56)
+                Some(86_400_000_000i64.to_be_bytes().to_vec()),                // ts (2000-01-02 00:00:00)
+                Some(3_661_000_000i64.to_be_bytes().to_vec()),                 // tstz (2000-01-01 01:01:01+00)
+                Some(encode_interval_bin(14, 3, 14_706_000_000)),              // iv (1 year 2 mons 3 days 04:05:06)
+            ];
+            let row2 = vec![
+                Some(2i32.to_be_bytes().to_vec()),                             // id
+                Some(vec![0u8]),                                               // b (false)
+                Some(32767i16.to_be_bytes().to_vec()),                         // i2
+                Some((-9_223_372_036_854_775_808i64).to_be_bytes().to_vec()),  // i8
+                Some(f32::INFINITY.to_bits().to_be_bytes().to_vec()),          // f4 = Infinity
+                Some(f64::NAN.to_bits().to_be_bytes().to_vec()),               // f8 = NaN
+                Some(encode_numeric_bin(-1, 0x4000, 3, &[50])),                // num = -0.005
+                Some(Vec::new()),                                              // txt = ""
+                Some(Vec::new()),                                              // vc = ""
+                Some(Vec::new()),                                              // ch = "    "
+                Some(Vec::new()),                                              // bin = \x
+                Some(i32::MAX.to_be_bytes().to_vec()),                         // dt = infinity
+                Some(0i64.to_be_bytes().to_vec()),                             // tm = 00:00:00
+                Some(i64::MAX.to_be_bytes().to_vec()),                         // ts = infinity
+                Some(0i64.to_be_bytes().to_vec()),                             // tstz = 2000-01-01 00:00:00+00
+                Some(encode_interval_bin(0, 0, 0)),                            // iv = 00:00:00
+            ];
+            let row3_nulls = vec![
+                Some(3i32.to_be_bytes().to_vec()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ];
+            let type_stream = build_binary_stream(0, b"types_ext", &[row1, row2, row3_nulls], true);
+            start_simple_binary_copy_in(
+                &mut conn_a,
+                "COPY public.wire_copy_in_bin_types FROM STDIN WITH (FORMAT binary)",
+                16,
+            );
+            for chunk in type_stream.chunks(11) {
+                send(&mut conn_a, b'd', chunk);
+            }
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 3\0".to_vec()), (b'Z', b"I".to_vec())],
+                "{proto_label}/2c: full binary type matrix import must return COPY 3"
+            );
+
+            let got_types = ordered_pg_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, b, i2, i8, f4, f8, num, txt, vc, ch, bin, dt, tm, ts, tstz, iv FROM public.wire_copy_in_bin_types ORDER BY id",
+                b'I',
+            ));
+            assert_eq!(
+                got_types,
+                vec![
+                    text_row(&[
+                        Some("1"),
+                        Some("t"),
+                        Some("-32768"),
+                        Some("9223372036854775807"),
+                        Some("3.5"),
+                        Some("-125.75"),
+                        Some("12345.670"),
+                        Some("utf8-€-🦀"),
+                        Some("vc_ok"),
+                        Some("ab  "),
+                        Some("\\x00ff017f"),
+                        Some("2000-01-02"),
+                        Some("12:34:56"),
+                        Some("2000-01-02 00:00:00"),
+                        Some("2000-01-01 01:01:01+00"),
+                        Some("1 year 2 mons 3 days 04:05:06"),
+                    ]),
+                    text_row(&[
+                        Some("2"),
+                        Some("f"),
+                        Some("32767"),
+                        Some("-9223372036854775808"),
+                        Some("Infinity"),
+                        Some("NaN"),
+                        Some("-0.005"),
+                        Some(""),
+                        Some(""),
+                        Some("    "),
+                        Some("\\x"),
+                        Some("infinity"),
+                        Some("00:00:00"),
+                        Some("infinity"),
+                        Some("2000-01-01 00:00:00+00"),
+                        Some("00:00:00"),
+                    ]),
+                    text_row(&[
+                        Some("3"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ]),
+                ],
+                "{proto_label}/2c: every supported binary type must round-trip faithfully"
+            );
+
+            // json (OID 114, no version byte) & jsonb (OID 3802, version=1 + canonicalized JSON).
+            let json_rows = vec![
+                vec![
+                    Some(1i32.to_be_bytes().to_vec()),
+                    Some(br#"{"b": 2, "a": 1}"#.to_vec()),
+                    Some([&[1u8][..], br#"{"b": 2, "a": 1}"#].concat()),
+                ],
+                vec![Some(2i32.to_be_bytes().to_vec()), None, None],
+            ];
+            let json_stream = build_binary_stream(0, b"", &json_rows, true);
+            start_simple_binary_copy_in(
+                &mut conn_a,
+                "COPY public.wire_copy_in_bin_json (id, j, jb) FROM STDIN WITH (FORMAT binary)",
+                3,
+            );
+            for chunk in json_stream.chunks(7) {
+                send(&mut conn_a, b'd', chunk);
+            }
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())],
+                "{proto_label}/2c: json/jsonb binary import must return COPY 2"
+            );
+            assert_eq!(
+                ordered_pg_rows(&pg10_ok(
+                    &mut conn_b,
+                    "SELECT id, j, jb FROM public.wire_copy_in_bin_json ORDER BY id",
+                    b'I',
+                )),
+                vec![
+                    text_row(&[
+                        Some("1"),
+                        Some(r#"{"b": 2, "a": 1}"#),
+                        Some(r#"{"a": 1, "b": 2}"#),
+                    ]),
+                    text_row(&[Some("2"), None, None]),
+                ],
+                "{proto_label}/2c: json preserves source text while jsonb canonicalizes"
+            );
+
+            reset_to_s0(&mut conn_a);
+        }
+
+        // ---------------------------------------------------------------------
+        // 2d. Unsupported column types & no text fallback:
+        //     - `integer[]` array column & `TypePgUuid` (no row storage) MUST
+        //       reject pre-G with 0A000 (never emit G, never fall back to text).
+        //     - Selecting only supported column `(id)` on the array table opens.
+        //     - Sending text `"42"` (2 bytes) for int4 fails with 08P01 and
+        //       sending text `"true"` (4 bytes) for bool fails with 22P03;
+        //       good preceding rows are rolled back atomically.
+        // ---------------------------------------------------------------------
+        {
+            for (label, sql) in [
+                (
+                    "array_col_pre_g",
+                    "COPY public.wire_copy_in_bin_array FROM STDIN WITH (FORMAT binary)",
+                ),
+                (
+                    "uuid_unsupported_storage_pre_g",
+                    "COPY public.wire_copy_in_bin_uuid_unsupported FROM STDIN WITH (FORMAT binary)",
+                ),
+            ] {
+                let msgs = simple_query(&mut conn_a, sql);
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'E', b'Z'],
+                    "{proto_label}/2d/{label}: unsupported column type must reject pre-G without G"
+                );
+                assert_eq!(error_state(&msgs[0].1), Some("0A000"));
+                assert_eq!(msgs[1].1, b"I");
+            }
+
+            // Column subset omitting unsupported `arr` succeeds.
+            let subset_stream =
+                build_binary_stream(0, b"", &[vec![Some(10i32.to_be_bytes().to_vec())]], true);
+            start_simple_binary_copy_in(
+                &mut conn_a,
+                "COPY public.wire_copy_in_bin_array (id) FROM STDIN WITH (FORMAT binary)",
+                1,
+            );
+            send(&mut conn_a, b'd', &subset_stream);
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())]
+            );
+            reset_to_s0(&mut conn_a);
+
+            // Text payload "42" (2 bytes) into int4 column must NOT text-fallback (08P01)
+            // and must roll back preceding good row atomically.
+            let bad_int4_stream = build_binary_stream(
+                0,
+                b"",
+                &[
+                    vec![
+                        Some(50i32.to_be_bytes().to_vec()),
+                        Some(b"good_row_must_rollback".to_vec()),
+                        Some(1i32.to_be_bytes().to_vec()),
+                    ],
+                    vec![
+                        Some(51i32.to_be_bytes().to_vec()),
+                        Some(b"bad_int4_row".to_vec()),
+                        Some(b"42".to_vec()), // 2 bytes != 4 bytes int4
+                    ],
+                ],
+                true,
+            );
+            start_simple_binary_copy_in(
+                &mut conn_a,
+                "COPY public.wire_copy_in_bin_probe (id, v, n) FROM STDIN WITH (FORMAT binary)",
+                3,
+            );
+            send(&mut conn_a, b'd', &bad_int4_stream);
+            send(&mut conn_a, b'c', b"");
+            let msgs = read_until_ready(&mut conn_a);
+            assert_eq!(
+                msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/2d: text payload in binary int4 must error without C"
+            );
+            assert_eq!(error_state(&msgs[0].1), Some("08P01"));
+            assert_eq!(msgs[1].1, b"I");
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+            // Text payload "true" (4 bytes) into boolean column must fail with 22P03.
+            let bad_bool_stream = build_binary_stream(
+                0,
+                b"",
+                &[vec![
+                    Some(10i32.to_be_bytes().to_vec()),
+                    Some(b"true".to_vec()),
+                ]],
+                true,
+            );
+            start_simple_binary_copy_in(
+                &mut conn_a,
+                "COPY public.wire_copy_in_bin_types (id, b) FROM STDIN WITH (FORMAT binary)",
+                2,
+            );
+            send(&mut conn_a, b'd', &bad_bool_stream);
+            send(&mut conn_a, b'c', b"");
+            let msgs = read_until_ready(&mut conn_a);
+            assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), vec![b'E', b'Z']);
+            assert_eq!(error_state(&msgs[0].1), Some("22P03"));
+            assert_eq!(msgs[1].1, b"I");
+        }
+
+        // ---------------------------------------------------------------------
+        // 2e. Explicit BEGIN transaction visibility (A vs fresh B & MySQL),
+        //     ROLLBACK, COMMIT, and failed-txn E -> ROLLBACK recovery.
+        // ---------------------------------------------------------------------
+        {
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            let txn_stream = build_binary_stream(
+                0,
+                b"",
+                &[vec![
+                    Some(70i32.to_be_bytes().to_vec()),
+                    Some(b"txn_bin".to_vec()),
+                    Some(700i32.to_be_bytes().to_vec()),
+                ]],
+                true,
+            );
+            start_simple_binary_copy_in(
+                &mut conn_a,
+                "COPY public.wire_copy_in_bin_probe (id, v, n) FROM STDIN WITH (FORMAT binary)",
+                3,
+            );
+            send(&mut conn_a, b'd', &txn_stream);
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"T".to_vec())],
+                "{proto_label}/2e: binary COPY inside BEGIN must remain in T"
+            );
+            // A sees uncommitted row; B (fresh snapshot) & MySQL still see only S0.
+            assert_eq!(
+                ordered_pg_rows(&pg10_ok(
+                    &mut conn_a,
+                    "SELECT id, v, n FROM public.wire_copy_in_bin_probe ORDER BY id",
+                    b'T',
+                )),
+                vec![
+                    text_row(&[Some("70"), Some("txn_bin"), Some("700")]),
+                    text_row(&[Some("90"), Some("base"), Some("7")]),
+                ]
+            );
+            assert_eq!(
+                ordered_pg_rows(&pg10_ok(
+                    &mut conn_b,
+                    "SELECT id, v, n FROM public.wire_copy_in_bin_probe ORDER BY id",
+                    b'I',
+                )),
+                vec![text_row(&[Some("90"), Some("base"), Some("7")])]
+            );
+            // ROLLBACK reverts everything.
+            pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+            // Extended binary COPY inside BEGIN followed by COMMIT makes row visible to B.
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            start_extended_binary_copy_in(
+                &mut conn_a,
+                "s_bin_txn",
+                "p_bin_txn",
+                "COPY public.wire_copy_in_bin_probe (id, v, n) FROM STDIN WITH (FORMAT binary)",
+                3,
+                0,
+            );
+            send(&mut conn_a, b'd', &txn_stream);
+            send(&mut conn_a, b'c', b"");
+            send(&mut conn_a, b'S', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"T".to_vec())]
+            );
+            pg10_ok(&mut conn_a, "COMMIT", b'I');
+            close_extended_stmt(&mut conn_a, "s_bin_txn");
+            assert_eq!(
+                ordered_pg_rows(&pg10_ok(
+                    &mut conn_b,
+                    "SELECT id, v, n FROM public.wire_copy_in_bin_probe ORDER BY id",
+                    b'I',
+                )),
+                vec![
+                    text_row(&[Some("70"), Some("txn_bin"), Some("700")]),
+                    text_row(&[Some("90"), Some("base"), Some("7")]),
+                ]
+            );
+            reset_to_s0(&mut conn_a);
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+
+            // Failure inside BEGIN transitions to E; Sync does not clear E; ROLLBACK recovers.
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            start_extended_binary_copy_in(
+                &mut conn_a,
+                "s_bin_fail",
+                "p_bin_fail",
+                "COPY public.wire_copy_in_bin_probe (id, v, n) FROM STDIN WITH (FORMAT binary)",
+                3,
+                1,
+            );
+            let fail_stream = build_binary_stream(
+                0,
+                b"",
+                &[vec![
+                    Some(80i32.to_be_bytes().to_vec()),
+                    Some(b"bad_txn".to_vec()),
+                    Some(b"12345".to_vec()), // 5 bytes > 4 bytes int4 -> 22P03
+                ]],
+                true,
+            );
+            send(&mut conn_a, b'd', &fail_stream);
+            send(&mut conn_a, b'c', b"");
+            send(&mut conn_a, b'S', b"");
+            let msgs = read_until_ready(&mut conn_a);
+            assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), vec![b'E', b'Z']);
+            assert_eq!(error_state(&msgs[0].1), Some("22P03"));
+            assert_eq!(msgs[1].1, b"E");
+            let blocked = simple_query(&mut conn_a, "SELECT 1");
+            assert_eq!(error_state(&blocked[0].1), Some("25P02"));
+            assert_eq!(blocked[1].1, b"E");
+            pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+            close_extended_stmt(&mut conn_a, "s_bin_fail");
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+        }
+
+        // ---------------------------------------------------------------------
+        // 2f. Mid-COPY EOF disconnect before CopyDone commits 0 rows; fresh
+        //     connection A2 reconnects and imports cleanly.
+        // ---------------------------------------------------------------------
+        {
+            let partial_stream = build_binary_stream(
+                0,
+                b"",
+                &[vec![
+                    Some(61i32.to_be_bytes().to_vec()),
+                    Some(b"eof_before_done".to_vec()),
+                    Some(61i32.to_be_bytes().to_vec()),
+                ]],
+                false,
+            );
+            let mut conn_a2 = connect_pg(version);
+            start_simple_binary_copy_in(
+                &mut conn_a2,
+                "COPY public.wire_copy_in_bin_probe (id, v, n) FROM STDIN WITH (FORMAT binary)",
+                3,
+            );
+            send(&mut conn_a2, b'd', &partial_stream);
+            drop(conn_a2);
+        }
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql);
+        let mut conn_a2 = connect_pg(version);
+        let ok_a2_stream = build_binary_stream(
+            0,
+            b"",
+            &[vec![
+                Some(62i32.to_be_bytes().to_vec()),
+                Some(b"reconnected_bin".to_vec()),
+                Some(62i32.to_be_bytes().to_vec()),
+            ]],
+            true,
+        );
+        start_simple_binary_copy_in(
+            &mut conn_a2,
+            "COPY public.wire_copy_in_bin_probe (id, v, n) FROM STDIN WITH (FORMAT binary)",
+            3,
+        );
+        send(&mut conn_a2, b'd', &ok_a2_stream);
+        send(&mut conn_a2, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a2),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        reset_to_s0(&mut conn_a2);
+        assert_s0_everywhere(&mut conn_a2, &mut conn_b, &mut conn_mysql);
+
+        for sock in [&mut conn_a, &mut conn_b, &mut conn_a2] {
+            send(sock, b'X', b"");
+            assert_eq!(sock.read(&mut eof).unwrap(), 0);
+        }
+    }
+
+    // =========================================================================
+    // 3. Drop own fixture tables outside transaction, close connections/server,
+    //    and confirm PG service resource counts return to (0, 0, 0).
+    // =========================================================================
+    let mut cleanup_a = connect_pg(196610);
+    for drop_sql in [
+        "DROP TABLE public.wire_copy_in_bin_probe",
+        "DROP TABLE public.wire_copy_in_bin_types",
+        "DROP TABLE public.wire_copy_in_bin_array",
+        "DROP TABLE public.wire_copy_in_bin_json",
+        "DROP TABLE public.wire_copy_in_bin_uuid_unsupported",
+    ] {
+        pg10_ok(&mut cleanup_a, drop_sql, b'I');
+    }
+    send(&mut cleanup_a, b'X', b"");
+    assert_eq!(cleanup_a.read(&mut eof).unwrap(), 0);
+    drop(conn_mysql);
+    server.0.close();
+    assert_eq!(pg_service.resource_counts(), (0, 0, 0));
+    assert!(TcpStream::connect(pg_addr).is_err());
+    assert!(TcpStream::connect(mysql_addr).is_err());
+}
+
+#[test]
+fn pg_copy_11() {
+    use crate::pg_client_integration_test::{mysql_handshake, mysql_query};
+    use crate::pg_copy::{
+        COPY_BINARY_FIXED_HEADER_LEN, COPY_BINARY_SIGNATURE, CopyBinaryDecoder,
+        encode_copy_in_response,
+    };
+    use std::net::Shutdown;
+
+    struct CopyBinaryBadTestDriver;
+    impl crate::server::ServerDriver for CopyBinaryBadTestDriver {
+        fn name(&self) -> &str {
+            "tidb"
+        }
+    }
+    struct CopyBinaryBadTestDomain;
+    impl crate::server::Domain for CopyBinaryBadTestDomain {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            1
+        }
+    }
+
+    fn error_field(body: &[u8], code: u8) -> Option<&str> {
+        let prefix = [code];
+        body.split(|byte| *byte == 0)
+            .find_map(|field| field.strip_prefix(&prefix[..]))
+            .and_then(|value| std::str::from_utf8(value).ok())
+    }
+
+    let build_header = |flags: u32, declared_ext_len: i32, ext_payload: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(COPY_BINARY_FIXED_HEADER_LEN + ext_payload.len());
+        out.extend_from_slice(&COPY_BINARY_SIGNATURE);
+        out.extend_from_slice(&flags.to_be_bytes());
+        out.extend_from_slice(&declared_ext_len.to_be_bytes());
+        out.extend_from_slice(ext_payload);
+        out
+    };
+
+    let append_row = |out: &mut Vec<u8>, row: &[Option<Vec<u8>>]| {
+        out.extend_from_slice(&(row.len() as i16).to_be_bytes());
+        for field in row {
+            match field {
+                None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(bytes) => {
+                    out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                    out.extend_from_slice(bytes);
+                }
+            }
+        }
+    };
+
+    let build_stream =
+        |flags: u32, ext: &[u8], rows: &[Vec<Option<Vec<u8>>>], include_trailer: bool| -> Vec<u8> {
+            let mut out = build_header(flags, ext.len() as i32, ext);
+            for row in rows {
+                append_row(&mut out, row);
+            }
+            if include_trailer {
+                out.extend_from_slice(&(-1i16).to_be_bytes());
+            }
+            out
+        };
+
+    let encode_numeric_bin = |weight: i16, sign: u16, dscale: u16, digits: &[u16]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(8 + digits.len() * 2);
+        b.extend_from_slice(&(digits.len() as u16).to_be_bytes());
+        b.extend_from_slice(&weight.to_be_bytes());
+        b.extend_from_slice(&sign.to_be_bytes());
+        b.extend_from_slice(&dscale.to_be_bytes());
+        for &d in digits {
+            b.extend_from_slice(&d.to_be_bytes());
+        }
+        b
+    };
+
+    let encode_interval_bin = |months: i32, days: i32, micros: i64| -> Vec<u8> {
+        let mut b = Vec::with_capacity(16);
+        b.extend_from_slice(&micros.to_be_bytes());
+        b.extend_from_slice(&days.to_be_bytes());
+        b.extend_from_slice(&months.to_be_bytes());
+        b
+    };
+
+    let good_probe_row = |id: i32, label: &str, n: i32| -> Vec<Option<Vec<u8>>> {
+        vec![
+            Some(id.to_be_bytes().to_vec()),
+            Some(label.as_bytes().to_vec()),
+            Some(n.to_be_bytes().to_vec()),
+        ]
+    };
+
+    // =========================================================================
+    // 1. Pure unit tests on CopyBinaryDecoder: invalid headers, critical flags,
+    //    negative/truncated extension, wrong field counts, negative field lengths,
+    //    row byte budget, mid-tuple/field truncation, and PG 18 REL_18_0 end-of-
+    //    stream boundaries (clean tuple-boundary EOF vs partial field count vs
+    //    trailing garbage after -1 trailer).
+    // =========================================================================
+    {
+        // 1a. Empty & truncated 19-byte fixed header -> 22P04 signature not recognized.
+        for (label, prefix) in [
+            ("empty_0b", Vec::<u8>::new()),
+            ("partial_sig_5b", COPY_BINARY_SIGNATURE[..5].to_vec()),
+            ("sig_only_11b", COPY_BINARY_SIGNATURE.to_vec()),
+            (
+                "partial_flags_13b",
+                [COPY_BINARY_SIGNATURE.as_slice(), &[0u8, 0][..]].concat(),
+            ),
+            (
+                "partial_ext_len_17b",
+                [
+                    COPY_BINARY_SIGNATURE.as_slice(),
+                    &0x0000_0005u32.to_be_bytes()[..],
+                    &[0u8, 0][..],
+                ]
+                .concat(),
+            ),
+        ] {
+            let mut dec = CopyBinaryDecoder::new(2);
+            assert!(
+                dec.feed(&prefix).unwrap().is_empty(),
+                "unit/1a/{label}: feeding valid prefix must not fail prematurely"
+            );
+            let err = dec
+                .finish()
+                .expect_err(&format!("unit/1a/{label}: finish must reject truncated header"));
+            assert_eq!(err.state, "22P04", "unit/1a/{label}: {err:?}");
+            assert!(
+                err.message.contains("COPY file signature not recognized"),
+                "unit/1a/{label}: unexpected message: {err:?}"
+            );
+        }
+
+        // 1b. Bad 11-byte signature fails immediately once 11 bytes arrive (before byte 19).
+        {
+            let mut bad_sig = COPY_BINARY_SIGNATURE;
+            bad_sig[7] = 0x00;
+            let mut dec = CopyBinaryDecoder::new(2);
+            let err = dec
+                .feed(&bad_sig)
+                .expect_err("unit/1b: 11-byte bad signature must reject immediately");
+            assert_eq!(err.state, "22P04");
+            assert!(err.message.contains("COPY file signature not recognized"));
+        }
+
+        // 1c. Critical high-16-bit flags reject immediately at byte 15; low-16-bit flags succeed.
+        for (label, flags) in [
+            ("bit16", 0x0001_0000u32),
+            ("bit31", 0x8000_0000u32),
+            ("all_high", 0xFFFF_0000u32),
+            ("high_and_low", 0x0001_0001u32),
+        ] {
+            let mut dec = CopyBinaryDecoder::new(2);
+            let chunk = [
+                COPY_BINARY_SIGNATURE.as_slice(),
+                &flags.to_be_bytes()[..],
+            ]
+            .concat();
+            let err = dec
+                .feed(&chunk)
+                .expect_err(&format!("unit/1c/{label}: critical flags must reject"));
+            assert_eq!(err.state, "22P04", "unit/1c/{label}: {err:?}");
+            assert!(err.message.contains("unrecognized critical flags"));
+        }
+
+        {
+            let ext = b"\x00\xff\xffskip_me\x01";
+            let stream = build_stream(0x0000_FFFF, ext, &[], true);
+            let mut dec = CopyBinaryDecoder::new(2);
+            assert!(dec.feed(&stream).unwrap().is_empty());
+            dec.finish().unwrap();
+            assert_eq!(dec.header_flags(), 0x0000_FFFF);
+            assert_eq!(dec.header_ext_len(), ext.len());
+            assert!(dec.trailer_seen());
+        }
+
+        // 1d. Negative extension length rejects immediately; truncated/OOB extension rejects at finish
+        //     without OOM even for i32::MAX.
+        for (label, ext_len) in [("neg_one", -1i32), ("i32_min", i32::MIN)] {
+            let mut dec = CopyBinaryDecoder::new(2);
+            let hdr = build_header(0, ext_len, &[]);
+            let err = dec
+                .feed(&hdr)
+                .expect_err(&format!("unit/1d/{label}: negative ext_len must reject"));
+            assert_eq!(err.state, "22P04");
+            assert!(err.message.contains("header extension length"));
+        }
+        for (label, declared_len, actual) in [
+            ("short_ext_16_vs_10", 16i32, vec![0xAAu8; 10]),
+            ("huge_ext_i32_max_vs_8", i32::MAX, vec![0xBBu8; 8]),
+        ] {
+            let mut dec = CopyBinaryDecoder::new(2);
+            let hdr = build_header(0, declared_len, &actual);
+            assert!(dec.feed(&hdr).unwrap().is_empty());
+            let err = dec
+                .finish()
+                .expect_err(&format!("unit/1d/{label}: truncated ext must fail finish"));
+            assert_eq!(err.state, "22P04");
+            assert!(err.message.contains("unexpected EOF"));
+        }
+
+        // 1e. Wrong tuple field count (0, too few, too many, -2, i16::MIN).
+        for (label, count) in [
+            ("zero", 0i16),
+            ("too_few", 1i16),
+            ("too_many", 3i16),
+            ("neg_two", -2i16),
+            ("i16_min", i16::MIN),
+        ] {
+            let mut stream = build_header(0, 0, &[]);
+            stream.extend_from_slice(&count.to_be_bytes());
+            let mut dec = CopyBinaryDecoder::new(2);
+            let err = dec
+                .feed(&stream)
+                .expect_err(&format!("unit/1e/{label}: bad field count must reject"));
+            assert_eq!(err.state, "22P04");
+            assert!(err.message.contains("row field count"));
+        }
+
+        // 1f. Negative field length < -1 (-2, i32::MIN) & row byte budget exceeded (54000).
+        for (label, len) in [("len_neg2", -2i32), ("len_i32_min", i32::MIN)] {
+            let mut stream = build_header(0, 0, &[]);
+            stream.extend_from_slice(&2i16.to_be_bytes());
+            stream.extend_from_slice(&len.to_be_bytes());
+            let mut dec = CopyBinaryDecoder::new(2);
+            let err = dec
+                .feed(&stream)
+                .expect_err(&format!("unit/1f/{label}: negative field len must reject"));
+            assert_eq!(err.state, "22P04");
+            assert!(err.message.contains("invalid binary field length"));
+        }
+        {
+            let mut stream = build_header(0, 0, &[]);
+            stream.extend_from_slice(&2i16.to_be_bytes());
+            stream.extend_from_slice(&5i32.to_be_bytes());
+            stream.extend_from_slice(b"12345");
+            stream.extend_from_slice(&4i32.to_be_bytes()); // 5 + 4 = 9 > budget 8
+            let mut dec = CopyBinaryDecoder::with_max_row_bytes(2, 8);
+            let err = dec
+                .feed(&stream)
+                .expect_err("unit/1f: row byte budget overflow must reject");
+            assert_eq!(err.state, "54000");
+        }
+
+        // 1g. PG 18 REL_18_0 end-of-stream boundaries:
+        //     - Clean tuple-boundary EOF without -1 trailer (0 rows & 2 rows) -> Ok(())
+        //     - Partial 1-byte field count (0x00 or 0xFF) -> 22P04 unexpected EOF
+        //     - Truncated field length / truncated field payload -> 22P04 unexpected EOF
+        //     - Trailing garbage after -1 trailer (same chunk & next chunk) -> 22P04
+        {
+            // Zero rows, no -1 trailer -> clean EOF at TupleFieldCount { filled: 0 }.
+            let hdr_only = build_header(0, 3, b"ext");
+            let mut dec = CopyBinaryDecoder::new(2);
+            assert!(dec.feed(&hdr_only).unwrap().is_empty());
+            assert!(!dec.trailer_seen());
+            dec.finish().unwrap();
+
+            // Two complete rows, no -1 trailer -> clean EOF.
+            let rows_no_trailer = build_stream(
+                0,
+                b"",
+                &[
+                    vec![Some(1i32.to_be_bytes().to_vec()), Some(b"a".to_vec())],
+                    vec![Some(2i32.to_be_bytes().to_vec()), None],
+                ],
+                false,
+            );
+            let mut dec2 = CopyBinaryDecoder::new(2);
+            assert_eq!(dec2.feed(&rows_no_trailer).unwrap().len(), 2);
+            assert!(!dec2.trailer_seen());
+            dec2.finish().unwrap();
+
+            // Partial field count (1 byte 0x00 or 0xFF) -> 22P04.
+            for (label, partial_byte) in [("half_count_00", 0x00u8), ("half_trailer_ff", 0xFFu8)] {
+                let mut stream = rows_no_trailer.clone();
+                stream.push(partial_byte);
+                let mut dec3 = CopyBinaryDecoder::new(2);
+                assert_eq!(dec3.feed(&stream).unwrap().len(), 2);
+                let err = dec3
+                    .finish()
+                    .expect_err(&format!("unit/1g/{label}: half count must reject"));
+                assert_eq!(err.state, "22P04");
+                assert!(err.message.contains("unexpected EOF"));
+            }
+
+            // Truncated field length (col 0 done, col 1 length missing or 2 bytes) & truncated payload.
+            let mut trunc_col_missing = build_header(0, 0, &[]);
+            trunc_col_missing.extend_from_slice(&2i16.to_be_bytes());
+            trunc_col_missing.extend_from_slice(&4i32.to_be_bytes());
+            trunc_col_missing.extend_from_slice(&1i32.to_be_bytes());
+
+            let mut trunc_len = trunc_col_missing.clone();
+            trunc_len.extend_from_slice(&[0x00, 0x00]);
+
+            let mut trunc_payload = trunc_col_missing.clone();
+            trunc_payload.extend_from_slice(&4i32.to_be_bytes());
+            trunc_payload.extend_from_slice(&[0x01, 0x02]);
+
+            for (label, bytes) in [
+                ("missing_second_col", trunc_col_missing),
+                ("partial_field_len", trunc_len),
+                ("partial_field_payload", trunc_payload),
+            ] {
+                let mut dec4 = CopyBinaryDecoder::new(2);
+                assert!(dec4.feed(&bytes).unwrap().is_empty());
+                let err = dec4
+                    .finish()
+                    .expect_err(&format!("unit/1g/{label}: truncation must reject"));
+                assert_eq!(err.state, "22P04");
+                assert!(err.message.contains("unexpected EOF"));
+            }
+
+            // Trailing garbage after -1 trailer (same chunk & separate chunk).
+            let mut trailer_same_chunk = build_stream(0, b"", &[], true);
+            trailer_same_chunk.push(0x00);
+            let mut dec5 = CopyBinaryDecoder::new(2);
+            let err = dec5
+                .feed(&trailer_same_chunk)
+                .expect_err("unit/1g: same-chunk trailing byte after -1 must reject");
+            assert_eq!(err.state, "22P04");
+            assert!(err.message.contains("after binary COPY file trailer"));
+
+            let trailer_clean = build_stream(0, b"", &[], true);
+            let mut dec6 = CopyBinaryDecoder::new(2);
+            assert!(dec6.feed(&trailer_clean).unwrap().is_empty());
+            assert!(dec6.trailer_seen());
+            let err = dec6
+                .feed(&COPY_BINARY_SIGNATURE)
+                .expect_err("unit/1g: next-chunk trailing data after -1 must reject");
+            assert_eq!(err.state, "22P04");
+            assert!(err.message.contains("after binary COPY file trailer"));
+        }
+    }
+
+    // =========================================================================
+    // 2. Live dual PG (3.0 & 3.2) + MySQL server over shared ConcreteSessionDriver
+    //    & storage: invalid streams, PG 18 end-of-stream boundaries, invalid
+    //    binary field payloads, atomic rollback, pipelined recovery, explicit
+    //    BEGIN/E/ROLLBACK recovery, and outer wire framing vs inner errors.
+    // =========================================================================
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+
+    // Real catalog/storage fixture for TypePgJson & TypePgJsonb.
+    {
+        let make_col = |id: i64, name: &str, offset: isize, tp: u8| {
+            let mut col = astersql_meta_model::ColumnInfo {
+                ID: id,
+                Name: astersql_parser_ast::NewCIStr(name),
+                Offset: offset,
+                State: astersql_meta_model::StatePublic,
+                ..Default::default()
+            };
+            col.FieldType.SetType(tp);
+            col
+        };
+        domain
+            .ddl_create_table(
+                "test",
+                astersql_meta_model::TableInfo {
+                    Name: astersql_parser_ast::NewCIStr("wire_copy_in_bin11_json"),
+                    Columns: vec![
+                        make_col(1, "id", 0, astersql_parser_mysql::r#type::TypeLong),
+                        make_col(2, "j", 1, astersql_parser_mysql::r#type::TypePgJson),
+                        make_col(3, "jb", 2, astersql_parser_mysql::r#type::TypePgJsonb),
+                    ],
+                    State: astersql_meta_model::StatePublic,
+                    ExactName: true,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+    }
+
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            postgres_port: Some(0),
+            status: crate::server::StatusConfig {
+                report_status: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(CopyBinaryBadTestDriver),
+    );
+    server
+        .set_connection_runtime(driver, Arc::new(CanonicalConnectionDomain::new(domain)))
+        .unwrap();
+    server.run(Arc::new(CopyBinaryBadTestDomain)).unwrap();
+
+    struct DualServerGuard(Arc<crate::server::Server>);
+    impl Drop for DualServerGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let server = DualServerGuard(server);
+    let pg_addr = server.0.postgres_listener_addr().unwrap();
+    let mysql_addr = server.0.listener_addr().unwrap();
+    let pg_service = server.0.postgres_service_for_test();
+
+    let connect_pg = |version: u32| -> TcpStream {
+        let mut sock = TcpStream::connect(pg_addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let startup = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0test\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0",
+        ]
+        .concat();
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        assert_eq!(read(&mut sock).0, b'R');
+        loop {
+            let (tag, body) = read(&mut sock);
+            if tag == b'Z' {
+                assert_eq!(body, b"I");
+                return sock;
+            }
+        }
+    };
+
+    let mut conn_mysql = TcpStream::connect(mysql_addr).unwrap();
+    conn_mysql
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    mysql_handshake(&mut conn_mysql);
+
+    let read_until_ready = |sock: &mut TcpStream| -> Vec<(u8, Vec<u8>)> {
+        let mut msgs = Vec::new();
+        loop {
+            let msg = read(sock);
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                return msgs;
+            }
+        }
+    };
+
+    let ordered_pg_rows = |msgs: &[(u8, Vec<u8>)]| -> Vec<Vec<u8>> {
+        msgs.iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| m.1.clone())
+            .collect()
+    };
+
+    let start_simple_copy = |sock: &mut TcpStream, sql: &str, expected_cols: usize| {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let (tag, body) = read(sock);
+        assert_eq!(
+            tag,
+            b'G',
+            "expected CopyInResponse G for `{sql}`, got `{}` ({:?})",
+            tag as char,
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(body, encode_copy_in_response(expected_cols, true).unwrap());
+    };
+
+    let start_extended_copy = |sock: &mut TcpStream,
+                               stmt: &str,
+                               portal: &str,
+                               sql: &str,
+                               expected_cols: usize| {
+        parse(sock, stmt, sql, &[]);
+        bind(sock, portal, stmt, &[], &[], &[1]);
+        execute(sock, portal);
+        send(sock, b'H', b"");
+        assert_eq!(read(sock), (b'1', Vec::new()), "ParseComplete");
+        assert_eq!(read(sock), (b'2', Vec::new()), "BindComplete");
+        let (tag, body) = read(sock);
+        assert_eq!(
+            tag,
+            b'G',
+            "extended expected CopyInResponse G for `{sql}`, got `{}` ({:?})",
+            tag as char,
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(body, encode_copy_in_response(expected_cols, true).unwrap());
+    };
+
+    let close_extended_stmt = |sock: &mut TcpStream, stmt: &str| {
+        let mut body = vec![b'S'];
+        body.extend_from_slice(stmt.as_bytes());
+        body.push(0);
+        send(sock, b'C', &body);
+        send(sock, b'S', b"");
+        let msgs = read_until_ready(sock);
+        assert_eq!(msgs[0], (b'3', Vec::new()));
+        assert_eq!(msgs.last().unwrap().1, b"I");
+    };
+
+    let assert_alive = |sock: &mut TcpStream, expected_tx: u8, context: &str| {
+        let msgs = pg10_ok(sock, "SELECT 1", expected_tx);
+        assert_eq!(
+            ordered_pg_rows(&msgs),
+            vec![text_row(&[Some("1")])],
+            "{context}: connection must remain healthy after recovery"
+        );
+    };
+
+    // Setup fixture tables & baseline S0.
+    let mut eof = [0u8; 1];
+    {
+        let mut setup = connect_pg(196610);
+        pg10_ok(
+            &mut setup,
+            "CREATE TABLE public.wire_copy_in_bin11_probe (id integer PRIMARY KEY, v text, n integer DEFAULT 77)",
+            b'I',
+        );
+        pg10_ok(
+            &mut setup,
+            "INSERT INTO public.wire_copy_in_bin11_probe VALUES (90, 'base', 7)",
+            b'I',
+        );
+        pg10_ok(
+            &mut setup,
+            "CREATE TABLE public.wire_copy_in_bin11_types (id integer PRIMARY KEY, b boolean, i2 smallint, i8 bigint, f4 real, f8 double precision, num numeric(12,3), txt text, vc varchar(8), ch char(4), bin bytea, dt date, tm time, ts timestamp, tstz timestamp with time zone, iv interval)",
+            b'I',
+        );
+        send(&mut setup, b'X', b"");
+        assert_eq!(setup.read(&mut eof).unwrap(), 0);
+    }
+
+    let reset_to_s0 = |sock: &mut TcpStream| {
+        pg10_ok(
+            sock,
+            "DELETE FROM public.wire_copy_in_bin11_probe WHERE id <> 90",
+            b'I',
+        );
+        pg10_ok(sock, "DELETE FROM public.wire_copy_in_bin11_types", b'I');
+        pg10_ok(sock, "DELETE FROM public.wire_copy_in_bin11_json", b'I');
+    };
+
+    let assert_s0_everywhere = |a: &mut TcpStream, b: &mut TcpStream, m: &mut TcpStream, ctx: &str| {
+        let expected_probe = vec![text_row(&[Some("90"), Some("base"), Some("7")])];
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                a,
+                "SELECT id, v, n FROM public.wire_copy_in_bin11_probe ORDER BY id",
+                b'I',
+            )),
+            expected_probe,
+            "{ctx}: A must see probe S0 only"
+        );
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                b,
+                "SELECT id, v, n FROM public.wire_copy_in_bin11_probe ORDER BY id",
+                b'I',
+            )),
+            expected_probe,
+            "{ctx}: B must see probe S0 only"
+        );
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                b,
+                "SELECT id FROM public.wire_copy_in_bin11_types ORDER BY id",
+                b'I',
+            )),
+            Vec::<Vec<u8>>::new(),
+            "{ctx}: B must see empty types table"
+        );
+        assert_eq!(
+            ordered_pg_rows(&pg10_ok(
+                b,
+                "SELECT id FROM public.wire_copy_in_bin11_json ORDER BY id",
+                b'I',
+            )),
+            Vec::<Vec<u8>>::new(),
+            "{ctx}: B must see empty json table"
+        );
+        assert_eq!(
+            mysql_query(
+                m,
+                "SELECT id, v, n FROM test.wire_copy_in_bin11_probe ORDER BY id"
+            ),
+            vec![vec![
+                Some(b"90".to_vec()),
+                Some(b"base".to_vec()),
+                Some(b"7".to_vec()),
+            ]],
+            "{ctx}: MySQL must see probe S0 only"
+        );
+    };
+
+    let probe_sql =
+        "COPY public.wire_copy_in_bin11_probe (id, v, n) FROM STDIN WITH (FORMAT binary)";
+
+    for (proto_label, version) in [("pg3.0", 196608u32), ("pg3.2", 196610u32)] {
+        let mut conn_a = connect_pg(version);
+        let mut conn_b = connect_pg(version);
+        assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql, proto_label);
+
+        // ---------------------------------------------------------------------
+        // 2a. Header errors (empty, bad signature, truncated header, critical
+        //     high flags, negative/truncated extension) + compatible low flags
+        //     & skippable extension across Simple Q & Extended P/B/E/S.
+        // ---------------------------------------------------------------------
+        {
+            let mut bad_sig_19 = build_header(0, 0, &[]);
+            bad_sig_19[0] = b'X';
+            let bad_sig_11 = b"NOTPGCOPY!!".to_vec();
+            let trunc_hdr_13 = [COPY_BINARY_SIGNATURE.as_slice(), &[0x00u8, 0x00][..]].concat();
+            let crit_flags_16 = build_header(0x0001_0000, 0, &[]);
+            let crit_flags_31 = build_header(0x8000_0000, 0, &[]);
+            let neg_ext = build_header(0, -1, &[]);
+            let trunc_ext = build_header(0, 64, &[0x55u8; 10]);
+            let huge_trunc_ext = build_header(0, i32::MAX, &[0x66u8; 4]);
+
+            let header_bad_cases: &[(&str, Vec<Vec<u8>>)] = &[
+                ("empty_before_header", vec![]),
+                ("bad_sig_11b", vec![bad_sig_11]),
+                ("bad_sig_19b_with_tail", vec![bad_sig_19, b"tail".to_vec()]),
+                ("trunc_header_13b", vec![trunc_hdr_13]),
+                ("crit_flags_bit16", vec![crit_flags_16, b"tail".to_vec()]),
+                ("crit_flags_bit31", vec![crit_flags_31]),
+                ("neg_ext_len", vec![neg_ext, b"tail".to_vec()]),
+                ("trunc_ext_64_vs_10", vec![trunc_ext]),
+                ("trunc_ext_i32_max", vec![huge_trunc_ext]),
+            ];
+
+            for (label, chunks) in header_bad_cases {
+                // Simple Q
+                start_simple_copy(&mut conn_a, probe_sql, 3);
+                for chunk in chunks {
+                    send(&mut conn_a, b'd', chunk);
+                }
+                send(&mut conn_a, b'c', b"");
+                let msgs = read_until_ready(&mut conn_a);
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'E', b'Z'],
+                    "{proto_label}/2a/simple/{label}: must fail without C"
+                );
+                assert_eq!(error_state(&msgs[0].1), Some("22P04"));
+                assert_eq!(msgs[1].1, b"I");
+                assert_alive(&mut conn_a, b'I', &format!("{proto_label}/2a/simple/{label}"));
+
+                // Extended P/B/E/S
+                let stmt = format!("s11_hdr_{label}");
+                let portal = format!("p11_hdr_{label}");
+                start_extended_copy(&mut conn_a, &stmt, &portal, probe_sql, 3);
+                for chunk in chunks {
+                    send(&mut conn_a, b'd', chunk);
+                }
+                send(&mut conn_a, b'c', b"");
+                send(&mut conn_a, b'S', b"");
+                let msgs = read_until_ready(&mut conn_a);
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'E', b'Z'],
+                    "{proto_label}/2a/ext/{label}: must fail without C"
+                );
+                assert_eq!(error_state(&msgs[0].1), Some("22P04"));
+                assert_eq!(msgs[1].1, b"I");
+                close_extended_stmt(&mut conn_a, &stmt);
+            }
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql, "2a/bad_headers");
+
+            // Compatible low-16-bit flags (0x0000_FFFF) + skippable non-empty extension -> SUCCEEDS!
+            let compat_stream = build_stream(
+                0x0000_FFFF,
+                b"\x00\xff\xffcompat_ext_payload\x01\x02",
+                &[good_probe_row(101, "compat_ok", 11)],
+                true,
+            );
+            start_simple_copy(&mut conn_a, probe_sql, 3);
+            for chunk in compat_stream.chunks(5) {
+                send(&mut conn_a, b'd', chunk);
+            }
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())],
+                "{proto_label}/2a: compatible low flags + skippable ext must succeed"
+            );
+            assert_eq!(
+                ordered_pg_rows(&pg10_ok(
+                    &mut conn_b,
+                    "SELECT id, v, n FROM public.wire_copy_in_bin11_probe ORDER BY id",
+                    b'I',
+                )),
+                vec![
+                    text_row(&[Some("90"), Some("base"), Some("7")]),
+                    text_row(&[Some("101"), Some("compat_ok"), Some("11")]),
+                ]
+            );
+            reset_to_s0(&mut conn_a);
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql, "2a/compat_reset");
+        }
+
+        // ---------------------------------------------------------------------
+        // 2b. Tuple structural errors & truncation AFTER a preceding good row:
+        //     wrong column count (too few/too many/-2), field length -2/i32::MIN,
+        //     missing column, truncated field length, truncated field payload.
+        //     Every case MUST roll back the preceding good row atomically in
+        //     both Simple Q and Extended P/B/E/S (with pipelined tail frames).
+        // ---------------------------------------------------------------------
+        {
+            let good_prefix = build_stream(0, b"", &[good_probe_row(201, "must_rollback", 21)], false);
+
+            let mut too_few = good_prefix.clone();
+            too_few.extend_from_slice(&2i16.to_be_bytes());
+            too_few.extend_from_slice(&4i32.to_be_bytes());
+            too_few.extend_from_slice(&202i32.to_be_bytes());
+
+            let mut too_many = good_prefix.clone();
+            too_many.extend_from_slice(&4i16.to_be_bytes());
+
+            let mut neg_count = good_prefix.clone();
+            neg_count.extend_from_slice(&(-2i16).to_be_bytes());
+
+            let mut len_neg2 = good_prefix.clone();
+            len_neg2.extend_from_slice(&3i16.to_be_bytes());
+            len_neg2.extend_from_slice(&4i32.to_be_bytes());
+            len_neg2.extend_from_slice(&202i32.to_be_bytes());
+            len_neg2.extend_from_slice(&(-2i32).to_be_bytes());
+
+            let mut len_i32_min = good_prefix.clone();
+            len_i32_min.extend_from_slice(&3i16.to_be_bytes());
+            len_i32_min.extend_from_slice(&i32::MIN.to_be_bytes());
+
+            let mut missing_col = good_prefix.clone();
+            missing_col.extend_from_slice(&3i16.to_be_bytes());
+            missing_col.extend_from_slice(&4i32.to_be_bytes());
+            missing_col.extend_from_slice(&202i32.to_be_bytes());
+
+            let mut trunc_field_len = missing_col.clone();
+            trunc_field_len.extend_from_slice(&[0x00, 0x00]);
+
+            let mut trunc_field_data = missing_col.clone();
+            trunc_field_data.extend_from_slice(&5i32.to_be_bytes());
+            trunc_field_data.extend_from_slice(b"ab"); // only 2 of 5 bytes
+
+            for (label, first_chunk, tail_chunk) in [
+                ("too_few_cols", &too_few, Some(&b"extra_tail"[..])),
+                ("too_many_cols", &too_many, Some(&b"extra_tail"[..])),
+                ("neg_col_count_m2", &neg_count, None),
+                ("field_len_m2", &len_neg2, Some(&b"extra_tail"[..])),
+                ("field_len_i32_min", &len_i32_min, None),
+                ("missing_col_eof", &missing_col, None),
+                ("trunc_field_len_eof", &trunc_field_len, None),
+                ("trunc_field_data_eof", &trunc_field_data, None),
+            ] {
+                // Simple Q
+                start_simple_copy(&mut conn_a, probe_sql, 3);
+                send(&mut conn_a, b'd', first_chunk);
+                if let Some(tail) = tail_chunk {
+                    send(&mut conn_a, b'd', tail);
+                }
+                send(&mut conn_a, b'c', b"");
+                let msgs = read_until_ready(&mut conn_a);
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'E', b'Z'],
+                    "{proto_label}/2b/simple/{label}: must fail without C"
+                );
+                assert_eq!(error_state(&msgs[0].1), Some("22P04"));
+                assert_eq!(msgs[1].1, b"I");
+
+                // Extended P/B/E/S
+                let stmt = format!("s11_tup_{label}");
+                let portal = format!("p11_tup_{label}");
+                start_extended_copy(&mut conn_a, &stmt, &portal, probe_sql, 3);
+                send(&mut conn_a, b'd', first_chunk);
+                if let Some(tail) = tail_chunk {
+                    send(&mut conn_a, b'd', tail);
+                }
+                send(&mut conn_a, b'c', b"");
+                send(&mut conn_a, b'S', b"");
+                let msgs = read_until_ready(&mut conn_a);
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'E', b'Z'],
+                    "{proto_label}/2b/ext/{label}: must fail without C"
+                );
+                assert_eq!(error_state(&msgs[0].1), Some("22P04"));
+                assert_eq!(msgs[1].1, b"I");
+                close_extended_stmt(&mut conn_a, &stmt);
+
+                assert_s0_everywhere(
+                    &mut conn_a,
+                    &mut conn_b,
+                    &mut conn_mysql,
+                    &format!("{proto_label}/2b/{label}"),
+                );
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // 2c. PG 18 REL_18_0 binary end-of-stream boundaries (independent rounds):
+        //     (1) Clean tuple-boundary EOF without -1 trailer + c -> SUCCEEDS!
+        //         (both 0 rows and 2 complete rows, Simple Q & Extended P/B/E/S)
+        //     (2) Partial 1-byte field count (0x00 and 0xFF) + c -> 22P04 & rollback
+        //     (3) Trailing bytes after -1 trailer (same d & next d) -> 22P04 & rollback
+        //     (4) -1 trailer does NOT substitute for protocol CopyDone c:
+        //         - CopyFail f after -1 -> 57014 & rollback
+        //         - EOF disconnect after -1 -> 0 rows committed
+        //         - empty d + H + S + c after -1 -> COPY 1 committed
+        // ---------------------------------------------------------------------
+        {
+            // (1a) Zero rows, no -1 trailer, then c -> COPY 0 (Simple & Extended).
+            let zero_no_trailer = build_header(0, 4, b"ext!");
+            start_simple_copy(&mut conn_a, probe_sql, 3);
+            send(&mut conn_a, b'd', &zero_no_trailer);
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 0\0".to_vec()), (b'Z', b"I".to_vec())],
+                "{proto_label}/2c: zero-row header-only + c without -1 must return COPY 0"
+            );
+
+            start_extended_copy(&mut conn_a, "s11_end0", "p11_end0", probe_sql, 3);
+            send(&mut conn_a, b'd', &zero_no_trailer);
+            send(&mut conn_a, b'c', b"");
+            send(&mut conn_a, b'S', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 0\0".to_vec()), (b'Z', b"I".to_vec())]
+            );
+            close_extended_stmt(&mut conn_a, "s11_end0");
+
+            // (1b) Complete rows, no -1 trailer, then c -> COPY 2 (Simple & Extended).
+            let rows_no_trailer = build_stream(
+                0,
+                b"",
+                &[
+                    good_probe_row(301, "no_trailer_1", 31),
+                    good_probe_row(302, "no_trailer_2", 32),
+                ],
+                false,
+            );
+            start_simple_copy(&mut conn_a, probe_sql, 3);
+            for chunk in rows_no_trailer.chunks(7) {
+                send(&mut conn_a, b'd', chunk);
+            }
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())],
+                "{proto_label}/2c: complete rows without -1 + c must commit COPY 2"
+            );
+            assert_eq!(
+                ordered_pg_rows(&pg10_ok(
+                    &mut conn_b,
+                    "SELECT id, v, n FROM public.wire_copy_in_bin11_probe ORDER BY id",
+                    b'I',
+                )),
+                vec![
+                    text_row(&[Some("90"), Some("base"), Some("7")]),
+                    text_row(&[Some("301"), Some("no_trailer_1"), Some("31")]),
+                    text_row(&[Some("302"), Some("no_trailer_2"), Some("32")]),
+                ]
+            );
+            reset_to_s0(&mut conn_a);
+
+            start_extended_copy(&mut conn_a, "s11_end2", "p11_end2", probe_sql, 3);
+            send(&mut conn_a, b'd', &rows_no_trailer);
+            send(&mut conn_a, b'c', b"");
+            send(&mut conn_a, b'S', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())]
+            );
+            close_extended_stmt(&mut conn_a, "s11_end2");
+            assert_eq!(
+                ordered_pg_rows(&pg10_ok(
+                    &mut conn_b,
+                    "SELECT id, v, n FROM public.wire_copy_in_bin11_probe ORDER BY id",
+                    b'I',
+                )),
+                vec![
+                    text_row(&[Some("90"), Some("base"), Some("7")]),
+                    text_row(&[Some("301"), Some("no_trailer_1"), Some("31")]),
+                    text_row(&[Some("302"), Some("no_trailer_2"), Some("32")]),
+                ]
+            );
+            reset_to_s0(&mut conn_a);
+
+            // (2) Partial 1-byte field count (0x00 and 0xFF) after good row + c -> 22P04 & rollback.
+            for (label, partial_byte) in [("half_count_00", 0x00u8), ("half_trailer_ff", 0xFFu8)] {
+                let mut stream = build_stream(
+                    0,
+                    b"",
+                    &[good_probe_row(305, "half_count_rollback", 35)],
+                    false,
+                );
+                stream.push(partial_byte);
+
+                start_simple_copy(&mut conn_a, probe_sql, 3);
+                send(&mut conn_a, b'd', &stream);
+                send(&mut conn_a, b'c', b"");
+                let msgs = read_until_ready(&mut conn_a);
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'E', b'Z'],
+                    "{proto_label}/2c/simple/{label}: partial field count must fail"
+                );
+                assert_eq!(error_state(&msgs[0].1), Some("22P04"));
+                assert_eq!(msgs[1].1, b"I");
+
+                let stmt = format!("s11_hc_{label}");
+                let portal = format!("p11_hc_{label}");
+                start_extended_copy(&mut conn_a, &stmt, &portal, probe_sql, 3);
+                send(&mut conn_a, b'd', &stream);
+                send(&mut conn_a, b'c', b"");
+                send(&mut conn_a, b'S', b"");
+                let msgs = read_until_ready(&mut conn_a);
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'E', b'Z'],
+                    "{proto_label}/2c/ext/{label}: partial field count must fail"
+                );
+                assert_eq!(error_state(&msgs[0].1), Some("22P04"));
+                assert_eq!(msgs[1].1, b"I");
+                close_extended_stmt(&mut conn_a, &stmt);
+
+                assert_s0_everywhere(
+                    &mut conn_a,
+                    &mut conn_b,
+                    &mut conn_mysql,
+                    &format!("{proto_label}/2c/{label}"),
+                );
+            }
+
+            // (3) Trailing bytes after -1 trailer (same d frame & subsequent d frame) -> 22P04 & rollback.
+            {
+                let mut same_d = build_stream(
+                    0,
+                    b"",
+                    &[good_probe_row(306, "trailing_same_d", 36)],
+                    true,
+                );
+                same_d.push(0x00);
+
+                start_simple_copy(&mut conn_a, probe_sql, 3);
+                send(&mut conn_a, b'd', &same_d);
+                send(&mut conn_a, b'c', b"");
+                let msgs = read_until_ready(&mut conn_a);
+                assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), vec![b'E', b'Z']);
+                assert_eq!(error_state(&msgs[0].1), Some("22P04"));
+                assert_eq!(msgs[1].1, b"I");
+                assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql, "2c/trailing_same_d");
+
+                let clean_with_trailer = build_stream(
+                    0,
+                    b"",
+                    &[good_probe_row(307, "trailing_next_d", 37)],
+                    true,
+                );
+                start_extended_copy(&mut conn_a, "s11_tr", "p11_tr", probe_sql, 3);
+                send(&mut conn_a, b'd', &clean_with_trailer);
+                send(&mut conn_a, b'd', &[0x01]);
+                send(&mut conn_a, b'c', b"");
+                send(&mut conn_a, b'S', b"");
+                let msgs = read_until_ready(&mut conn_a);
+                assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), vec![b'E', b'Z']);
+                assert_eq!(error_state(&msgs[0].1), Some("22P04"));
+                assert_eq!(msgs[1].1, b"I");
+                close_extended_stmt(&mut conn_a, "s11_tr");
+                assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql, "2c/trailing_next_d");
+            }
+
+            // (4) -1 trailer does NOT substitute for protocol CopyDone c:
+            {
+                let one_row_trailer = build_stream(
+                    0,
+                    b"",
+                    &[good_probe_row(308, "trailer_needs_c", 38)],
+                    true,
+                );
+
+                // (4a) CopyFail f AFTER -1 trailer aborts and rolls back row 308!
+                start_simple_copy(&mut conn_a, probe_sql, 3);
+                send(&mut conn_a, b'd', &one_row_trailer);
+                send(&mut conn_a, b'f', b"abort after binary trailer\0");
+                let msgs = read_until_ready(&mut conn_a);
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'E', b'Z'],
+                    "{proto_label}/2c/4a: CopyFail after -1 trailer must abort"
+                );
+                assert_eq!(error_state(&msgs[0].1), Some("57014"));
+                assert_eq!(msgs[1].1, b"I");
+                assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql, "2c/4a_fail_after_trailer");
+
+                // (4b) TCP EOF AFTER -1 trailer without c aborts and rolls back row 308!
+                {
+                    let mut conn_eof = connect_pg(version);
+                    start_simple_copy(&mut conn_eof, probe_sql, 3);
+                    send(&mut conn_eof, b'd', &one_row_trailer);
+                    conn_eof.shutdown(Shutdown::Write).unwrap();
+                    assert_eq!(
+                        conn_eof.read(&mut eof).unwrap(),
+                        0,
+                        "{proto_label}/2c/4b: server must close cleanly without C when client EOFs after -1"
+                    );
+                }
+                assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql, "2c/4b_eof_after_trailer");
+
+                // (4c) Empty d + H + S after -1 trailer, then c -> COPY 1 committed!
+                start_simple_copy(&mut conn_a, probe_sql, 3);
+                send(&mut conn_a, b'd', &one_row_trailer);
+                send(&mut conn_a, b'd', b"");
+                send(&mut conn_a, b'H', b"");
+                send(&mut conn_a, b'S', b"");
+                send(&mut conn_a, b'c', b"");
+                assert_eq!(
+                    read_until_ready(&mut conn_a),
+                    vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())],
+                    "{proto_label}/2c/4c: c after -1 trailer commits COPY 1"
+                );
+                assert_eq!(
+                    ordered_pg_rows(&pg10_ok(
+                        &mut conn_b,
+                        "SELECT id, v, n FROM public.wire_copy_in_bin11_probe ORDER BY id",
+                        b'I',
+                    )),
+                    vec![
+                        text_row(&[Some("90"), Some("base"), Some("7")]),
+                        text_row(&[Some("308"), Some("trailer_needs_c"), Some("38")]),
+                    ]
+                );
+                reset_to_s0(&mut conn_a);
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // 2d. Invalid binary field payloads across supported PG binary types
+        //     (each preceded by a valid row so atomic rollback is proven).
+        // ---------------------------------------------------------------------
+        {
+            // Helper: 2-column (id, <col>) binary COPY with good row 1 + bad row 2.
+            let run_bad_type_case = |sock: &mut TcpStream,
+                                     table: &str,
+                                     col: &str,
+                                     good_val: Vec<u8>,
+                                     bad_val: Vec<u8>,
+                                     expected_state: &str,
+                                     label: &str| {
+                let sql = format!("COPY public.{table} (id, {col}) FROM STDIN WITH (FORMAT binary)");
+                let stream = build_stream(
+                    0,
+                    b"",
+                    &[
+                        vec![Some(1i32.to_be_bytes().to_vec()), Some(good_val)],
+                        vec![Some(2i32.to_be_bytes().to_vec()), Some(bad_val)],
+                    ],
+                    true,
+                );
+                start_simple_copy(sock, &sql, 2);
+                send(sock, b'd', &stream);
+                send(sock, b'c', b"");
+                let msgs = read_until_ready(sock);
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'E', b'Z'],
+                    "{proto_label}/2d/{label}: must fail without C"
+                );
+                assert_eq!(
+                    error_state(&msgs[0].1),
+                    Some(expected_state),
+                    "{proto_label}/2d/{label}: SQLSTATE mismatch ({:?})",
+                    error_field(&msgs[0].1, b'M')
+                );
+                assert_eq!(msgs[1].1, b"I");
+            };
+
+            // int4 short (0B, 2B, 3B) & long (5B, 8B) on probe table (both Simple & Extended).
+            for (label, bad_n, expected_state) in [
+                ("int4_0b", vec![], "08P01"),
+                ("int4_2b", vec![0x00, 0x2A], "08P01"),
+                ("int4_3b", vec![0x00, 0x00, 0x2A], "08P01"),
+                ("int4_5b", vec![0, 0, 0, 1, 0], "22P03"),
+                ("int4_8b", 1i64.to_be_bytes().to_vec(), "22P03"),
+            ] {
+                run_bad_type_case(
+                    &mut conn_a,
+                    "wire_copy_in_bin11_probe",
+                    "n",
+                    42i32.to_be_bytes().to_vec(),
+                    bad_n.clone(),
+                    expected_state,
+                    label,
+                );
+                let stmt = format!("s11_t_{label}");
+                let portal = format!("p11_t_{label}");
+                let sql = "COPY public.wire_copy_in_bin11_probe (id, n) FROM STDIN WITH (FORMAT binary)";
+                let stream = build_stream(
+                    0,
+                    b"",
+                    &[
+                        vec![
+                            Some(1i32.to_be_bytes().to_vec()),
+                            Some(42i32.to_be_bytes().to_vec()),
+                        ],
+                        vec![Some(2i32.to_be_bytes().to_vec()), Some(bad_n)],
+                    ],
+                    true,
+                );
+                start_extended_copy(&mut conn_a, &stmt, &portal, sql, 2);
+                send(&mut conn_a, b'd', &stream);
+                send(&mut conn_a, b'c', b"");
+                send(&mut conn_a, b'S', b"");
+                let msgs = read_until_ready(&mut conn_a);
+                assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), vec![b'E', b'Z']);
+                assert_eq!(error_state(&msgs[0].1), Some(expected_state));
+                assert_eq!(msgs[1].1, b"I");
+                close_extended_stmt(&mut conn_a, &stmt);
+            }
+
+            // Full invalid payload matrix on wire_copy_in_bin11_types.
+            let type_bad_cases: Vec<(&str, &str, Vec<u8>, Vec<u8>, &str)> = vec![
+                ("bool_0b", "b", vec![1], vec![], "08P01"),
+                ("bool_2b", "b", vec![1], vec![0, 1], "22P03"),
+                ("int2_1b", "i2", 7i16.to_be_bytes().to_vec(), vec![7], "08P01"),
+                (
+                    "int2_4b",
+                    "i2",
+                    7i16.to_be_bytes().to_vec(),
+                    7i32.to_be_bytes().to_vec(),
+                    "22P03",
+                ),
+                (
+                    "int8_4b",
+                    "i8",
+                    9i64.to_be_bytes().to_vec(),
+                    9i32.to_be_bytes().to_vec(),
+                    "08P01",
+                ),
+                ("int8_9b", "i8", 9i64.to_be_bytes().to_vec(), vec![0; 9], "22P03"),
+                (
+                    "float4_2b",
+                    "f4",
+                    1.5f32.to_bits().to_be_bytes().to_vec(),
+                    vec![0; 2],
+                    "08P01",
+                ),
+                (
+                    "float4_8b",
+                    "f4",
+                    1.5f32.to_bits().to_be_bytes().to_vec(),
+                    1.5f64.to_bits().to_be_bytes().to_vec(),
+                    "22P03",
+                ),
+                (
+                    "float8_4b",
+                    "f8",
+                    2.5f64.to_bits().to_be_bytes().to_vec(),
+                    2.5f32.to_bits().to_be_bytes().to_vec(),
+                    "08P01",
+                ),
+                (
+                    "float8_10b",
+                    "f8",
+                    2.5f64.to_bits().to_be_bytes().to_vec(),
+                    vec![0; 10],
+                    "22P03",
+                ),
+                (
+                    "numeric_trunc_hdr_6b",
+                    "num",
+                    encode_numeric_bin(0, 0, 0, &[1]),
+                    vec![0; 6],
+                    "08P01",
+                ),
+                (
+                    "numeric_trunc_digits",
+                    "num",
+                    encode_numeric_bin(0, 0, 0, &[1]),
+                    [
+                        &2u16.to_be_bytes()[..],
+                        &0i16.to_be_bytes()[..],
+                        &0u16.to_be_bytes()[..],
+                        &0u16.to_be_bytes()[..],
+                        &1u16.to_be_bytes()[..],
+                    ]
+                    .concat(),
+                    "08P01",
+                ),
+                (
+                    "numeric_bad_sign",
+                    "num",
+                    encode_numeric_bin(0, 0, 0, &[1]),
+                    encode_numeric_bin(0, 0x1234, 0, &[1]),
+                    "22P03",
+                ),
+                (
+                    "numeric_bad_dscale",
+                    "num",
+                    encode_numeric_bin(0, 0, 0, &[1]),
+                    encode_numeric_bin(0, 0x0000, 0x4000, &[1]),
+                    "22P03",
+                ),
+                (
+                    "numeric_bad_digit_10000",
+                    "num",
+                    encode_numeric_bin(0, 0, 0, &[1]),
+                    encode_numeric_bin(0, 0x0000, 0, &[10000]),
+                    "22P03",
+                ),
+                (
+                    "numeric_trailing_bytes",
+                    "num",
+                    encode_numeric_bin(0, 0, 0, &[1]),
+                    [encode_numeric_bin(0, 0, 0, &[1]).as_slice(), &[0u8, 1][..]].concat(),
+                    "22P03",
+                ),
+                ("text_bad_utf8", "txt", b"ok".to_vec(), vec![0xFF, 0xFE], "22021"),
+                ("text_embedded_nul", "txt", b"ok".to_vec(), b"a\0b".to_vec(), "22021"),
+                ("varchar_bad_utf8", "vc", b"ok".to_vec(), vec![0xC3, 0x28], "22021"),
+                ("varchar_embedded_nul", "vc", b"ok".to_vec(), b"x\0".to_vec(), "22021"),
+                ("bpchar_bad_utf8", "ch", b"ok".to_vec(), vec![0x80], "22021"),
+                ("bpchar_embedded_nul", "ch", b"ok".to_vec(), b"a\0".to_vec(), "22021"),
+                ("date_2b", "dt", 1i32.to_be_bytes().to_vec(), vec![0; 2], "08P01"),
+                ("date_8b", "dt", 1i32.to_be_bytes().to_vec(), vec![0; 8], "22P03"),
+                (
+                    "date_out_of_range",
+                    "dt",
+                    1i32.to_be_bytes().to_vec(),
+                    (-3_000_000i32).to_be_bytes().to_vec(),
+                    "22008",
+                ),
+                ("time_4b", "tm", 0i64.to_be_bytes().to_vec(), vec![0; 4], "08P01"),
+                ("time_9b", "tm", 0i64.to_be_bytes().to_vec(), vec![0; 9], "22P03"),
+                (
+                    "time_negative",
+                    "tm",
+                    0i64.to_be_bytes().to_vec(),
+                    (-1i64).to_be_bytes().to_vec(),
+                    "22008",
+                ),
+                ("ts_4b", "ts", 0i64.to_be_bytes().to_vec(), vec![0; 4], "08P01"),
+                ("ts_9b", "ts", 0i64.to_be_bytes().to_vec(), vec![0; 9], "22P03"),
+                ("tstz_4b", "tstz", 0i64.to_be_bytes().to_vec(), vec![0; 4], "08P01"),
+                ("tstz_9b", "tstz", 0i64.to_be_bytes().to_vec(), vec![0; 9], "22P03"),
+                (
+                    "interval_12b",
+                    "iv",
+                    encode_interval_bin(0, 0, 0),
+                    vec![0; 12],
+                    "08P01",
+                ),
+                (
+                    "interval_20b",
+                    "iv",
+                    encode_interval_bin(0, 0, 0),
+                    vec![0; 20],
+                    "22P03",
+                ),
+            ];
+            for (label, col, good_val, bad_val, expected_state) in type_bad_cases {
+                run_bad_type_case(
+                    &mut conn_a,
+                    "wire_copy_in_bin11_types",
+                    col,
+                    good_val,
+                    bad_val,
+                    expected_state,
+                    label,
+                );
+            }
+
+            // json & jsonb invalid payloads on wire_copy_in_bin11_json.
+            let json_bad_cases: Vec<(&str, &str, Vec<u8>, Vec<u8>, &str)> = vec![
+                ("json_bad_utf8", "j", b"{}".to_vec(), vec![0xFF, 0xFE], "22021"),
+                ("json_nul", "j", b"{}".to_vec(), b"{\"a\":1}\0".to_vec(), "22021"),
+                ("json_bad_syntax", "j", b"{}".to_vec(), b"{bad".to_vec(), "22P02"),
+                ("jsonb_0b", "jb", b"\x01{}".to_vec(), vec![], "08P01"),
+                ("jsonb_ver0", "jb", b"\x01{}".to_vec(), b"\x00{}".to_vec(), "XX000"),
+                ("jsonb_ver2", "jb", b"\x01{}".to_vec(), b"\x02{}".to_vec(), "XX000"),
+                (
+                    "jsonb_bad_utf8",
+                    "jb",
+                    b"\x01{}".to_vec(),
+                    vec![0x01, 0xFF, 0xFE],
+                    "22021",
+                ),
+                (
+                    "jsonb_nul",
+                    "jb",
+                    b"\x01{}".to_vec(),
+                    b"\x01{}\0".to_vec(),
+                    "22021",
+                ),
+                (
+                    "jsonb_bad_syntax",
+                    "jb",
+                    b"\x01{}".to_vec(),
+                    b"\x01{bad".to_vec(),
+                    "22P02",
+                ),
+            ];
+            for (label, col, good_val, bad_val, expected_state) in json_bad_cases {
+                run_bad_type_case(
+                    &mut conn_a,
+                    "wire_copy_in_bin11_json",
+                    col,
+                    good_val,
+                    bad_val,
+                    expected_state,
+                    label,
+                );
+            }
+
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql, "2d/all_bad_types");
+
+            // Confirm PG 18 boolrecv accepts single non-zero byte (0x02) as true.
+            let bool_stream = build_stream(
+                0,
+                b"",
+                &[
+                    vec![Some(1i32.to_be_bytes().to_vec()), Some(vec![0x02])],
+                    vec![Some(2i32.to_be_bytes().to_vec()), Some(vec![0x00])],
+                ],
+                true,
+            );
+            start_simple_copy(
+                &mut conn_a,
+                "COPY public.wire_copy_in_bin11_types (id, b) FROM STDIN WITH (FORMAT binary)",
+                2,
+            );
+            send(&mut conn_a, b'd', &bool_stream);
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())]
+            );
+            assert_eq!(
+                ordered_pg_rows(&pg10_ok(
+                    &mut conn_b,
+                    "SELECT id, b FROM public.wire_copy_in_bin11_types ORDER BY id",
+                    b'I',
+                )),
+                vec![
+                    text_row(&[Some("1"), Some("t")]),
+                    text_row(&[Some("2"), Some("f")]),
+                ]
+            );
+            reset_to_s0(&mut conn_a);
+        }
+
+        // ---------------------------------------------------------------------
+        // 2e. Extended pipelined recovery (prior INSERT + failing binary COPY +
+        //     tail d/c + pipelined trailing INSERT + Sync -> entire Sync unit
+        //     rolled back) AND explicit BEGIN -> E -> ROLLBACK recovery on both
+        //     Simple Q and Extended P/B/E/S.
+        // ---------------------------------------------------------------------
+        {
+            // Implicit Extended Sync unit pipeline.
+            parse(
+                &mut conn_a,
+                "s11_ins_pre",
+                "INSERT INTO public.wire_copy_in_bin11_probe VALUES (999, 'pre_copy', 9)",
+                &[],
+            );
+            bind(&mut conn_a, "p11_ins_pre", "s11_ins_pre", &[], &[], &[]);
+            execute(&mut conn_a, "p11_ins_pre");
+            parse(&mut conn_a, "s11_pipe_copy", probe_sql, &[]);
+            bind(&mut conn_a, "p11_pipe_copy", "s11_pipe_copy", &[], &[], &[1]);
+            execute(&mut conn_a, "p11_pipe_copy");
+            send(&mut conn_a, b'H', b"");
+
+            assert_eq!(read(&mut conn_a), (b'1', Vec::new()));
+            assert_eq!(read(&mut conn_a), (b'2', Vec::new()));
+            assert_eq!(read(&mut conn_a), (b'C', b"INSERT 0 1\0".to_vec()));
+            assert_eq!(read(&mut conn_a), (b'1', Vec::new()));
+            assert_eq!(read(&mut conn_a), (b'2', Vec::new()));
+            let (tag, body) = read(&mut conn_a);
+            assert_eq!(tag, b'G');
+            assert_eq!(body, encode_copy_in_response(3, true).unwrap());
+
+            // Pipeline: good row + bad count in d, extra tail d, c, trailing INSERT, Sync.
+            let mut bad_pipe = build_stream(0, b"", &[good_probe_row(997, "pipe_good", 7)], false);
+            bad_pipe.extend_from_slice(&(-2i16).to_be_bytes());
+            send(&mut conn_a, b'd', &bad_pipe);
+            send(&mut conn_a, b'd', b"discarded_tail");
+            send(&mut conn_a, b'c', b"");
+            parse(
+                &mut conn_a,
+                "s11_ins_post",
+                "INSERT INTO public.wire_copy_in_bin11_probe VALUES (998, 'post_copy', 8)",
+                &[],
+            );
+            bind(&mut conn_a, "p11_ins_post", "s11_ins_post", &[], &[], &[]);
+            execute(&mut conn_a, "p11_ins_post");
+            send(&mut conn_a, b'S', b"");
+
+            let msgs = read_until_ready(&mut conn_a);
+            assert_eq!(
+                msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/2e: extended pipeline must discard tail d/c/INSERT until Sync"
+            );
+            assert_eq!(error_state(&msgs[0].1), Some("22P04"));
+            assert_eq!(msgs[1].1, b"I");
+            close_extended_stmt(&mut conn_a, "s11_ins_pre");
+            close_extended_stmt(&mut conn_a, "s11_pipe_copy");
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql, "2e/ext_pipeline");
+
+            // Explicit BEGIN -> Simple Q binary COPY error (with pipelined tail d+c) -> E -> ROLLBACK.
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            pg10_ok(
+                &mut conn_a,
+                "INSERT INTO public.wire_copy_in_bin11_probe VALUES (401, 'txn_pre', 41)",
+                b'T',
+            );
+            start_simple_copy(&mut conn_a, probe_sql, 3);
+            let mut bad_txn = build_stream(0, b"", &[good_probe_row(402, "txn_copy", 42)], true);
+            bad_txn.push(0x99); // trailing byte after -1 trailer
+            send(&mut conn_a, b'd', &bad_txn);
+            send(&mut conn_a, b'd', b"extra_tail_after_error");
+            send(&mut conn_a, b'c', b"");
+            let msgs = read_until_ready(&mut conn_a);
+            assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), vec![b'E', b'Z']);
+            assert_eq!(error_state(&msgs[0].1), Some("22P04"));
+            assert_eq!(msgs[1].1, b"E");
+            let blocked = simple_query(&mut conn_a, "SELECT 1");
+            assert_eq!(error_state(&blocked[0].1), Some("25P02"));
+            assert_eq!(blocked[1].1, b"E");
+            pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+            assert_alive(&mut conn_a, b'I', &format!("{proto_label}/2e/simple_txn"));
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql, "2e/simple_txn");
+
+            // Explicit BEGIN -> Extended P/B/E/S binary COPY error -> E -> ROLLBACK.
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            start_extended_copy(&mut conn_a, "s11_tx", "p11_tx", probe_sql, 3);
+            send(&mut conn_a, b'd', &build_header(0x0001_0000, 0, &[]));
+            send(&mut conn_a, b'c', b"");
+            send(&mut conn_a, b'S', b"");
+            let msgs = read_until_ready(&mut conn_a);
+            assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), vec![b'E', b'Z']);
+            assert_eq!(error_state(&msgs[0].1), Some("22P04"));
+            assert_eq!(msgs[1].1, b"E");
+            pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+            close_extended_stmt(&mut conn_a, "s11_tx");
+            assert_alive(&mut conn_a, b'I', &format!("{proto_label}/2e/ext_txn"));
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql, "2e/ext_txn");
+        }
+
+        // ---------------------------------------------------------------------
+        // 2f. Protocol frame violations during active binary COPY vs fatal
+        //     outer wire framing errors (L < 4, L > MAX_MESSAGE, half-packet EOF).
+        // ---------------------------------------------------------------------
+        {
+            let staged_prefix =
+                build_stream(0, b"", &[good_probe_row(501, "frame_err_rollback", 51)], false);
+
+            // Recoverable inner protocol frame errors (after staging a good row).
+            for (label, tag, bad_body, expected_state) in [
+                ("copydone_non_empty", b'c', b"extra".as_slice(), "08P01"),
+                ("copyfail_missing_nul", b'f', b"no_nul".as_slice(), "08P01"),
+                ("copyfail_embedded_nul", b'f', b"a\0b\0".as_slice(), "08P01"),
+                ("copyfail_bad_utf8", b'f', &[0xFF, 0x00][..], "22021"),
+                ("unexpected_Q_in_copy", b'Q', b"SELECT 1\0".as_slice(), "08P01"),
+                (
+                    "unexpected_P_in_copy",
+                    b'P',
+                    b"\0SELECT 1\0\0\0".as_slice(),
+                    "08P01",
+                ),
+                (
+                    "unexpected_B_in_copy",
+                    b'B',
+                    b"\0\0\0\0\0\0\0\0".as_slice(),
+                    "08P01",
+                ),
+                ("non_empty_H_in_copy", b'H', b"x".as_slice(), "08P01"),
+                ("non_empty_S_in_copy", b'S', b"x".as_slice(), "08P01"),
+            ] {
+                // Simple Q
+                start_simple_copy(&mut conn_a, probe_sql, 3);
+                send(&mut conn_a, b'd', &staged_prefix);
+                send(&mut conn_a, tag, bad_body);
+                let msgs = read_until_ready(&mut conn_a);
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'E', b'Z'],
+                    "{proto_label}/2f/simple/{label}: must return recoverable E + Z"
+                );
+                assert_eq!(error_field(&msgs[0].1, b'S'), Some("ERROR"));
+                assert_eq!(error_state(&msgs[0].1), Some(expected_state));
+                assert_eq!(msgs[1].1, b"I");
+                assert_alive(&mut conn_a, b'I', &format!("{proto_label}/2f/simple/{label}"));
+
+                // Extended P/B/E/S
+                let stmt = format!("s11_fr_{label}");
+                let portal = format!("p11_fr_{label}");
+                start_extended_copy(&mut conn_a, &stmt, &portal, probe_sql, 3);
+                send(&mut conn_a, b'd', &staged_prefix);
+                send(&mut conn_a, tag, bad_body);
+                send(&mut conn_a, b'S', b"");
+                let msgs = read_until_ready(&mut conn_a);
+                assert_eq!(
+                    msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                    vec![b'E', b'Z'],
+                    "{proto_label}/2f/ext/{label}: must return recoverable E + Z on Sync"
+                );
+                assert_eq!(error_field(&msgs[0].1, b'S'), Some("ERROR"));
+                assert_eq!(error_state(&msgs[0].1), Some(expected_state));
+                assert_eq!(msgs[1].1, b"I");
+                close_extended_stmt(&mut conn_a, &stmt);
+            }
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql, "2f/recoverable_frames");
+
+            // Fatal outer wire length < 4 after staging a good row -> FATAL 08P01 + TCP close.
+            {
+                let mut bad_conn = connect_pg(version);
+                start_simple_copy(&mut bad_conn, probe_sql, 3);
+                send(&mut bad_conn, b'd', &staged_prefix);
+                let mut raw_header = [b'd', 0, 0, 0, 0];
+                raw_header[1..].copy_from_slice(&3u32.to_be_bytes());
+                bad_conn.write_all(&raw_header).unwrap();
+                let (tag, body) = read(&mut bad_conn);
+                assert_eq!(tag, b'E', "{proto_label}/2f/len_lt_4: must emit FATAL E");
+                assert_eq!(error_field(&body, b'S'), Some("FATAL"));
+                assert_eq!(error_state(&body), Some("08P01"));
+                assert_eq!(
+                    bad_conn.read(&mut eof).unwrap(),
+                    0,
+                    "{proto_label}/2f/len_lt_4: connection must close after FATAL"
+                );
+            }
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql, "2f/len_lt_4");
+
+            // Fatal outer wire length > MAX_MESSAGE after staging a good row -> FATAL 08P01 + TCP close.
+            {
+                let mut bad_conn = connect_pg(version);
+                start_extended_copy(&mut bad_conn, "s11_big", "p11_big", probe_sql, 3);
+                send(&mut bad_conn, b'd', &staged_prefix);
+                let mut raw_header = [b'd', 0, 0, 0, 0];
+                raw_header[1..].copy_from_slice(&2_000_000u32.to_be_bytes());
+                bad_conn.write_all(&raw_header).unwrap();
+                let (tag, body) = read(&mut bad_conn);
+                assert_eq!(tag, b'E', "{proto_label}/2f/len_over_max: must emit FATAL E");
+                assert_eq!(error_field(&body, b'S'), Some("FATAL"));
+                assert_eq!(error_state(&body), Some("08P01"));
+                assert_eq!(
+                    bad_conn.read(&mut eof).unwrap(),
+                    0,
+                    "{proto_label}/2f/len_over_max: connection must close after FATAL"
+                );
+            }
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql, "2f/len_over_max");
+
+            // Half-packet TCP EOF inside outer CopyData frame -> clean abort & close, S0 intact.
+            {
+                let mut bad_conn = connect_pg(version);
+                start_simple_copy(&mut bad_conn, probe_sql, 3);
+                send(&mut bad_conn, b'd', &staged_prefix);
+                let mut half_pkt = vec![b'd'];
+                half_pkt.extend_from_slice(&30u32.to_be_bytes());
+                half_pkt.extend_from_slice(&[1, 2, 3, 4, 5]); // only 5 of 26 body bytes
+                bad_conn.write_all(&half_pkt).unwrap();
+                bad_conn.shutdown(Shutdown::Write).unwrap();
+                assert_eq!(
+                    bad_conn.read(&mut eof).unwrap(),
+                    0,
+                    "{proto_label}/2f/half_pkt_eof: server must close cleanly on mid-frame EOF"
+                );
+            }
+            assert_s0_everywhere(&mut conn_a, &mut conn_b, &mut conn_mysql, "2f/half_pkt_eof");
+
+            // Fresh connection A2 works cleanly after all fatal/closed rounds.
+            let mut conn_a2 = connect_pg(version);
+            assert_alive(&mut conn_a2, b'I', &format!("{proto_label}/2f/a2_alive"));
+            let ok_a2 = build_stream(0, b"", &[good_probe_row(601, "a2_recovered", 61)], true);
+            start_simple_copy(&mut conn_a2, probe_sql, 3);
+            send(&mut conn_a2, b'd', &ok_a2);
+            send(&mut conn_a2, b'c', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a2),
+                vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())]
+            );
+            assert_eq!(
+                ordered_pg_rows(&pg10_ok(
+                    &mut conn_b,
+                    "SELECT id, v, n FROM public.wire_copy_in_bin11_probe ORDER BY id",
+                    b'I',
+                )),
+                vec![
+                    text_row(&[Some("90"), Some("base"), Some("7")]),
+                    text_row(&[Some("601"), Some("a2_recovered"), Some("61")]),
+                ]
+            );
+            reset_to_s0(&mut conn_a2);
+            assert_s0_everywhere(&mut conn_a2, &mut conn_b, &mut conn_mysql, "2f/a2_reset");
+
+            send(&mut conn_a2, b'X', b"");
+            assert_eq!(conn_a2.read(&mut eof).unwrap(), 0);
+        }
+
+        for sock in [&mut conn_a, &mut conn_b] {
+            send(sock, b'X', b"");
+            assert_eq!(sock.read(&mut eof).unwrap(), 0);
+        }
+    }
+
+    // =========================================================================
+    // 3. Drop own fixture tables outside transaction, close connections/server,
+    //    and confirm PG service resource counts return to (0, 0, 0).
+    // =========================================================================
+    let mut cleanup_a = connect_pg(196610);
+    for drop_sql in [
+        "DROP TABLE public.wire_copy_in_bin11_probe",
+        "DROP TABLE public.wire_copy_in_bin11_types",
+        "DROP TABLE public.wire_copy_in_bin11_json",
+    ] {
+        pg10_ok(&mut cleanup_a, drop_sql, b'I');
+    }
+    send(&mut cleanup_a, b'X', b"");
+    assert_eq!(cleanup_a.read(&mut eof).unwrap(), 0);
+    drop(conn_mysql);
+    server.0.close();
+    assert_eq!(pg_service.resource_counts(), (0, 0, 0));
+    assert!(TcpStream::connect(pg_addr).is_err());
+    assert!(TcpStream::connect(mysql_addr).is_err());
+}
+
+#[test]
+fn pg_copy_12() {
+    use crate::pg_client_integration_test::{mysql_handshake, mysql_query};
+    use crate::pg_copy::{
+        CopyTextDecoder, CopyTextEncoder, encode_copy_out_response, parse_copy_directive,
+        validate_simple_copy_open,
+    };
+    use std::collections::BTreeMap;
+
+    struct CopyOut12Driver;
+    impl crate::server::ServerDriver for CopyOut12Driver {
+        fn name(&self) -> &str {
+            "tidb"
+        }
+    }
+    struct CopyOut12Domain;
+    impl crate::server::Domain for CopyOut12Domain {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            1
+        }
+    }
+
+    fn multiset(items: Vec<Vec<u8>>) -> BTreeMap<Vec<u8>, usize> {
+        let mut counts = BTreeMap::new();
+        for item in items {
+            *counts.entry(item).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    // Dedicated COPY OUT protocol reader that explicitly validates H -> d* -> c -> C -> Z
+    // without reusing the plain simple_query helper.
+    fn run_copy_out_ok(
+        sock: &mut TcpStream,
+        sql: &str,
+        expected_cols: i16,
+        expected_txn_status: u8,
+        ctx: &str,
+    ) -> (Vec<Vec<u8>>, u64) {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+
+        // 1. CopyOutResponse ('H'): L = 7 + 2N -> body len = 3 + 2N, overall = 0, col codes = 0.
+        let (h_tag, h_body) = read(sock);
+        assert_eq!(
+            h_tag,
+            b'H',
+            "{ctx}: expected CopyOutResponse H for `{sql}`, got `{}` ({h_body:?})",
+            h_tag as char
+        );
+        let mut expected_h = vec![0u8];
+        expected_h.extend_from_slice(&expected_cols.to_be_bytes());
+        for _ in 0..expected_cols {
+            expected_h.extend_from_slice(&0i16.to_be_bytes());
+        }
+        assert_eq!(
+            h_body, expected_h,
+            "{ctx}: CopyOutResponse H payload mismatch (expected L={})",
+            7 + 2 * expected_cols
+        );
+
+        // 2. Zero or more CopyData ('d') frames until CopyDone ('c'). Never T or D!
+        let mut frames = Vec::new();
+        loop {
+            let (tag, body) = read(sock);
+            assert!(
+                tag != b'T' && tag != b'D',
+                "{ctx}: COPY OUT must never emit RowDescription T or DataRow D, got `{}`",
+                tag as char
+            );
+            match tag {
+                b'd' => {
+                    assert!(
+                        body.ends_with(b"\n"),
+                        "{ctx}: each text COPY OUT d frame must end with LF, got {body:?}"
+                    );
+                    frames.push(body);
+                }
+                b'c' => {
+                    assert!(
+                        body.is_empty(),
+                        "{ctx}: CopyDone c must have empty body (L=4), got {body:?}"
+                    );
+                    break;
+                }
+                other => {
+                    panic!(
+                        "{ctx}: unexpected tag `{}` ({other:#x}) during COPY OUT stream: {body:?}",
+                        other as char
+                    );
+                }
+            }
+        }
+
+        // 3. CommandComplete ('C'): "COPY <N>\0"
+        let (c_tag, c_body) = read(sock);
+        assert_eq!(
+            c_tag,
+            b'C',
+            "{ctx}: expected CommandComplete C after CopyDone, got `{}` ({c_body:?})",
+            c_tag as char
+        );
+        let expected_tag = format!("COPY {}\0", frames.len());
+        assert_eq!(
+            c_body,
+            expected_tag.as_bytes(),
+            "{ctx}: CommandComplete tag mismatch"
+        );
+
+        // 4. ReadyForQuery ('Z')
+        let (z_tag, z_body) = read(sock);
+        assert_eq!(z_tag, b'Z', "{ctx}: expected ReadyForQuery Z");
+        assert_eq!(
+            z_body,
+            vec![expected_txn_status],
+            "{ctx}: ReadyForQuery status mismatch"
+        );
+
+        let count = frames.len() as u64;
+        (frames, count)
+    }
+
+    fn assert_copy_out_rejected_pre_h(
+        sock: &mut TcpStream,
+        sql: &str,
+        expected_state: &str,
+        expected_txn_status: u8,
+        ctx: &str,
+    ) {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let mut msgs = Vec::new();
+        loop {
+            let msg = read(sock);
+            assert!(
+                !matches!(msg.0, b'H' | b'G' | b'W' | b'd' | b'c' | b'T' | b'D'),
+                "{ctx}: pre-H rejection for `{sql}` must never emit `{}`",
+                msg.0 as char
+            );
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(
+            msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{ctx}: expected [E, Z] for `{sql}`, got {:?}",
+            msgs.iter().map(|m| m.0 as char).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            error_state(&msgs[0].1),
+            Some(expected_state),
+            "{ctx}: SQLSTATE mismatch for `{sql}`, body={:?}",
+            String::from_utf8_lossy(&msgs[0].1)
+        );
+        assert_eq!(
+            msgs[1].1,
+            vec![expected_txn_status],
+            "{ctx}: ReadyForQuery status mismatch for `{sql}`"
+        );
+    }
+
+    // =========================================================================
+    // 1. Pure unit tests on CopyOutResponse H encoding, CopyTextEncoder,
+    //    round-trip with CopyTextDecoder, and Simple Query gating boundaries.
+    // =========================================================================
+    {
+        let h3 = encode_copy_out_response(3, false).unwrap();
+        assert_eq!(h3, vec![0, 0, 3, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(h3.len() + 4, 7 + 2 * 3);
+
+        let h1_bin = encode_copy_out_response(1, true).unwrap();
+        assert_eq!(h1_bin, vec![1, 0, 1, 0, 1]);
+        assert_eq!(h1_bin.len() + 4, 7 + 2);
+
+        let enc = CopyTextEncoder::new(b'\t', b"\\N".to_vec());
+        // NULL, empty string, literal \N, literal \., control escapes, backslash, multi-byte UTF-8.
+        let encoded = enc.encode_row(&[
+            None,
+            Some(Vec::new()),
+            Some(b"\\N".to_vec()),
+            Some(b"\\.".to_vec()),
+            Some(b"a\x08b\x0cc\nd\re\tf\x0bg\\h".to_vec()),
+            Some("中文é🚀".as_bytes().to_vec()),
+        ]);
+        let expected = [
+            b"\\N\t\t\\\\N\t\\\\.\ta\\bb\\fc\\nd\\re\\tf\\vg\\\\h\t".as_slice(),
+            "中文é🚀".as_bytes(),
+            b"\n".as_slice(),
+        ]
+        .concat();
+        assert_eq!(encoded, expected, "unit/text_escapes_byte_exact");
+
+        // Round-trip encoded row back through CopyTextDecoder.
+        let mut dec = CopyTextDecoder::new(
+            b'\t',
+            b"\\N".to_vec(),
+            vec![
+                "c1".into(),
+                "c2".into(),
+                "c3".into(),
+                "c4".into(),
+                "c5".into(),
+                "c6".into(),
+            ],
+        );
+        let decoded = dec.feed(&encoded).unwrap();
+        assert_eq!(
+            decoded,
+            vec![vec![
+                None,
+                Some(String::new()),
+                Some("\\N".into()),
+                Some("\\.".into()),
+                Some("a\x08b\x0cc\nd\re\tf\x0bg\\h".into()),
+                Some("中文é🚀".into()),
+            ]],
+            "unit/text_roundtrip"
+        );
+
+        // Custom delimiter escaping (|) still escapes \t as well as |.
+        let pipe_enc = CopyTextEncoder::new(b'|', b"NULL_MARK".to_vec());
+        assert_eq!(
+            pipe_enc.encode_row(&[None, Some(b"a|b\tc".to_vec())]),
+            b"NULL_MARK|a\\|b\\tc\n".to_vec(),
+            "unit/custom_delimiter"
+        );
+
+        // Validation gate: table and SELECT/VALUES query text/CSV TO STDOUT open;
+        // binary/text-header/DML-RETURNING remain gated.
+        let ok_dir = parse_copy_directive("COPY public.t (id, v) TO STDOUT")
+            .unwrap()
+            .unwrap();
+        assert!(validate_simple_copy_open(&ok_dir).is_ok());
+        let ok_csv_dir = parse_copy_directive("COPY public.t TO STDOUT WITH (FORMAT csv)")
+            .unwrap()
+            .unwrap();
+        assert!(validate_simple_copy_open(&ok_csv_dir).is_ok());
+        let ok_bin_dir = parse_copy_directive("COPY public.t TO STDOUT WITH (FORMAT binary)")
+            .unwrap()
+            .unwrap();
+        assert!(validate_simple_copy_open(&ok_bin_dir).is_ok());
+
+        for (label, sql) in [
+            (
+                "query_dml_returning",
+                "COPY (INSERT INTO public.t VALUES (1) RETURNING id) TO STDOUT",
+            ),
+            ("text_header", "COPY public.t TO STDOUT WITH (FORMAT text, HEADER true)"),
+            (
+                "csv_header_match_out",
+                "COPY public.t TO STDOUT WITH (FORMAT csv, HEADER match)",
+            ),
+        ] {
+            let err = match parse_copy_directive(sql) {
+                Err(err) => err,
+                Ok(Some(dir)) => validate_simple_copy_open(&dir)
+                    .expect_err(&format!("unit/gate/{label}: must remain rejected")),
+                Ok(None) => panic!("unit/gate/{label}: expected COPY directive"),
+            };
+            assert_eq!(err.state, "0A000", "unit/gate/{label}: {err:?}");
+        }
+    }
+
+    // =========================================================================
+    // 2. Live dual PG + MySQL server over shared ConcreteSessionDriver & storage.
+    // =========================================================================
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            postgres_port: Some(0),
+            status: crate::server::StatusConfig {
+                report_status: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(CopyOut12Driver),
+    );
+    server
+        .set_connection_runtime(driver, Arc::new(CanonicalConnectionDomain::new(domain)))
+        .unwrap();
+    server.run(Arc::new(CopyOut12Domain)).unwrap();
+
+    struct DualServerGuard(Arc<crate::server::Server>);
+    impl Drop for DualServerGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let server = DualServerGuard(server);
+    let pg_addr = server.0.postgres_listener_addr().unwrap();
+    let mysql_addr = server.0.listener_addr().unwrap();
+    let pg_service = server.0.postgres_service_for_test();
+
+    let connect_pg = |version: u32| -> TcpStream {
+        let mut sock = TcpStream::connect(pg_addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let startup = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0test\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0",
+        ]
+        .concat();
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        assert_eq!(read(&mut sock).0, b'R');
+        loop {
+            let (tag, body) = read(&mut sock);
+            if tag == b'Z' {
+                assert_eq!(body, b"I");
+                return sock;
+            }
+        }
+    };
+
+    let mut conn_mysql = TcpStream::connect(mysql_addr).unwrap();
+    conn_mysql
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    mysql_handshake(&mut conn_mysql);
+
+    // Setup fixture tables, schemas, view, sequence, and index once.
+    {
+        let mut setup = connect_pg(196610);
+        for sql in [
+            "CREATE TABLE public.wire_copy_out12_probe (id integer PRIMARY KEY, v text, n integer)",
+            "CREATE TABLE public.wire_copy_out12_mirror (id integer PRIMARY KEY, v text, n integer)",
+            "CREATE TABLE public.wire_copy_out12_empty (id integer PRIMARY KEY, v text)",
+            "CREATE TABLE public.wire_copy_out12_bulk (id integer PRIMARY KEY, label text)",
+            "CREATE TABLE public.wire_copy_out12_types ( \
+                id integer PRIMARY KEY, \
+                flag boolean, \
+                big bigint, \
+                num numeric(10, 2), \
+                raw bytea, \
+                d date, \
+                tm time, \
+                ts timestamp, \
+                tstz timestamp with time zone, \
+                iv interval, \
+                js json, \
+                jb jsonb \
+            )",
+            "CREATE VIEW public.wire_copy_out12_view AS SELECT id, v FROM public.wire_copy_out12_probe",
+            "CREATE SEQUENCE public.wire_copy_out12_seq",
+            "CREATE INDEX wire_copy_out12_idx ON public.wire_copy_out12_probe (n)",
+            "CREATE SCHEMA copy12_ns",
+            "CREATE TABLE copy12_ns.t_shadow (id integer PRIMARY KEY, src text)",
+            "CREATE TABLE public.t_shadow (id integer PRIMARY KEY, src text)",
+            "CREATE SCHEMA \"Copy12MixedNs\"",
+            "CREATE TABLE \"Copy12MixedNs\".\"MixedOut\" (\"MixedId\" integer PRIMARY KEY, \"MixedVal\" text)",
+        ] {
+            pg10_ok(&mut setup, sql, b'I');
+        }
+
+        // Populate wire_copy_out12_probe using COPY IN (so control chars like \b, \f, \v,
+        // \n, \r, \t, \\, literal \N, literal \., empty string, NULL, UTF-8, and "<nil>" are
+        // stored faithfully in the real engine storage).
+        let seed_copy = "COPY public.wire_copy_out12_probe (id, v, n) FROM STDIN";
+        send(&mut setup, b'Q', &[seed_copy.as_bytes(), b"\0"].concat());
+        assert_eq!(read(&mut setup).0, b'G');
+        let seed_rows = [
+            b"1\tplain\t10\n".as_slice(),
+            b"2\t\\N\t\\N\n".as_slice(),
+            b"3\t\t30\n".as_slice(),
+            b"4\t\\\\N\t40\n".as_slice(),
+            b"5\t\\\\.\t50\n".as_slice(),
+            b"6\ta\\bb\\fc\\nd\\re\\tf\\vg\\\\h\t60\n".as_slice(),
+            "7\t中文é🚀\t70\n".as_bytes(),
+            b"8\t<nil>\t80\n".as_slice(),
+        ]
+        .concat();
+        send(&mut setup, b'd', &seed_rows);
+        send(&mut setup, b'c', b"");
+        assert_eq!(read(&mut setup), (b'C', b"COPY 8\0".to_vec()));
+        assert_eq!(read(&mut setup), (b'Z', b"I".to_vec()));
+
+        // Populate wire_copy_out12_types via COPY FROM STDIN (bidirectional text round-trip).
+        let types_copy = "COPY public.wire_copy_out12_types FROM STDIN";
+        send(&mut setup, b'Q', &[types_copy.as_bytes(), b"\0"].concat());
+        assert_eq!(read(&mut setup).0, b'G');
+        let types_rows = [
+            b"1\tt\t9000000000001\t123.45\t\\\\xdead00beef\t2026-04-15\t12:34:56\t2026-04-15 12:34:56\t2026-04-15 12:34:56+00\t1 day 02:03:04\t{\"b\": 2, \"a\": 1}\t{\"b\": 2, \"a\": 1}\n".as_slice(),
+            b"2\tf\t-42\t-0.50\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\n".as_slice(),
+        ]
+        .concat();
+        send(&mut setup, b'd', &types_rows);
+        send(&mut setup, b'c', b"");
+        assert_eq!(read(&mut setup), (b'C', b"COPY 2\0".to_vec()));
+        assert_eq!(read(&mut setup), (b'Z', b"I".to_vec()));
+
+        // Populate 150 rows in wire_copy_out12_bulk (> 64 batch size) to verify multi-chunk KV scan.
+        let bulk_sql = "COPY public.wire_copy_out12_bulk (id, label) FROM STDIN";
+        send(&mut setup, b'Q', &[bulk_sql.as_bytes(), b"\0"].concat());
+        assert_eq!(read(&mut setup).0, b'G');
+        let mut bulk_payload = Vec::new();
+        for i in 1..=150 {
+            bulk_payload.extend_from_slice(format!("{i}\trow_{i}\n").as_bytes());
+        }
+        send(&mut setup, b'd', &bulk_payload);
+        send(&mut setup, b'c', b"");
+        assert_eq!(read(&mut setup), (b'C', b"COPY 150\0".to_vec()));
+        assert_eq!(read(&mut setup), (b'Z', b"I".to_vec()));
+
+        pg10_ok(&mut setup, "INSERT INTO copy12_ns.t_shadow VALUES (1, 'from_ns')", b'I');
+        pg10_ok(&mut setup, "INSERT INTO public.t_shadow VALUES (2, 'from_public')", b'I');
+        pg10_ok(
+            &mut setup,
+            "INSERT INTO \"Copy12MixedNs\".\"MixedOut\" VALUES (10, 'MixedA'), (20, NULL)",
+            b'I',
+        );
+
+        send(&mut setup, b'X', b"");
+        let mut eof = [0u8; 1];
+        assert_eq!(setup.read(&mut eof).unwrap(), 0);
+    }
+
+    let mut eof = [0u8; 1];
+
+    // Verify across both PG protocol 3.0 (196608) and 3.2 (196610).
+    for (proto_label, version) in [("proto_3_0", 196608u32), ("proto_3_2", 196610u32)] {
+        let mut conn_a = connect_pg(version);
+        let mut conn_b = connect_pg(version);
+
+        // 2a. Full table COPY TO STDOUT: exact H, 1-row-per-d, byte-exact NULL/empty/escapes/UTF-8,
+        //     no T/D, no `\.` trailer, multiset equality.
+        let expected_full: Vec<Vec<u8>> = vec![
+            b"1\tplain\t10\n".to_vec(),
+            b"2\t\\N\t\\N\n".to_vec(),
+            b"3\t\t30\n".to_vec(),
+            b"4\t\\\\N\t40\n".to_vec(),
+            b"5\t\\\\.\t50\n".to_vec(),
+            b"6\ta\\bb\\fc\\nd\\re\\tf\\vg\\\\h\t60\n".to_vec(),
+            "7\t中文é🚀\t70\n".as_bytes().to_vec(),
+            b"8\t<nil>\t80\n".to_vec(),
+        ];
+        for (tag, sql) in [
+            ("default_fmt", "COPY public.wire_copy_out12_probe TO STDOUT"),
+            (
+                "explicit_text",
+                "COPY public.wire_copy_out12_probe TO STDOUT WITH (FORMAT text)",
+            ),
+            (
+                "3part_name",
+                "COPY test.public.wire_copy_out12_probe TO STDOUT",
+            ),
+        ] {
+            let (frames, count) = run_copy_out_ok(
+                &mut conn_a,
+                sql,
+                3,
+                b'I',
+                &format!("{proto_label}/2a/{tag}"),
+            );
+            assert_eq!(count, 8, "{proto_label}/2a/{tag}: row count");
+            assert!(
+                !frames.iter().any(|f| f == b"\\.\n"),
+                "{proto_label}/2a/{tag}: must not emit script EOF marker \\."
+            );
+            assert_eq!(
+                multiset(frames.clone()),
+                multiset(expected_full.clone()),
+                "{proto_label}/2a/{tag}: multiset byte mismatch"
+            );
+
+            // Round-trip exported COPY OUT frames directly into mirror table via COPY FROM STDIN
+            // and verify exact equality from both PG observer B and MySQL!
+            if tag == "default_fmt" {
+                pg10_ok(&mut conn_a, "DELETE FROM public.wire_copy_out12_mirror", b'I');
+                let copy_in_sql = "COPY public.wire_copy_out12_mirror (id, v, n) FROM STDIN";
+                send(&mut conn_a, b'Q', &[copy_in_sql.as_bytes(), b"\0"].concat());
+                assert_eq!(read(&mut conn_a).0, b'G');
+                for frame in &frames {
+                    send(&mut conn_a, b'd', frame);
+                }
+                send(&mut conn_a, b'c', b"");
+                assert_eq!(read(&mut conn_a), (b'C', b"COPY 8\0".to_vec()));
+                assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+                let orig_pg = pg10_rows(&pg10_ok(
+                    &mut conn_b,
+                    "SELECT id, v, n FROM public.wire_copy_out12_probe ORDER BY id",
+                    b'I',
+                ));
+                let mirror_pg = pg10_rows(&pg10_ok(
+                    &mut conn_b,
+                    "SELECT id, v, n FROM public.wire_copy_out12_mirror ORDER BY id",
+                    b'I',
+                ));
+                assert_eq!(
+                    mirror_pg, orig_pg,
+                    "{proto_label}/2a/roundtrip_pg_select_eq"
+                );
+                let orig_mysql = mysql_query(
+                    &mut conn_mysql,
+                    "SELECT id, v, n FROM test.wire_copy_out12_probe ORDER BY id",
+                );
+                let mirror_mysql = mysql_query(
+                    &mut conn_mysql,
+                    "SELECT id, v, n FROM test.wire_copy_out12_mirror ORDER BY id",
+                );
+                assert_eq!(
+                    mirror_mysql, orig_mysql,
+                    "{proto_label}/2a/roundtrip_mysql_select_eq"
+                );
+            }
+        }
+
+        // 2b. Reordered & subset column lists: H column count and column order match exactly.
+        {
+            let (frames, count) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out12_probe (n, v) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/2b/reordered_2cols"),
+            );
+            assert_eq!(count, 8);
+            let expected_2cols: Vec<Vec<u8>> = vec![
+                b"10\tplain\n".to_vec(),
+                b"\\N\t\\N\n".to_vec(),
+                b"30\t\n".to_vec(),
+                b"40\t\\\\N\n".to_vec(),
+                b"50\t\\\\.\n".to_vec(),
+                b"60\ta\\bb\\fc\\nd\\re\\tf\\vg\\\\h\n".to_vec(),
+                "70\t中文é🚀\n".as_bytes().to_vec(),
+                b"80\t<nil>\n".to_vec(),
+            ];
+            assert_eq!(
+                multiset(frames),
+                multiset(expected_2cols),
+                "{proto_label}/2b/reordered_2cols_bytes"
+            );
+
+            let (frames1, count1) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out12_probe (v) TO STDOUT",
+                1,
+                b'I',
+                &format!("{proto_label}/2b/single_col"),
+            );
+            assert_eq!(count1, 8);
+            let expected_1col: Vec<Vec<u8>> = vec![
+                b"plain\n".to_vec(),
+                b"\\N\n".to_vec(),
+                b"\n".to_vec(),
+                b"\\\\N\n".to_vec(),
+                b"\\\\.\n".to_vec(),
+                b"a\\bb\\fc\\nd\\re\\tf\\vg\\\\h\n".to_vec(),
+                "中文é🚀\n".as_bytes().to_vec(),
+                b"<nil>\n".to_vec(),
+            ];
+            assert_eq!(
+                multiset(frames1),
+                multiset(expected_1col),
+                "{proto_label}/2b/single_col_bytes"
+            );
+        }
+
+        // 2c. Empty table -> H, zero d frames, c, COPY 0, Z(I).
+        {
+            let (frames, count) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out12_empty TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/2c/empty_table"),
+            );
+            assert_eq!(count, 0);
+            assert!(frames.is_empty(), "{proto_label}/2c/empty_no_d_frames");
+        }
+
+        // 2d. Multi-type real table read (bool, bigint, numeric, bytea, temporal, json, jsonb).
+        {
+            let (frames, count) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out12_types TO STDOUT",
+                12,
+                b'I',
+                &format!("{proto_label}/2d/multi_types"),
+            );
+            assert_eq!(count, 2);
+            let expected_types = vec![
+                b"1\tt\t9000000000001\t123.45\t\\\\xdead00beef\t2026-04-15\t12:34:56\t2026-04-15 12:34:56\t2026-04-15 12:34:56+00\t1 day 02:03:04\t{\"b\": 2, \"a\": 1}\t{\"a\": 1, \"b\": 2}\n".to_vec(),
+                b"2\tf\t-42\t-0.50\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\n".to_vec(),
+            ];
+            assert_eq!(
+                multiset(frames),
+                multiset(expected_types),
+                "{proto_label}/2d/multi_types_bytes"
+            );
+        }
+
+        // 2e. Multi-chunk streaming (> 64 rows per chunk: 150 rows, zero dropped/duplicated).
+        {
+            let (frames, count) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out12_bulk TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/2e/bulk_150"),
+            );
+            assert_eq!(count, 150);
+            let expected_bulk: Vec<Vec<u8>> = (1..=150)
+                .map(|i| format!("{i}\trow_{i}\n").into_bytes())
+                .collect();
+            assert_eq!(
+                multiset(frames),
+                multiset(expected_bulk),
+                "{proto_label}/2e/bulk_150_multiset"
+            );
+        }
+
+        // 2f. search_path precedence & quoted/case-sensitive schema/table/column resolution.
+        {
+            pg10_ok(&mut conn_a, "SET search_path TO copy12_ns, public", b'I');
+            let (ns_frames, _) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY t_shadow TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/2f/search_path_ns_first"),
+            );
+            assert_eq!(ns_frames, vec![b"1\tfrom_ns\n".to_vec()]);
+
+            pg10_ok(&mut conn_a, "SET search_path TO public, copy12_ns", b'I');
+            let (pub_frames, _) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY t_shadow TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/2f/search_path_pub_first"),
+            );
+            assert_eq!(pub_frames, vec![b"2\tfrom_public\n".to_vec()]);
+
+            let (mixed_frames, count) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY \"Copy12MixedNs\".\"MixedOut\" (\"MixedVal\", \"MixedId\") TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/2f/quoted_case_ok"),
+            );
+            assert_eq!(count, 2);
+            assert_eq!(
+                multiset(mixed_frames),
+                multiset(vec![
+                    b"MixedA\t10\n".to_vec(),
+                    b"\\N\t20\n".to_vec(),
+                ]),
+                "{proto_label}/2f/quoted_case_bytes"
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut conn_a,
+                "COPY \"Copy12MixedNs\".\"MixedOut\" (mixedid) TO STDOUT",
+                "42703",
+                b'I',
+                &format!("{proto_label}/2f/unquoted_col_case_mismatch"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut conn_a,
+                "COPY copy12mixedns.mixedout TO STDOUT",
+                "42P01",
+                b'I',
+                &format!("{proto_label}/2f/unquoted_rel_case_mismatch"),
+            );
+        }
+
+        // 2g. Transaction read-your-writes & observer isolation (T / ROLLBACK / COMMIT).
+        {
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            pg10_ok(
+                &mut conn_a,
+                "INSERT INTO public.wire_copy_out12_empty VALUES (101, 'in_txn')",
+                b'T',
+            );
+            // A sees uncommitted row and stays in T.
+            let (a_txn_frames, a_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out12_empty TO STDOUT",
+                2,
+                b'T',
+                &format!("{proto_label}/2g/a_sees_uncommitted"),
+            );
+            assert_eq!(a_cnt, 1);
+            assert_eq!(a_txn_frames, vec![b"101\tin_txn\n".to_vec()]);
+
+            // Independent observer B still sees 0 committed rows.
+            let (b_frames, b_cnt) = run_copy_out_ok(
+                &mut conn_b,
+                "COPY public.wire_copy_out12_empty TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/2g/b_sees_baseline"),
+            );
+            assert_eq!(b_cnt, 0);
+            assert!(b_frames.is_empty());
+
+            pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+            let (a_after_rb, rb_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out12_empty TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/2g/a_after_rollback"),
+            );
+            assert_eq!(rb_cnt, 0);
+            assert!(a_after_rb.is_empty());
+        }
+
+        // 2h. Pre-H rejection boundaries & aborted-transaction (E / 25P02) recovery.
+        {
+            for (name, sql, state) in [
+                ("missing_table", "COPY public.no_such_copy12_tbl TO STDOUT", "42P01"),
+                ("missing_schema", "COPY no_such_copy12_ns.t TO STDOUT", "3F000"),
+                (
+                    "missing_col",
+                    "COPY public.wire_copy_out12_probe (id, no_such_col) TO STDOUT",
+                    "42703",
+                ),
+                (
+                    "dup_col",
+                    "COPY public.wire_copy_out12_probe (id, id) TO STDOUT",
+                    "42701",
+                ),
+                (
+                    "cross_db",
+                    "COPY other_db.public.wire_copy_out12_probe TO STDOUT",
+                    "0A000",
+                ),
+                ("view_target", "COPY public.wire_copy_out12_view TO STDOUT", "42809"),
+                ("seq_target", "COPY public.wire_copy_out12_seq TO STDOUT", "42809"),
+                ("idx_target", "COPY public.wire_copy_out12_idx TO STDOUT", "42809"),
+                (
+                    "text_header_unopened",
+                    "COPY public.wire_copy_out12_probe TO STDOUT WITH (FORMAT text, HEADER true)",
+                    "0A000",
+                ),
+                (
+                    "csv_header_match_out",
+                    "COPY public.wire_copy_out12_probe TO STDOUT WITH (FORMAT csv, HEADER match)",
+                    "0A000",
+                ),
+            ] {
+                assert_copy_out_rejected_pre_h(
+                    &mut conn_a,
+                    sql,
+                    state,
+                    b'I',
+                    &format!("{proto_label}/2h/{name}"),
+                );
+            }
+
+            // Extended Query text/CSV/binary COPY TO STDOUT are opened in Tasks 15/18/19;
+            // un-opened Extended Query COPY OUT options (text HEADER true) remain gated with 0A000.
+            parse(
+                &mut conn_a,
+                "",
+                "COPY public.wire_copy_out12_probe TO STDOUT",
+                &[],
+            );
+            sync(&mut conn_a);
+            let mut ext_ok_msgs = Vec::new();
+            loop {
+                let msg = read(&mut conn_a);
+                assert!(
+                    msg.0 != b'H',
+                    "{proto_label}/2h/ext_parse_only: Parse must not emit H"
+                );
+                let done = msg.0 == b'Z';
+                ext_ok_msgs.push(msg);
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(
+                ext_ok_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'1', b'Z']
+            );
+            assert_eq!(ext_ok_msgs[1].1, b"I");
+
+            parse(
+                &mut conn_a,
+                "",
+                "COPY public.wire_copy_out12_probe TO STDOUT WITH (FORMAT text, HEADER true)",
+                &[],
+            );
+            sync(&mut conn_a);
+            let mut ext_msgs = Vec::new();
+            loop {
+                let msg = read(&mut conn_a);
+                assert!(msg.0 != b'H', "{proto_label}/2h/ext_gated: must not emit H");
+                let done = msg.0 == b'Z';
+                ext_msgs.push(msg);
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(
+                ext_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z']
+            );
+            assert_eq!(error_state(&ext_msgs[0].1), Some("0A000"));
+            assert_eq!(ext_msgs[1].1, b"I");
+
+            // Transaction abort state T -> E -> 25P02 pre-H -> ROLLBACK -> I.
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            assert_copy_out_rejected_pre_h(
+                &mut conn_a,
+                "COPY public.no_such_copy12_tbl TO STDOUT",
+                "42P01",
+                b'E',
+                &format!("{proto_label}/2h/txn_err_enters_e"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut conn_a,
+                "COPY public.wire_copy_out12_probe TO STDOUT",
+                "25P02",
+                b'E',
+                &format!("{proto_label}/2h/aborted_txn_25p02"),
+            );
+            pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+            // Connection remains healthy after recovery.
+            let (_, cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out12_empty TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/2h/healthy_after_rollback"),
+            );
+            assert_eq!(cnt, 0);
+        }
+
+        for sock in [&mut conn_a, &mut conn_b] {
+            send(sock, b'X', b"");
+            assert_eq!(sock.read(&mut eof).unwrap(), 0);
+        }
+    }
+
+    // Cleanup dual-server fixtures and verify PG service resource counts return to (0, 0, 0).
+    {
+        let mut cleanup = connect_pg(196610);
+        for drop_sql in [
+            "DROP VIEW public.wire_copy_out12_view",
+            "DROP SEQUENCE public.wire_copy_out12_seq",
+            "DROP TABLE public.wire_copy_out12_probe",
+            "DROP TABLE public.wire_copy_out12_mirror",
+            "DROP TABLE public.wire_copy_out12_empty",
+            "DROP TABLE public.wire_copy_out12_bulk",
+            "DROP TABLE public.wire_copy_out12_types",
+            "DROP TABLE copy12_ns.t_shadow",
+            "DROP TABLE public.t_shadow",
+            "DROP TABLE \"Copy12MixedNs\".\"MixedOut\"",
+            "DROP SCHEMA copy12_ns",
+            "DROP SCHEMA \"Copy12MixedNs\"",
+        ] {
+            pg10_ok(&mut cleanup, drop_sql, b'I');
+        }
+        send(&mut cleanup, b'X', b"");
+        assert_eq!(cleanup.read(&mut eof).unwrap(), 0);
+    }
+    drop(conn_mysql);
+    server.0.close();
+    assert_eq!(pg_service.resource_counts(), (0, 0, 0));
+    assert!(TcpStream::connect(pg_addr).is_err());
+    assert!(TcpStream::connect(mysql_addr).is_err());
+
+    // =========================================================================
+    // 3. Real non-root SELECT ACL enforcement pre-H (table & column SELECT).
+    // =========================================================================
+    {
+        let (acl_domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+        native.execute("CREATE DATABASE pg_copy_12_acl_db").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service = PgService::start(
+            listener,
+            Arc::new(ConcreteSessionDriver::new_for_test(
+                acl_domain.clone(),
+                BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+            )),
+            Arc::new(CanonicalConnectionDomain::new(acl_domain.clone())),
+            false,
+        )
+        .unwrap();
+
+        struct AclGuard<'a> {
+            service: &'a PgService,
+            native: &'a astersql_session::runtime::ConcreteSession,
+        }
+        impl Drop for AclGuard<'_> {
+            fn drop(&mut self) {
+                self.service.close();
+                let _ = self
+                    .native
+                    .execute("DROP DATABASE IF EXISTS pg_copy_12_acl_db");
+                for role in ["copy12_owner", "copy12_reader"] {
+                    let _ = self
+                        .native
+                        .execute(&format!("DROP USER IF EXISTS '{role}'@'%'"));
+                }
+            }
+        }
+        let acl_guard = AclGuard {
+            service: &service,
+            native: &native,
+        };
+
+        let connect_as = |user: &str| -> TcpStream {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut body = 196610u32.to_be_bytes().to_vec();
+            body.extend_from_slice(
+                format!("user\0{user}\0database\0pg_copy_12_acl_db\0\0").as_bytes(),
+            );
+            s.write_all(&((body.len() + 4) as u32).to_be_bytes())
+                .unwrap();
+            s.write_all(&body).unwrap();
+            loop {
+                let (tag, body) = read(&mut s);
+                assert!(tag != b'E', "startup for `{user}` failed: {body:?}");
+                if tag == b'Z' {
+                    assert_eq!(body, b"I");
+                    return s;
+                }
+            }
+        };
+
+        let mut admin = connect_as("root");
+        for sql in [
+            "CREATE ROLE copy12_owner LOGIN",
+            "CREATE ROLE copy12_reader LOGIN",
+            "CREATE SCHEMA copy12_acl AUTHORIZATION copy12_owner",
+        ] {
+            pg10_ok(&mut admin, sql, b'I');
+        }
+
+        let mut owner = connect_as("copy12_owner");
+        pg10_ok(
+            &mut owner,
+            "REVOKE USAGE ON SCHEMA copy12_acl FROM PUBLIC",
+            b'I',
+        );
+        pg10_ok(
+            &mut owner,
+            "CREATE TABLE copy12_acl.secret_tbl (id integer PRIMARY KEY, pub_v text, priv_v text)",
+            b'I',
+        );
+        pg10_ok(
+            &mut owner,
+            "INSERT INTO copy12_acl.secret_tbl VALUES (1, 'open', 'classified')",
+            b'I',
+        );
+
+        let mut reader = connect_as("copy12_reader");
+        // Without schema USAGE -> 42501 pre-H.
+        assert_copy_out_rejected_pre_h(
+            &mut reader,
+            "COPY copy12_acl.secret_tbl TO STDOUT",
+            "42501",
+            b'I',
+            "acl/no_schema_usage",
+        );
+
+        // Grant schema USAGE only -> table SELECT denied with 42501 pre-H.
+        pg10_ok(
+            &mut owner,
+            "GRANT USAGE ON SCHEMA copy12_acl TO copy12_reader",
+            b'I',
+        );
+        assert_copy_out_rejected_pre_h(
+            &mut reader,
+            "COPY copy12_acl.secret_tbl TO STDOUT",
+            "42501",
+            b'I',
+            "acl/no_table_select",
+        );
+
+        // Grant column-level SELECT on (id, pub_v) only:
+        // allowed on (id, pub_v), denied on (id, priv_v) and full table!
+        pg10_ok(
+            &mut owner,
+            "GRANT SELECT (id, pub_v) ON copy12_acl.secret_tbl TO copy12_reader",
+            b'I',
+        );
+        let (col_frames, col_cnt) = run_copy_out_ok(
+            &mut reader,
+            "COPY copy12_acl.secret_tbl (id, pub_v) TO STDOUT",
+            2,
+            b'I',
+            "acl/col_select_ok",
+        );
+        assert_eq!(col_cnt, 1);
+        assert_eq!(col_frames, vec![b"1\topen\n".to_vec()]);
+        assert_copy_out_rejected_pre_h(
+            &mut reader,
+            "COPY copy12_acl.secret_tbl (id, priv_v) TO STDOUT",
+            "42501",
+            b'I',
+            "acl/col_select_denied_priv_v",
+        );
+        assert_copy_out_rejected_pre_h(
+            &mut reader,
+            "COPY copy12_acl.secret_tbl TO STDOUT",
+            "42501",
+            b'I',
+            "acl/col_select_denied_all",
+        );
+
+        // Grant full table SELECT -> succeeds on full table!
+        pg10_ok(
+            &mut owner,
+            "GRANT SELECT ON copy12_acl.secret_tbl TO copy12_reader",
+            b'I',
+        );
+        let (all_frames, all_cnt) = run_copy_out_ok(
+            &mut reader,
+            "COPY copy12_acl.secret_tbl TO STDOUT",
+            3,
+            b'I',
+            "acl/table_select_ok",
+        );
+        assert_eq!(all_cnt, 1);
+        assert_eq!(all_frames, vec![b"1\topen\tclassified\n".to_vec()]);
+
+        for sock in [&mut reader, &mut owner, &mut admin] {
+            send(sock, b'X', b"");
+            assert_eq!(sock.read(&mut eof).unwrap(), 0);
+        }
+        drop(acl_guard);
+        assert_eq!(service.resource_counts(), (0, 0, 0));
+    }
+}
+
+#[test]
+fn pg_copy_13() {
+    use crate::conn::{CancellationToken, SessionDriver};
+    use crate::pg_client_integration_test::{mysql_handshake, mysql_query};
+    use crate::pg_copy::{
+        CopyDirective, CopyOutQueryError, CopySource, parse_copy_directive, prepare_copy_out_query,
+        validate_simple_copy_open,
+    };
+    use crate::pg_result::copy_out_column_oids;
+    use crate::pg_session::PgSession;
+    use std::collections::BTreeMap;
+
+    struct CopyOut13Driver;
+    impl crate::server::ServerDriver for CopyOut13Driver {
+        fn name(&self) -> &str {
+            "tidb"
+        }
+    }
+    struct CopyOut13Domain;
+    impl crate::server::Domain for CopyOut13Domain {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            1
+        }
+    }
+
+    fn multiset(items: Vec<Vec<u8>>) -> BTreeMap<Vec<u8>, usize> {
+        let mut counts = BTreeMap::new();
+        for item in items {
+            *counts.entry(item).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    fn run_copy_out_ok(
+        sock: &mut TcpStream,
+        sql: &str,
+        expected_cols: i16,
+        expected_txn_status: u8,
+        ctx: &str,
+    ) -> (Vec<Vec<u8>>, u64) {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+
+        // 1. CopyOutResponse ('H'): L = 7 + 2N -> body len = 3 + 2N, overall = 0, col codes = 0.
+        let (h_tag, h_body) = read(sock);
+        assert_eq!(
+            h_tag,
+            b'H',
+            "{ctx}: expected CopyOutResponse H for `{sql}`, got `{}` ({h_body:?})",
+            h_tag as char
+        );
+        let mut expected_h = vec![0u8];
+        expected_h.extend_from_slice(&expected_cols.to_be_bytes());
+        for _ in 0..expected_cols {
+            expected_h.extend_from_slice(&0i16.to_be_bytes());
+        }
+        assert_eq!(
+            h_body, expected_h,
+            "{ctx}: CopyOutResponse H payload mismatch (expected L={})",
+            7 + 2 * expected_cols
+        );
+
+        // 2. Zero or more CopyData ('d') frames until CopyDone ('c'). Never T or D!
+        let mut frames = Vec::new();
+        loop {
+            let (tag, body) = read(sock);
+            assert!(
+                tag != b'T' && tag != b'D',
+                "{ctx}: COPY OUT must never emit RowDescription T or DataRow D, got `{}`",
+                tag as char
+            );
+            match tag {
+                b'd' => {
+                    assert!(
+                        body.ends_with(b"\n"),
+                        "{ctx}: each text COPY OUT d frame must end with LF, got {body:?}"
+                    );
+                    frames.push(body);
+                }
+                b'c' => {
+                    assert!(
+                        body.is_empty(),
+                        "{ctx}: CopyDone c must have empty body (L=4), got {body:?}"
+                    );
+                    break;
+                }
+                other => {
+                    panic!(
+                        "{ctx}: unexpected tag `{}` ({other:#x}) during COPY OUT stream: {body:?}",
+                        other as char
+                    );
+                }
+            }
+        }
+
+        // 3. CommandComplete ('C'): "COPY <N>\0"
+        let (c_tag, c_body) = read(sock);
+        assert_eq!(
+            c_tag,
+            b'C',
+            "{ctx}: expected CommandComplete C after CopyDone, got `{}` ({c_body:?})",
+            c_tag as char
+        );
+        let expected_tag = format!("COPY {}\0", frames.len());
+        assert_eq!(
+            c_body,
+            expected_tag.as_bytes(),
+            "{ctx}: CommandComplete tag mismatch"
+        );
+
+        // 4. ReadyForQuery ('Z')
+        let (z_tag, z_body) = read(sock);
+        assert_eq!(z_tag, b'Z', "{ctx}: expected ReadyForQuery Z");
+        assert_eq!(
+            z_body,
+            vec![expected_txn_status],
+            "{ctx}: ReadyForQuery status mismatch"
+        );
+
+        let count = frames.len() as u64;
+        (frames, count)
+    }
+
+    fn assert_copy_out_rejected_pre_h(
+        sock: &mut TcpStream,
+        sql: &str,
+        expected_state: &str,
+        expected_txn_status: u8,
+        ctx: &str,
+    ) {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let mut msgs = Vec::new();
+        loop {
+            let msg = read(sock);
+            assert!(
+                !matches!(msg.0, b'H' | b'G' | b'W' | b'd' | b'c' | b'T' | b'D'),
+                "{ctx}: pre-H rejection for `{sql}` must never emit `{}`",
+                msg.0 as char
+            );
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(
+            msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{ctx}: expected [E, Z] for `{sql}`, got {:?}",
+            msgs.iter().map(|m| m.0 as char).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            error_state(&msgs[0].1),
+            Some(expected_state),
+            "{ctx}: SQLSTATE mismatch for `{sql}`, body={:?}",
+            String::from_utf8_lossy(&msgs[0].1)
+        );
+        assert_eq!(
+            msgs[1].1,
+            vec![expected_txn_status],
+            "{ctx}: ReadyForQuery status mismatch for `{sql}`"
+        );
+    }
+
+    // =========================================================================
+    // 1. Unit parser & gate checks for COPY (SELECT/VALUES/CTE/UNION) TO STDOUT
+    //    and pre-execution rejection of DML, side-effect functions, parameters,
+    //    SELECT INTO, FOR UPDATE, TABLE shorthand, and un-opened formats/targets.
+    // =========================================================================
+    {
+        for (label, sql) in [
+            (
+                "select_where_order",
+                "COPY (SELECT id, v FROM public.wire_copy_out13_probe WHERE id > 1 ORDER BY id) TO STDOUT",
+            ),
+            (
+                "select_text_explicit",
+                "COPY (SELECT id FROM public.wire_copy_out13_probe) TO STDOUT WITH (FORMAT text)",
+            ),
+            ("values_query", "COPY (VALUES (1, 'a'), (2, NULL)) TO STDOUT"),
+            (
+                "cte_select",
+                "COPY (WITH cte AS (SELECT 1 AS a) SELECT a FROM cte) TO STDOUT",
+            ),
+            (
+                "union_all",
+                "COPY (SELECT 1 UNION ALL SELECT 2) TO STDOUT",
+            ),
+        ] {
+            let dir = parse_copy_directive(sql)
+                .unwrap_or_else(|e| panic!("unit/open/{label}: parse failed: {e:?}"))
+                .unwrap_or_else(|| panic!("unit/open/{label}: expected Some"));
+            assert!(
+                validate_simple_copy_open(&dir).is_ok(),
+                "unit/open/{label}: expected open gate"
+            );
+        }
+
+        for (label, sql, expected_state) in [
+            ("trailing_semi", "COPY (SELECT 1;) TO STDOUT", "42601"),
+            ("multi_stmt_inner", "COPY (SELECT 1; SELECT 2) TO STDOUT", "42601"),
+            ("param_select", "COPY (SELECT $1) TO STDOUT", "42P02"),
+            ("param_values", "COPY (VALUES ($1)) TO STDOUT", "42P02"),
+            ("col_list_on_query", "COPY (SELECT id FROM public.t) (id) TO STDOUT", "42601"),
+            ("query_from_stdin", "COPY (SELECT 1) FROM STDIN", "42601"),
+            ("table_shorthand", "COPY (TABLE public.t) TO STDOUT", "0A000"),
+            ("select_into", "COPY (SELECT id INTO public.t2 FROM public.t) TO STDOUT", "0A000"),
+            ("for_update", "COPY (SELECT id FROM public.t FOR UPDATE) TO STDOUT", "0A000"),
+            (
+                "union_for_share",
+                "COPY (SELECT id FROM public.t UNION ALL SELECT id FROM public.t FOR SHARE) TO STDOUT",
+                "0A000",
+            ),
+            (
+                "side_effect_nextval_regclass",
+                "COPY (SELECT nextval('public.s'::regclass)) TO STDOUT",
+                "0A000",
+            ),
+            (
+                "side_effect_setval_regclass",
+                "COPY (SELECT setval('public.s'::regclass, 10)) TO STDOUT",
+                "0A000",
+            ),
+            (
+                "side_effect_nextval_from",
+                "COPY (SELECT nextval('public.s') FROM public.t) TO STDOUT",
+                "0A000",
+            ),
+            (
+                "side_effect_set_config",
+                "COPY (SELECT set_config('search_path', 'public', false)) TO STDOUT",
+                "0A000",
+            ),
+            (
+                "side_effect_advisory_lock",
+                "COPY (SELECT pg_advisory_lock(1)) TO STDOUT",
+                "0A000",
+            ),
+            ("show_in_query", "COPY (SHOW TimeZone) TO STDOUT", "42601"),
+            (
+                "dml_no_returning",
+                "COPY (INSERT INTO public.t VALUES (1)) TO STDOUT",
+                "0A000",
+            ),
+            (
+                "dml_insert_returning",
+                "COPY (INSERT INTO public.t VALUES (1) RETURNING id) TO STDOUT",
+                "0A000",
+            ),
+            (
+                "dml_update_returning",
+                "COPY (UPDATE public.t SET v = 'x' RETURNING id) TO STDOUT",
+                "0A000",
+            ),
+            (
+                "dml_delete_returning",
+                "COPY (DELETE FROM public.t RETURNING id) TO STDOUT",
+                "0A000",
+            ),
+            (
+                "dml_modifying_cte",
+                "COPY (WITH moved AS (DELETE FROM public.t WHERE id = 1 RETURNING id) SELECT id FROM moved) TO STDOUT",
+                "0A000",
+            ),
+            (
+                "query_text_header_unopened",
+                "COPY (SELECT 1) TO STDOUT WITH (FORMAT text, HEADER true)",
+                "0A000",
+            ),
+            (
+                "query_to_file",
+                "COPY (SELECT 1) TO '/nonexistent/copy13.txt'",
+                "0A000",
+            ),
+            (
+                "query_to_program",
+                "COPY (SELECT 1) TO PROGRAM 'cat'",
+                "0A000",
+            ),
+        ] {
+            let err = match parse_copy_directive(sql) {
+                Err(err) => err,
+                Ok(Some(dir)) => validate_simple_copy_open(&dir)
+                    .expect_err(&format!("unit/reject/{label}: must reject `{sql}`")),
+                Ok(None) => panic!("unit/reject/{label}: expected COPY directive for `{sql}`"),
+            };
+            assert_eq!(
+                err.state, expected_state,
+                "unit/reject/{label}: SQLSTATE mismatch for `{sql}` (msg={})",
+                err.message
+            );
+        }
+    }
+
+    // =========================================================================
+    // 2. Live dual PG + MySQL server over shared ConcreteSessionDriver & storage.
+    // =========================================================================
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            postgres_port: Some(0),
+            status: crate::server::StatusConfig {
+                report_status: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(CopyOut13Driver),
+    );
+    server
+        .set_connection_runtime(
+            driver.clone(),
+            Arc::new(CanonicalConnectionDomain::new(domain)),
+        )
+        .unwrap();
+    server.run(Arc::new(CopyOut13Domain)).unwrap();
+
+    struct DualServerGuard(Arc<crate::server::Server>);
+    impl Drop for DualServerGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let server = DualServerGuard(server);
+    let pg_addr = server.0.postgres_listener_addr().unwrap();
+    let mysql_addr = server.0.listener_addr().unwrap();
+    let pg_service = server.0.postgres_service_for_test();
+
+    let connect_pg = |version: u32| -> TcpStream {
+        let mut sock = TcpStream::connect(pg_addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let startup = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0test\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0",
+        ]
+        .concat();
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        assert_eq!(read(&mut sock).0, b'R');
+        loop {
+            let (tag, body) = read(&mut sock);
+            if tag == b'Z' {
+                assert_eq!(body, b"I");
+                return sock;
+            }
+        }
+    };
+
+    let mut conn_mysql = TcpStream::connect(mysql_addr).unwrap();
+    conn_mysql
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    mysql_handshake(&mut conn_mysql);
+
+    // Setup fixture tables, view, sequence, index, and schemas.
+    {
+        let mut setup = connect_pg(196610);
+        for sql in [
+            "CREATE TABLE public.wire_copy_out13_probe (id integer PRIMARY KEY, v text, n integer)",
+            "CREATE TABLE public.wire_copy_out13_mirror (id integer PRIMARY KEY, v text)",
+            "CREATE TABLE public.wire_copy_out13_tags (probe_id integer PRIMARY KEY, tag text)",
+            "CREATE TABLE public.wire_copy_out13_agg (id integer PRIMARY KEY, grp text, val integer)",
+            "CREATE TABLE public.wire_copy_out13_empty (id integer PRIMARY KEY, v text)",
+            "CREATE TABLE public.wire_copy_out13_bulk (id integer PRIMARY KEY, label text)",
+            "CREATE TABLE public.wire_copy_out13_types ( \
+                id integer PRIMARY KEY, \
+                flag boolean, \
+                big bigint, \
+                num numeric(10, 2), \
+                raw bytea, \
+                d date, \
+                tm time, \
+                ts timestamp, \
+                tstz timestamp with time zone, \
+                iv interval, \
+                js json, \
+                jb jsonb \
+            )",
+            "CREATE VIEW public.wire_copy_out13_view AS SELECT id, v FROM public.wire_copy_out13_probe",
+            "CREATE SEQUENCE public.wire_copy_out13_seq START WITH 10",
+            "CREATE INDEX wire_copy_out13_idx ON public.wire_copy_out13_probe (n)",
+            "CREATE SCHEMA copy13_ns",
+            "CREATE TABLE copy13_ns.t_shadow (id integer PRIMARY KEY, src text)",
+            "CREATE TABLE public.t_shadow (id integer PRIMARY KEY, src text)",
+            "CREATE SCHEMA \"Copy13MixedNs\"",
+            "CREATE TABLE \"Copy13MixedNs\".\"MixedOut\" (\"MixedId\" integer PRIMARY KEY, \"MixedVal\" text)",
+        ] {
+            pg10_ok(&mut setup, sql, b'I');
+        }
+
+        // Seed wire_copy_out13_probe via COPY IN with control characters, NULL, empty string,
+        // literal \N, literal \., and multi-byte UTF-8.
+        let seed_copy = "COPY public.wire_copy_out13_probe (id, v, n) FROM STDIN";
+        send(&mut setup, b'Q', &[seed_copy.as_bytes(), b"\0"].concat());
+        assert_eq!(read(&mut setup).0, b'G');
+        let seed_rows = [
+            b"1\tfirst\t10\n".as_slice(),
+            b"2\t\\N\t\\N\n".as_slice(),
+            b"3\t\t30\n".as_slice(),
+            b"4\t\\\\N\t40\n".as_slice(),
+            b"5\t\\\\.\t50\n".as_slice(),
+            b"6\ta\\bb\\fc\\nd\\re\\tf\\vg\\\\h\t60\n".as_slice(),
+            "7\t中文é🚀\t70\n".as_bytes(),
+        ]
+        .concat();
+        send(&mut setup, b'd', &seed_rows);
+        send(&mut setup, b'c', b"");
+        assert_eq!(read(&mut setup), (b'C', b"COPY 7\0".to_vec()));
+        assert_eq!(read(&mut setup), (b'Z', b"I".to_vec()));
+
+        // Seed wire_copy_out13_types via COPY IN (row 1 populated, row 2 mostly NULL).
+        let types_copy = "COPY public.wire_copy_out13_types FROM STDIN";
+        send(&mut setup, b'Q', &[types_copy.as_bytes(), b"\0"].concat());
+        assert_eq!(read(&mut setup).0, b'G');
+        let types_rows = [
+            b"1\tt\t9000000000001\t123.45\t\\\\xdead00beef\t2026-04-15\t12:34:56\t2026-04-15 12:34:56\t2026-04-15 12:34:56+00\t1 day 02:03:04\t{\"b\": 2, \"a\": 1}\t{\"b\": 2, \"a\": 1}\n".as_slice(),
+            b"2\tf\t\\N\t-0.50\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\n".as_slice(),
+        ]
+        .concat();
+        send(&mut setup, b'd', &types_rows);
+        send(&mut setup, b'c', b"");
+        assert_eq!(read(&mut setup), (b'C', b"COPY 2\0".to_vec()));
+        assert_eq!(read(&mut setup), (b'Z', b"I".to_vec()));
+
+        // Seed 150 rows in wire_copy_out13_bulk for multi-chunk streaming.
+        let bulk_sql = "COPY public.wire_copy_out13_bulk (id, label) FROM STDIN";
+        send(&mut setup, b'Q', &[bulk_sql.as_bytes(), b"\0"].concat());
+        assert_eq!(read(&mut setup).0, b'G');
+        let mut bulk_payload = Vec::new();
+        for i in 1..=150 {
+            bulk_payload.extend_from_slice(format!("{i}\trow_{i}\n").as_bytes());
+        }
+        send(&mut setup, b'd', &bulk_payload);
+        send(&mut setup, b'c', b"");
+        assert_eq!(read(&mut setup), (b'C', b"COPY 150\0".to_vec()));
+        assert_eq!(read(&mut setup), (b'Z', b"I".to_vec()));
+
+        for sql in [
+            "INSERT INTO public.wire_copy_out13_tags VALUES (2, 't2'), (4, 't4'), (7, 't7')",
+            "INSERT INTO public.wire_copy_out13_agg VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5), (4, 'c', 7), (5, 'c', 8)",
+            "INSERT INTO copy13_ns.t_shadow VALUES (1, 'from_ns')",
+            "INSERT INTO public.t_shadow VALUES (2, 'from_public')",
+            "INSERT INTO \"Copy13MixedNs\".\"MixedOut\" VALUES (10, 'MixedA'), (20, NULL)",
+        ] {
+            pg10_ok(&mut setup, sql, b'I');
+        }
+
+        send(&mut setup, b'X', b"");
+        let mut eof = [0u8; 1];
+        assert_eq!(setup.read(&mut eof).unwrap(), 0);
+    }
+
+    // =========================================================================
+    // 3. Direct PG type-identity verification for zero-row queries, all-NULL
+    //    queries, and table column subset/reordering (OIDs never inferred from
+    //    cell values).
+    // =========================================================================
+    {
+        let meta_ctx = driver
+            .open_ctx_with_dialect(
+                77_013,
+                0,
+                45,
+                "",
+                None,
+                astersql_parser_ast::SqlDialect::PostgreSQL,
+            )
+            .unwrap();
+        let cancel = CancellationToken::new();
+        meta_ctx.use_db("test", &cancel).unwrap();
+        let mut pg_session = PgSession::default();
+
+        let inspect_query_oids = |sql: &str, session: &mut PgSession| -> Vec<u32> {
+            let dir = parse_copy_directive(sql).unwrap().unwrap();
+            let CopyDirective::Copy(stmt) = &dir else {
+                panic!("expected COPY directive");
+            };
+            let CopySource::Query {
+                sql: query_sql,
+                query_span,
+                kind,
+                ..
+            } = &stmt.source
+            else {
+                panic!("expected COPY query source");
+            };
+            match prepare_copy_out_query(
+                sql,
+                stmt,
+                query_sql,
+                *query_span,
+                *kind,
+                meta_ctx.as_ref(),
+                session,
+                &cancel,
+                0,
+            ) {
+                Ok(prepared) => prepared.column_oids,
+                Err(CopyOutQueryError::Copy(e)) => panic!("unexpected copy err: {e:?}"),
+                Err(CopyOutQueryError::Parse { state, message, .. }) => {
+                    panic!("unexpected parse err {state}: {message}")
+                }
+                Err(CopyOutQueryError::Conn(e)) => panic!("unexpected conn err: {e}"),
+                Err(CopyOutQueryError::Encoding(e)) => panic!("unexpected encoding err: {e}"),
+            }
+        };
+
+        // 3a. Zero-row query preserves exact PG OIDs for all 12 typed columns.
+        let zero_row_oids = inspect_query_oids(
+            "COPY (SELECT id, flag, big, num, raw, d, tm, ts, tstz, iv, js, jb FROM public.wire_copy_out13_types WHERE 1 = 0) TO STDOUT",
+            &mut pg_session,
+        );
+        assert_eq!(
+            zero_row_oids,
+            vec![23, 16, 20, 1700, 17, 1082, 1083, 1114, 1184, 1186, 114, 3802],
+            "meta/zero_row_preserves_oids"
+        );
+
+        // 3b. All-NULL cast expressions preserve exact PG OIDs.
+        let cast_null_oids = inspect_query_oids(
+            "COPY (SELECT NULL::int4, NULL::bool, NULL::int8, NULL::numeric, NULL::text, NULL::timestamp, NULL::timestamptz, NULL::interval, NULL::json, NULL::jsonb, NULL::uuid) TO STDOUT",
+            &mut pg_session,
+        );
+        assert_eq!(
+            cast_null_oids,
+            vec![23, 16, 20, 1700, 25, 1114, 1184, 1186, 114, 3802, 2950],
+            "meta/all_null_casts_preserve_oids"
+        );
+
+        // 3c. All-NULL table columns in reordered projection preserve exact PG OIDs.
+        let table_null_oids = inspect_query_oids(
+            "COPY (SELECT jb, raw, iv, tstz, big FROM public.wire_copy_out13_types WHERE id = 2) TO STDOUT",
+            &mut pg_session,
+        );
+        assert_eq!(
+            table_null_oids,
+            vec![3802, 17, 1186, 1184, 20],
+            "meta/all_null_table_cols_preserve_oids"
+        );
+
+        // 3d. Table form subset/reordering preserves exact PG OIDs.
+        let desc = meta_ctx
+            .pg_copy_out_begin(
+                None,
+                Some("public".into()),
+                "wire_copy_out13_types".into(),
+                Some(vec![
+                    ("jb".into(), false),
+                    ("raw".into(), false),
+                    ("flag".into(), false),
+                    ("id".into(), false),
+                ]),
+            )
+            .unwrap();
+        let table_reordered_oids =
+            copy_out_column_oids(&desc.columns, &desc.native_types).unwrap();
+        meta_ctx.pg_copy_out_close().unwrap();
+        assert_eq!(
+            table_reordered_oids,
+            vec![3802, 17, 16, 23],
+            "meta/table_subset_reorder_preserves_oids"
+        );
+
+        meta_ctx.close().unwrap();
+    }
+
+    let mut eof = [0u8; 1];
+
+    // =========================================================================
+    // 4. End-to-end live TCP protocol 3.0 & 3.2 tests for COPY (SELECT/VALUES)
+    // =========================================================================
+    for (proto_label, version) in [("proto_3_0", 196608u32), ("proto_3_2", 196610u32)] {
+        let mut conn_a = connect_pg(version);
+        let mut conn_b = connect_pg(version);
+
+        // 4a. Core roadmap query: real WHERE filtering + ORDER BY deterministic row order,
+        //     escaping, NULL, empty string, literal \N / \., UTF-8, and round-trip into mirror.
+        {
+            let sql = "COPY (SELECT id, v FROM public.wire_copy_out13_probe WHERE id > 1 ORDER BY id) TO STDOUT";
+            let (frames, count) =
+                run_copy_out_ok(&mut conn_a, sql, 2, b'I', &format!("{proto_label}/4a/core"));
+            assert_eq!(count, 6, "{proto_label}/4a/core: row count");
+            let expected: Vec<Vec<u8>> = vec![
+                b"2\t\\N\n".to_vec(),
+                b"3\t\n".to_vec(),
+                b"4\t\\\\N\n".to_vec(),
+                b"5\t\\\\.\n".to_vec(),
+                b"6\ta\\bb\\fc\\nd\\re\\tf\\vg\\\\h\n".to_vec(),
+                "7\t中文é🚀\n".as_bytes().to_vec(),
+            ];
+            assert_eq!(
+                frames, expected,
+                "{proto_label}/4a/core: exact ordered byte match"
+            );
+
+            // Round-trip query COPY OUT frames directly into mirror table via COPY FROM STDIN
+            // and verify exact equality from both PG observer B and MySQL!
+            pg10_ok(&mut conn_a, "DELETE FROM public.wire_copy_out13_mirror", b'I');
+            let copy_in_sql = "COPY public.wire_copy_out13_mirror (id, v) FROM STDIN";
+            send(&mut conn_a, b'Q', &[copy_in_sql.as_bytes(), b"\0"].concat());
+            assert_eq!(read(&mut conn_a).0, b'G');
+            for frame in &frames {
+                send(&mut conn_a, b'd', frame);
+            }
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(read(&mut conn_a), (b'C', b"COPY 6\0".to_vec()));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+            let orig_pg = pg10_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, v FROM public.wire_copy_out13_probe WHERE id > 1 ORDER BY id",
+                b'I',
+            ));
+            let mirror_pg = pg10_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, v FROM public.wire_copy_out13_mirror ORDER BY id",
+                b'I',
+            ));
+            assert_eq!(mirror_pg, orig_pg, "{proto_label}/4a/roundtrip_pg_eq");
+            let orig_mysql = mysql_query(
+                &mut conn_mysql,
+                "SELECT id, v FROM test.wire_copy_out13_probe WHERE id > 1 ORDER BY id",
+            );
+            let mirror_mysql = mysql_query(
+                &mut conn_mysql,
+                "SELECT id, v FROM test.wire_copy_out13_mirror ORDER BY id",
+            );
+            assert_eq!(
+                mirror_mysql, orig_mysql,
+                "{proto_label}/4a/roundtrip_mysql_eq"
+            );
+
+            // Reordered + computed expressions (COALESCE, arithmetic, DESC ordering).
+            let expr_sql = "COPY (SELECT v, id * 10 AS scaled, COALESCE(v, '<missing>') FROM public.wire_copy_out13_probe WHERE id <= 3 ORDER BY id DESC) TO STDOUT";
+            let (expr_frames, expr_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                expr_sql,
+                3,
+                b'I',
+                &format!("{proto_label}/4a/expressions_desc"),
+            );
+            assert_eq!(expr_cnt, 3);
+            assert_eq!(
+                expr_frames,
+                vec![
+                    b"\t30\t\n".to_vec(),
+                    b"\\N\t20\t<missing>\n".to_vec(),
+                    b"first\t10\tfirst\n".to_vec(),
+                ],
+                "{proto_label}/4a/expressions_desc_bytes"
+            );
+        }
+
+        // 4b. Table column subset/reordering matches equivalent query projection multiset.
+        {
+            let (tbl_frames, tbl_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out13_probe (n, v) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/4b/table_reordered"),
+            );
+            let (qry_frames, qry_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT n, v FROM public.wire_copy_out13_probe ORDER BY id) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/4b/query_reordered"),
+            );
+            assert_eq!(tbl_cnt, 7);
+            assert_eq!(qry_cnt, 7);
+            assert_eq!(
+                multiset(tbl_frames),
+                multiset(qry_frames),
+                "{proto_label}/4b/table_vs_query_multiset"
+            );
+        }
+
+        // 4c. Zero rows and all-NULL rows over wire.
+        {
+            let (zero_frames, zero_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, flag, big, num, raw, d, tm, ts, tstz, iv, js, jb FROM public.wire_copy_out13_types WHERE 1 = 0) TO STDOUT",
+                12,
+                b'I',
+                &format!("{proto_label}/4c/zero_rows_12cols"),
+            );
+            assert_eq!(zero_cnt, 0);
+            assert!(zero_frames.is_empty());
+
+            let (null_cast_frames, null_cast_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT NULL::int4, NULL::bool, NULL::int8, NULL::numeric, NULL::text, NULL::timestamp, NULL::timestamptz, NULL::interval, NULL::json, NULL::jsonb, NULL::uuid) TO STDOUT",
+                11,
+                b'I',
+                &format!("{proto_label}/4c/all_null_casts"),
+            );
+            assert_eq!(null_cast_cnt, 1);
+            assert_eq!(
+                null_cast_frames,
+                vec![b"\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\n".to_vec()],
+                "{proto_label}/4c/all_null_casts_bytes"
+            );
+
+            let (null_tbl_frames, null_tbl_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT jb, raw, iv, tstz, big FROM public.wire_copy_out13_types WHERE id = 2) TO STDOUT",
+                5,
+                b'I',
+                &format!("{proto_label}/4c/all_null_table_cols"),
+            );
+            assert_eq!(null_tbl_cnt, 1);
+            assert_eq!(
+                null_tbl_frames,
+                vec![b"\\N\t\\N\t\\N\t\\N\t\\N\n".to_vec()],
+                "{proto_label}/4c/all_null_table_cols_bytes"
+            );
+
+            let (bare_null_frames, bare_null_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT NULL) TO STDOUT",
+                1,
+                b'I',
+                &format!("{proto_label}/4c/bare_null"),
+            );
+            assert_eq!(bare_null_cnt, 1);
+            assert_eq!(bare_null_frames, vec![b"\\N\n".to_vec()]);
+        }
+
+        // 4d. VALUES, CTE, JOIN, GROUP BY/HAVING, UNION ALL + LIMIT/OFFSET,
+        //     view via SELECT (vs table form rejection), catalog, and current_setting.
+        {
+            let (val_frames, val_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (VALUES (1, 'alpha'), (2, NULL), (3, '')) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/4d/values"),
+            );
+            assert_eq!(val_cnt, 3);
+            assert_eq!(
+                val_frames,
+                vec![
+                    b"1\talpha\n".to_vec(),
+                    b"2\t\\N\n".to_vec(),
+                    b"3\t\n".to_vec(),
+                ]
+            );
+
+            let (cte_frames, cte_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (WITH high AS (SELECT id, v FROM public.wire_copy_out13_probe WHERE id >= 2 AND id <= 4) SELECT v, id FROM high ORDER BY id DESC) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/4d/cte"),
+            );
+            assert_eq!(cte_cnt, 3);
+            assert_eq!(
+                cte_frames,
+                vec![
+                    b"\\\\N\t4\n".to_vec(),
+                    b"\t3\n".to_vec(),
+                    b"\\N\t2\n".to_vec(),
+                ]
+            );
+
+            let (join_frames, join_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT p.id, p.v, t.tag FROM public.wire_copy_out13_probe p JOIN public.wire_copy_out13_tags t ON p.id = t.probe_id ORDER BY p.id) TO STDOUT",
+                3,
+                b'I',
+                &format!("{proto_label}/4d/join"),
+            );
+            assert_eq!(join_cnt, 3);
+            assert_eq!(
+                join_frames,
+                vec![
+                    b"2\t\\N\tt2\n".to_vec(),
+                    b"4\t\\\\N\tt4\n".to_vec(),
+                    "7\t中文é🚀\tt7\n".as_bytes().to_vec(),
+                ]
+            );
+
+            let (agg_frames, agg_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT grp, count(*) AS cnt, sum(val) AS total FROM public.wire_copy_out13_agg GROUP BY grp HAVING count(*) >= 2 ORDER BY grp) TO STDOUT",
+                3,
+                b'I',
+                &format!("{proto_label}/4d/group_by_agg"),
+            );
+            assert_eq!(agg_cnt, 2);
+            assert_eq!(
+                agg_frames,
+                vec![b"a\t2\t30\n".to_vec(), b"c\t2\t15\n".to_vec()]
+            );
+
+            let (union_frames, union_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id FROM public.wire_copy_out13_probe WHERE id <= 2 UNION ALL SELECT id FROM public.wire_copy_out13_probe WHERE id >= 6 ORDER BY id LIMIT 3 OFFSET 1) TO STDOUT",
+                1,
+                b'I',
+                &format!("{proto_label}/4d/union_limit_offset"),
+            );
+            assert_eq!(union_cnt, 3);
+            assert_eq!(
+                union_frames,
+                vec![b"2\n".to_vec(), b"6\n".to_vec(), b"7\n".to_vec()]
+            );
+
+            // View via SELECT succeeds, while table form COPY view TO STDOUT rejects 42809!
+            let (view_frames, view_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, v FROM public.wire_copy_out13_view WHERE id IN (1, 3) ORDER BY id) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/4d/view_via_select_ok"),
+            );
+            assert_eq!(view_cnt, 2);
+            assert_eq!(view_frames, vec![b"1\tfirst\n".to_vec(), b"3\t\n".to_vec()]);
+            assert_copy_out_rejected_pre_h(
+                &mut conn_a,
+                "COPY public.wire_copy_out13_view TO STDOUT",
+                "42809",
+                b'I',
+                &format!("{proto_label}/4d/view_table_form_rejected"),
+            );
+
+            // Read-only catalog query & current_setting session query.
+            let (cat_frames, cat_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT relname FROM pg_catalog.pg_class WHERE relname = 'wire_copy_out13_probe') TO STDOUT",
+                1,
+                b'I',
+                &format!("{proto_label}/4d/catalog_select"),
+            );
+            assert_eq!(cat_cnt, 1);
+            assert_eq!(cat_frames, vec![b"wire_copy_out13_probe\n".to_vec()]);
+
+            let (set_frames, set_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT current_setting('TimeZone')) TO STDOUT",
+                1,
+                b'I',
+                &format!("{proto_label}/4d/current_setting"),
+            );
+            assert_eq!(set_cnt, 1);
+            assert_eq!(set_frames, vec![b"UTC\n".to_vec()]);
+        }
+
+        // 4e. Multi-chunk streaming over ProtocolResultSet (140 ordered rows).
+        {
+            let (bulk_frames, bulk_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, label FROM public.wire_copy_out13_bulk WHERE id > 10 ORDER BY id) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/4e/bulk_140_ordered"),
+            );
+            assert_eq!(bulk_cnt, 140);
+            let expected_bulk: Vec<Vec<u8>> = (11..=150)
+                .map(|i| format!("{i}\trow_{i}\n").into_bytes())
+                .collect();
+            assert_eq!(
+                bulk_frames, expected_bulk,
+                "{proto_label}/4e/bulk_140_ordered_bytes"
+            );
+        }
+
+        // 4f. search_path precedence & quoted mixed-case identifiers in SELECT source.
+        {
+            pg10_ok(&mut conn_a, "SET search_path TO copy13_ns, public", b'I');
+            let (ns_frames, _) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, src FROM t_shadow ORDER BY id) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/4f/search_path_ns_first"),
+            );
+            assert_eq!(ns_frames, vec![b"1\tfrom_ns\n".to_vec()]);
+
+            pg10_ok(&mut conn_a, "SET search_path TO public, copy13_ns", b'I');
+            let (pub_frames, _) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, src FROM t_shadow ORDER BY id) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/4f/search_path_pub_first"),
+            );
+            assert_eq!(pub_frames, vec![b"2\tfrom_public\n".to_vec()]);
+
+            let (mixed_frames, mixed_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT \"MixedVal\", \"MixedId\" FROM \"Copy13MixedNs\".\"MixedOut\" ORDER BY \"MixedId\") TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/4f/quoted_mixed_case"),
+            );
+            assert_eq!(mixed_cnt, 2);
+            assert_eq!(
+                mixed_frames,
+                vec![b"MixedA\t10\n".to_vec(), b"\\N\t20\n".to_vec()]
+            );
+
+            assert_copy_out_rejected_pre_h(
+                &mut conn_a,
+                "COPY (SELECT mixedid FROM \"Copy13MixedNs\".\"MixedOut\") TO STDOUT",
+                "42703",
+                b'I',
+                &format!("{proto_label}/4f/unquoted_col_case_mismatch"),
+            );
+        }
+
+        // 4g. Transaction read-your-writes, observer B isolation, ROLLBACK/COMMIT,
+        //     and aborted-transaction (E / 25P02) recovery.
+        {
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            pg10_ok(
+                &mut conn_a,
+                "INSERT INTO public.wire_copy_out13_empty VALUES (101, 'in_txn'), (102, NULL)",
+                b'T',
+            );
+            let (a_txn, a_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, v FROM public.wire_copy_out13_empty ORDER BY id) TO STDOUT",
+                2,
+                b'T',
+                &format!("{proto_label}/4g/a_sees_uncommitted"),
+            );
+            assert_eq!(a_cnt, 2);
+            assert_eq!(a_txn, vec![b"101\tin_txn\n".to_vec(), b"102\t\\N\n".to_vec()]);
+
+            let (b_base, b_cnt) = run_copy_out_ok(
+                &mut conn_b,
+                "COPY (SELECT id, v FROM public.wire_copy_out13_empty ORDER BY id) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/4g/b_sees_baseline"),
+            );
+            assert_eq!(b_cnt, 0);
+            assert!(b_base.is_empty());
+
+            pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+            let (a_rb, a_rb_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, v FROM public.wire_copy_out13_empty ORDER BY id) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/4g/a_after_rollback"),
+            );
+            assert_eq!(a_rb_cnt, 0);
+            assert!(a_rb.is_empty());
+
+            // Pre-H error inside explicit T enters E, blocks subsequent COPY with 25P02,
+            // and recovers cleanly after ROLLBACK.
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            assert_copy_out_rejected_pre_h(
+                &mut conn_a,
+                "COPY (SELECT no_such_col FROM public.wire_copy_out13_probe) TO STDOUT",
+                "42703",
+                b'E',
+                &format!("{proto_label}/4g/txn_err_enters_e"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut conn_a,
+                "COPY (SELECT 1) TO STDOUT",
+                "25P02",
+                b'E',
+                &format!("{proto_label}/4g/aborted_txn_25p02"),
+            );
+            pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+            let (recovered, rec_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT 1) TO STDOUT",
+                1,
+                b'I',
+                &format!("{proto_label}/4g/healthy_after_rollback"),
+            );
+            assert_eq!(rec_cnt, 1);
+            assert_eq!(recovered, vec![b"1\n".to_vec()]);
+        }
+
+        // 4h. Pre-H rejection boundaries & zero side effects on live wire.
+        {
+            for (name, sql, state) in [
+                (
+                    "unknown_col",
+                    "COPY (SELECT no_such_col FROM public.wire_copy_out13_probe) TO STDOUT",
+                    "42703",
+                ),
+                (
+                    "unknown_table",
+                    "COPY (SELECT id FROM public.no_such_copy13_tbl) TO STDOUT",
+                    "42P01",
+                ),
+                (
+                    "unknown_schema",
+                    "COPY (SELECT id FROM no_such_copy13_ns.wire_copy_out13_probe) TO STDOUT",
+                    "3F000",
+                ),
+                (
+                    "query_col_list",
+                    "COPY (SELECT id FROM public.wire_copy_out13_probe) (id) TO STDOUT",
+                    "42601",
+                ),
+                (
+                    "query_param",
+                    "COPY (SELECT id FROM public.wire_copy_out13_probe WHERE id = $1) TO STDOUT",
+                    "42P02",
+                ),
+                (
+                    "query_trailing_semi",
+                    "COPY (SELECT 1;) TO STDOUT",
+                    "42601",
+                ),
+                (
+                    "query_multi_stmt",
+                    "COPY (SELECT 1; SELECT 2) TO STDOUT",
+                    "42601",
+                ),
+                (
+                    "dml_insert_returning",
+                    "COPY (INSERT INTO public.wire_copy_out13_probe VALUES (99, 'x', 99) RETURNING id) TO STDOUT",
+                    "0A000",
+                ),
+                (
+                    "dml_update_returning",
+                    "COPY (UPDATE public.wire_copy_out13_probe SET v = 'mutated' WHERE id = 1 RETURNING id) TO STDOUT",
+                    "0A000",
+                ),
+                (
+                    "dml_delete_returning",
+                    "COPY (DELETE FROM public.wire_copy_out13_probe WHERE id = 1 RETURNING id) TO STDOUT",
+                    "0A000",
+                ),
+                (
+                    "dml_cte",
+                    "COPY (WITH moved AS (DELETE FROM public.wire_copy_out13_probe WHERE id = 1 RETURNING id) SELECT id FROM moved) TO STDOUT",
+                    "0A000",
+                ),
+                (
+                    "select_into",
+                    "COPY (SELECT id INTO public.wire_copy_out13_into FROM public.wire_copy_out13_probe) TO STDOUT",
+                    "0A000",
+                ),
+                (
+                    "for_update",
+                    "COPY (SELECT id FROM public.wire_copy_out13_probe FOR UPDATE) TO STDOUT",
+                    "0A000",
+                ),
+                (
+                    "table_shorthand",
+                    "COPY (TABLE public.wire_copy_out13_probe) TO STDOUT",
+                    "0A000",
+                ),
+                (
+                    "nextval_side_effect",
+                    "COPY (SELECT nextval('public.wire_copy_out13_seq'::regclass)) TO STDOUT",
+                    "0A000",
+                ),
+                (
+                    "setval_side_effect",
+                    "COPY (SELECT setval('public.wire_copy_out13_seq'::regclass, 999)) TO STDOUT",
+                    "0A000",
+                ),
+                (
+                    "seq_table_form",
+                    "COPY public.wire_copy_out13_seq TO STDOUT",
+                    "42809",
+                ),
+                (
+                    "idx_table_form",
+                    "COPY public.wire_copy_out13_idx TO STDOUT",
+                    "42809",
+                ),
+                (
+                    "query_text_header_unopened",
+                    "COPY (SELECT 1) TO STDOUT WITH (FORMAT text, HEADER true)",
+                    "0A000",
+                ),
+            ] {
+                assert_copy_out_rejected_pre_h(
+                    &mut conn_a,
+                    sql,
+                    state,
+                    b'I',
+                    &format!("{proto_label}/4h/{name}"),
+                );
+            }
+
+            // Prove zero DML side effects on wire_copy_out13_probe (row 1 intact, row 99 absent).
+            let probe_rows = pg10_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, v FROM public.wire_copy_out13_probe WHERE id IN (1, 99) ORDER BY id",
+                b'I',
+            ));
+            assert_eq!(
+                probe_rows,
+                vec![text_row(&[Some("1"), Some("first")])],
+                "{proto_label}/4h/no_dml_side_effects"
+            );
+
+            // Prove SELECT INTO did not create wire_copy_out13_into.
+            assert_copy_out_rejected_pre_h(
+                &mut conn_b,
+                "COPY (SELECT * FROM public.wire_copy_out13_into) TO STDOUT",
+                "42P01",
+                b'I',
+                &format!("{proto_label}/4h/select_into_not_created"),
+            );
+
+            // Extended Query text/CSV/binary COPY (SELECT ...) TO STDOUT are opened in Tasks 15/18/19;
+            // un-opened Extended Query COPY OUT options (text HEADER true) remain gated with 0A000.
+            parse(
+                &mut conn_a,
+                "",
+                "COPY (SELECT id FROM public.wire_copy_out13_probe) TO STDOUT",
+                &[],
+            );
+            sync(&mut conn_a);
+            let mut ext_ok_msgs = Vec::new();
+            loop {
+                let msg = read(&mut conn_a);
+                assert!(
+                    msg.0 != b'H',
+                    "{proto_label}/4h/ext_parse_only: Parse must not emit H"
+                );
+                let done = msg.0 == b'Z';
+                ext_ok_msgs.push(msg);
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(
+                ext_ok_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'1', b'Z']
+            );
+            assert_eq!(ext_ok_msgs[1].1, b"I");
+
+            parse(
+                &mut conn_a,
+                "",
+                "COPY (SELECT id FROM public.wire_copy_out13_probe) TO STDOUT WITH (FORMAT text, HEADER true)",
+                &[],
+            );
+            sync(&mut conn_a);
+            let mut ext_msgs = Vec::new();
+            loop {
+                let msg = read(&mut conn_a);
+                assert!(msg.0 != b'H', "{proto_label}/4h/ext_gated: must not emit H");
+                let done = msg.0 == b'Z';
+                ext_msgs.push(msg);
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(
+                ext_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z']
+            );
+            assert_eq!(error_state(&ext_msgs[0].1), Some("0A000"));
+            assert_eq!(ext_msgs[1].1, b"I");
+        }
+
+        // Verify sequence was NOT mutated by rejected nextval/setval (checked once on 3.0 before
+        // calling nextval, then currval read-only COPY OUT works).
+        if version == 196608 {
+            let seq_val = pg10_rows(&pg10_ok(
+                &mut conn_a,
+                "SELECT nextval('public.wire_copy_out13_seq'::regclass)",
+                b'I',
+            ));
+            assert_eq!(
+                seq_val,
+                vec![text_row(&[Some("10")])],
+                "proto_3_0/4h/sequence_not_mutated_by_rejected_copy"
+            );
+            let (curr_frames, curr_cnt) = run_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT currval('public.wire_copy_out13_seq'::regclass)) TO STDOUT",
+                1,
+                b'I',
+                "proto_3_0/4h/readonly_currval_ok",
+            );
+            assert_eq!(curr_cnt, 1);
+            assert_eq!(curr_frames, vec![b"10\n".to_vec()]);
+        }
+
+        for sock in [&mut conn_a, &mut conn_b] {
+            send(sock, b'X', b"");
+            assert_eq!(sock.read(&mut eof).unwrap(), 0);
+        }
+    }
+
+    // Cleanup dual-server fixtures and verify PG service resource counts return to (0, 0, 0).
+    {
+        let mut cleanup = connect_pg(196610);
+        for drop_sql in [
+            "DROP VIEW public.wire_copy_out13_view",
+            "DROP SEQUENCE public.wire_copy_out13_seq",
+            "DROP TABLE public.wire_copy_out13_probe",
+            "DROP TABLE public.wire_copy_out13_mirror",
+            "DROP TABLE public.wire_copy_out13_tags",
+            "DROP TABLE public.wire_copy_out13_agg",
+            "DROP TABLE public.wire_copy_out13_empty",
+            "DROP TABLE public.wire_copy_out13_bulk",
+            "DROP TABLE public.wire_copy_out13_types",
+            "DROP TABLE copy13_ns.t_shadow",
+            "DROP TABLE public.t_shadow",
+            "DROP TABLE \"Copy13MixedNs\".\"MixedOut\"",
+            "DROP SCHEMA copy13_ns",
+            "DROP SCHEMA \"Copy13MixedNs\"",
+        ] {
+            pg10_ok(&mut cleanup, drop_sql, b'I');
+        }
+        send(&mut cleanup, b'X', b"");
+        assert_eq!(cleanup.read(&mut eof).unwrap(), 0);
+    }
+    drop(conn_mysql);
+    server.0.close();
+    assert_eq!(pg_service.resource_counts(), (0, 0, 0));
+    assert!(TcpStream::connect(pg_addr).is_err());
+    assert!(TcpStream::connect(mysql_addr).is_err());
+
+    // =========================================================================
+    // 5. Real non-root SELECT ACL enforcement pre-H on COPY (SELECT ...) TO STDOUT.
+    // =========================================================================
+    {
+        let (acl_domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+        native.execute("CREATE DATABASE pg_copy_13_acl_db").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service = PgService::start(
+            listener,
+            Arc::new(ConcreteSessionDriver::new_for_test(
+                acl_domain.clone(),
+                BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+            )),
+            Arc::new(CanonicalConnectionDomain::new(acl_domain.clone())),
+            false,
+        )
+        .unwrap();
+
+        struct AclGuard<'a> {
+            service: &'a PgService,
+            native: &'a astersql_session::runtime::ConcreteSession,
+        }
+        impl Drop for AclGuard<'_> {
+            fn drop(&mut self) {
+                self.service.close();
+                let _ = self
+                    .native
+                    .execute("DROP DATABASE IF EXISTS pg_copy_13_acl_db");
+                for role in ["copy13_owner", "copy13_reader"] {
+                    let _ = self
+                        .native
+                        .execute(&format!("DROP USER IF EXISTS '{role}'@'%'"));
+                }
+            }
+        }
+        let acl_guard = AclGuard {
+            service: &service,
+            native: &native,
+        };
+
+        let connect_as = |user: &str| -> TcpStream {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut body = 196610u32.to_be_bytes().to_vec();
+            body.extend_from_slice(
+                format!("user\0{user}\0database\0pg_copy_13_acl_db\0\0").as_bytes(),
+            );
+            s.write_all(&((body.len() + 4) as u32).to_be_bytes())
+                .unwrap();
+            s.write_all(&body).unwrap();
+            loop {
+                let (tag, body) = read(&mut s);
+                assert!(tag != b'E', "startup for `{user}` failed: {body:?}");
+                if tag == b'Z' {
+                    assert_eq!(body, b"I");
+                    return s;
+                }
+            }
+        };
+
+        let mut admin = connect_as("root");
+        for sql in [
+            "CREATE ROLE copy13_owner LOGIN",
+            "CREATE ROLE copy13_reader LOGIN",
+            "CREATE SCHEMA copy13_acl AUTHORIZATION copy13_owner",
+        ] {
+            pg10_ok(&mut admin, sql, b'I');
+        }
+
+        let mut owner = connect_as("copy13_owner");
+        pg10_ok(
+            &mut owner,
+            "REVOKE USAGE ON SCHEMA copy13_acl FROM PUBLIC",
+            b'I',
+        );
+        pg10_ok(
+            &mut owner,
+            "CREATE TABLE copy13_acl.secret_tbl (id integer PRIMARY KEY, pub_v text, priv_v text)",
+            b'I',
+        );
+        pg10_ok(
+            &mut owner,
+            "INSERT INTO copy13_acl.secret_tbl VALUES (1, 'open', 'classified')",
+            b'I',
+        );
+
+        let mut reader = connect_as("copy13_reader");
+        // Without schema USAGE -> 42501 pre-H.
+        assert_copy_out_rejected_pre_h(
+            &mut reader,
+            "COPY (SELECT id, pub_v FROM copy13_acl.secret_tbl ORDER BY id) TO STDOUT",
+            "42501",
+            b'I',
+            "acl/no_schema_usage",
+        );
+
+        // Grant schema USAGE only -> table SELECT denied with 42501 pre-H.
+        pg10_ok(
+            &mut owner,
+            "GRANT USAGE ON SCHEMA copy13_acl TO copy13_reader",
+            b'I',
+        );
+        assert_copy_out_rejected_pre_h(
+            &mut reader,
+            "COPY (SELECT id, pub_v FROM copy13_acl.secret_tbl ORDER BY id) TO STDOUT",
+            "42501",
+            b'I',
+            "acl/no_table_select",
+        );
+
+        // Grant column-level SELECT on (id, pub_v) only:
+        // SELECT of (id, pub_v) succeeds; SELECT referencing priv_v or * fails with 42501 pre-H!
+        pg10_ok(
+            &mut owner,
+            "GRANT SELECT (id, pub_v) ON copy13_acl.secret_tbl TO copy13_reader",
+            b'I',
+        );
+        let (col_frames, col_cnt) = run_copy_out_ok(
+            &mut reader,
+            "COPY (SELECT id, pub_v FROM copy13_acl.secret_tbl ORDER BY id) TO STDOUT",
+            2,
+            b'I',
+            "acl/col_select_ok",
+        );
+        assert_eq!(col_cnt, 1);
+        assert_eq!(col_frames, vec![b"1\topen\n".to_vec()]);
+        assert_copy_out_rejected_pre_h(
+            &mut reader,
+            "COPY (SELECT id, priv_v FROM copy13_acl.secret_tbl ORDER BY id) TO STDOUT",
+            "42501",
+            b'I',
+            "acl/col_select_denied_priv_v",
+        );
+        assert_copy_out_rejected_pre_h(
+            &mut reader,
+            "COPY (SELECT * FROM copy13_acl.secret_tbl ORDER BY id) TO STDOUT",
+            "42501",
+            b'I',
+            "acl/col_select_denied_star",
+        );
+
+        // Grant full table SELECT -> succeeds on full query!
+        pg10_ok(
+            &mut owner,
+            "GRANT SELECT ON copy13_acl.secret_tbl TO copy13_reader",
+            b'I',
+        );
+        let (all_frames, all_cnt) = run_copy_out_ok(
+            &mut reader,
+            "COPY (SELECT id, pub_v, priv_v FROM copy13_acl.secret_tbl ORDER BY id) TO STDOUT",
+            3,
+            b'I',
+            "acl/table_select_ok",
+        );
+        assert_eq!(all_cnt, 1);
+        assert_eq!(all_frames, vec![b"1\topen\tclassified\n".to_vec()]);
+
+        for sock in [&mut reader, &mut owner, &mut admin] {
+            send(sock, b'X', b"");
+            assert_eq!(sock.read(&mut eof).unwrap(), 0);
+        }
+        drop(acl_guard);
+        assert_eq!(service.resource_counts(), (0, 0, 0));
+    }
+}
+
+#[test]
+fn pg_copy_16() {
+    use crate::pg_copy::{encode_copy_in_response, encode_copy_out_response};
+    use crate::pg_tls_test::{
+        CertificateDirectory, ObservedConnectionDomain, ObservedDriver, client_config,
+        listener_config, start_server_with_runtime, tls_connect,
+    };
+    use astersql_parser_ast::SqlDialect;
+    use astersql_session::runtime::{
+        ConcreteSession, CreateAnalyzeSession, PgDatabaseCommand, PgSchemaCommand,
+    };
+    use aws_lc_rs::{digest, hmac, pbkdf2};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    fn io_read(socket: &mut impl Read) -> (u8, Vec<u8>) {
+        let mut header = [0u8; 5];
+        socket.read_exact(&mut header).unwrap();
+        let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        assert!((4..1 << 20).contains(&length), "invalid frame length {length}");
+        let mut body = vec![0u8; length - 4];
+        socket.read_exact(&mut body).unwrap();
+        (header[0], body)
+    }
+
+    fn io_send(socket: &mut impl Write, tag: u8, body: &[u8]) {
+        socket.write_all(&[tag]).unwrap();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(body).unwrap();
+        socket.flush().unwrap();
+    }
+
+    fn io_until_ready(socket: &mut impl Read) -> Vec<(u8, Vec<u8>)> {
+        let mut msgs = Vec::new();
+        loop {
+            let msg = io_read(socket);
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                return msgs;
+            }
+        }
+    }
+
+    fn io_query(socket: &mut (impl Read + Write), sql: &str) -> Vec<(u8, Vec<u8>)> {
+        io_send(socket, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        io_until_ready(socket)
+    }
+
+    #[track_caller]
+    fn io_ok(socket: &mut (impl Read + Write), sql: &str, expected_tx: u8) -> Vec<(u8, Vec<u8>)> {
+        let msgs = io_query(socket, sql);
+        assert!(
+            !msgs.iter().any(|m| m.0 == b'E'),
+            "expected OK for `{sql}`, got {msgs:?}"
+        );
+        assert_eq!(
+            msgs.last(),
+            Some(&(b'Z', vec![expected_tx])),
+            "tx status mismatch for `{sql}`: {msgs:?}"
+        );
+        msgs
+    }
+
+    fn multiset(items: Vec<Vec<u8>>) -> BTreeMap<Vec<u8>, usize> {
+        let mut counts = BTreeMap::new();
+        for item in items {
+            *counts.entry(item).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    #[track_caller]
+    fn assert_copy_out_rejected_pre_h(
+        socket: &mut (impl Read + Write),
+        sql: &str,
+        expected_state: &str,
+        expected_tx: u8,
+        label: &str,
+    ) {
+        let msgs = io_query(socket, sql);
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(m.0, b'H' | b'd' | b'c' | b'C' | b'T' | b'D')),
+            "{label}: COPY OUT must reject before H without emitting H/d/c/C/T/D for `{sql}`: {msgs:?}"
+        );
+        assert_eq!(
+            msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{label}: expected [E, Z] for `{sql}`: {msgs:?}"
+        );
+        assert_eq!(
+            error_state(&msgs[0].1),
+            Some(expected_state),
+            "{label}: SQLSTATE mismatch for `{sql}`, body={:?}",
+            String::from_utf8_lossy(&msgs[0].1)
+        );
+        assert_eq!(
+            msgs[1].1,
+            vec![expected_tx],
+            "{label}: tx status mismatch for `{sql}`"
+        );
+    }
+
+    #[track_caller]
+    fn consume_copy_out_stream(
+        socket: &mut impl Read,
+        expected_cols: usize,
+        label: &str,
+    ) -> (Vec<Vec<u8>>, u64) {
+        let first = io_read(socket);
+        assert_eq!(
+            first.0,
+            b'H',
+            "{label}: expected CopyOutResponse H, got tag={:?} body={:?}",
+            first.0 as char,
+            String::from_utf8_lossy(&first.1)
+        );
+        assert_eq!(
+            first.1,
+            encode_copy_out_response(expected_cols, false).unwrap(),
+            "{label}: CopyOutResponse H body mismatch"
+        );
+        let mut frames = Vec::new();
+        loop {
+            let (tag, body) = io_read(socket);
+            assert!(
+                !matches!(tag, b'T' | b'D' | b'E'),
+                "{label}: unexpected tag {:?} during COPY OUT stream: {:?}",
+                tag as char,
+                String::from_utf8_lossy(&body)
+            );
+            match tag {
+                b'd' => {
+                    assert!(
+                        body.ends_with(b"\n"),
+                        "{label}: text COPY OUT d frame must end with LF: {body:?}"
+                    );
+                    frames.push(body);
+                }
+                b'c' => {
+                    assert!(body.is_empty(), "{label}: CopyDone c must be empty");
+                    break;
+                }
+                other => panic!("{label}: unexpected tag {other:#x} during COPY OUT"),
+            }
+        }
+        let complete = io_read(socket);
+        let expected_tag = format!("COPY {}\0", frames.len());
+        assert_eq!(
+            complete,
+            (b'C', expected_tag.into_bytes()),
+            "{label}: CommandComplete mismatch"
+        );
+        let count = frames.len() as u64;
+        (frames, count)
+    }
+
+    #[track_caller]
+    fn run_simple_copy_out_ok(
+        socket: &mut (impl Read + Write),
+        sql: &str,
+        expected_cols: usize,
+        expected_tx: u8,
+        label: &str,
+    ) -> (Vec<Vec<u8>>, u64) {
+        io_send(socket, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let (frames, count) = consume_copy_out_stream(socket, expected_cols, label);
+        let ready = io_read(socket);
+        assert_eq!(
+            ready,
+            (b'Z', vec![expected_tx]),
+            "{label}: ReadyForQuery mismatch for `{sql}`"
+        );
+        (frames, count)
+    }
+
+    fn ext_prepare_bind_describe(
+        socket: &mut (impl Read + Write),
+        stmt: &str,
+        portal: &str,
+        sql: &str,
+        label: &str,
+    ) {
+        let mut p_body = [stmt.as_bytes(), b"\0", sql.as_bytes(), b"\0"].concat();
+        p_body.extend_from_slice(&0i16.to_be_bytes());
+        io_send(socket, b'P', &p_body);
+        let mut b_body = [portal.as_bytes(), b"\0", stmt.as_bytes(), b"\0"].concat();
+        b_body.extend_from_slice(&0i16.to_be_bytes());
+        b_body.extend_from_slice(&0i16.to_be_bytes());
+        b_body.extend_from_slice(&0i16.to_be_bytes());
+        io_send(socket, b'B', &b_body);
+        io_send(
+            socket,
+            b'D',
+            &[b"P".as_slice(), portal.as_bytes(), b"\0"].concat(),
+        );
+        io_send(socket, b'H', b"");
+        assert_eq!(io_read(socket), (b'1', Vec::new()), "{label}: ParseComplete");
+        assert_eq!(io_read(socket), (b'2', Vec::new()), "{label}: BindComplete");
+        // Describe on COPY OUT must emit NoData ('n') and NEVER start H.
+        assert_eq!(io_read(socket), (b'n', Vec::new()), "{label}: NoData");
+    }
+
+    fn ext_bind_and_execute(
+        socket: &mut (impl Read + Write),
+        stmt: &str,
+        portal: &str,
+        label: &str,
+    ) {
+        let mut b_body = [portal.as_bytes(), b"\0", stmt.as_bytes(), b"\0"].concat();
+        b_body.extend_from_slice(&0i16.to_be_bytes());
+        b_body.extend_from_slice(&0i16.to_be_bytes());
+        b_body.extend_from_slice(&0i16.to_be_bytes());
+        io_send(socket, b'B', &b_body);
+        io_send(socket, b'H', b"");
+        assert_eq!(io_read(socket), (b'2', Vec::new()), "{label}: BindComplete");
+        let mut e_body = [portal.as_bytes(), b"\0"].concat();
+        e_body.extend_from_slice(&0u32.to_be_bytes());
+        io_send(socket, b'E', &e_body);
+        io_send(socket, b'H', b"");
+    }
+
+    #[track_caller]
+    fn ext_execute_copy_out_ok(
+        socket: &mut (impl Read + Write),
+        portal: &str,
+        expected_cols: usize,
+        expected_tx: u8,
+        label: &str,
+    ) -> (Vec<Vec<u8>>, u64) {
+        let mut e_body = [portal.as_bytes(), b"\0"].concat();
+        e_body.extend_from_slice(&0u32.to_be_bytes());
+        io_send(socket, b'E', &e_body);
+        io_send(socket, b'S', b"");
+        let (frames, count) = consume_copy_out_stream(socket, expected_cols, label);
+        let ready = io_read(socket);
+        assert_eq!(
+            ready,
+            (b'Z', vec![expected_tx]),
+            "{label}: ReadyForQuery mismatch after Sync"
+        );
+        (frames, count)
+    }
+
+    #[track_caller]
+    fn ext_expect_rejected_pre_h(
+        socket: &mut (impl Read + Write),
+        stmt: &str,
+        portal: &str,
+        expected_state: &str,
+        expected_tx: u8,
+        label: &str,
+    ) {
+        ext_bind_and_execute(socket, stmt, portal, label);
+        let err = io_read(socket);
+        assert_eq!(
+            err.0,
+            b'E',
+            "{label}: expected ErrorResponse E pre-H, got tag={:?} body={:?}",
+            err.0 as char,
+            String::from_utf8_lossy(&err.1)
+        );
+        assert_eq!(
+            error_state(&err.1),
+            Some(expected_state),
+            "{label}: SQLSTATE mismatch, body={:?}",
+            String::from_utf8_lossy(&err.1)
+        );
+        io_send(socket, b'S', b"");
+        let tail = io_until_ready(socket);
+        assert_eq!(
+            tail,
+            vec![(b'Z', vec![expected_tx])],
+            "{label}: Sync tail must be [Z] without H/d/c/C"
+        );
+    }
+
+    fn ext_close(socket: &mut (impl Read + Write), kind: u8, name: &str) {
+        let mut body = vec![kind];
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        io_send(socket, b'C', &body);
+        io_send(socket, b'S', b"");
+        let msgs = io_until_ready(socket);
+        assert_eq!(msgs[0], (b'3', Vec::new()));
+    }
+
+    // =========================================================================
+    // Part 1: Real non-root roles across protocol 3.0 & 3.2 and Simple (Q) &
+    //         Extended (P/B/D/E/S) covering table & query COPY OUT:
+    //         - owner, table SELECT, column-only SELECT, PUBLIC, INHERIT TRUE
+    //         - schema USAGE gate (explicit 42501 vs search_path 42P01)
+    //         - JOIN (ON / USING), WHERE/ORDER BY column ACL, correlated &
+    //           uncorrelated subqueries, short-circuited WHERE false, empty-outer
+    //           scalar subquery, CTE (used, unused, shadowing), UNION ALL
+    //         - PG view SECURITY DEFINER (view owner vs caller, view column ACL,
+    //           base-table revocation from view owner)
+    //         - REVOKE invalidating already-prepared Extended COPY OUT statements
+    //         - SET ROLE / RESET ROLE (NOINHERIT) identity propagation
+    // =========================================================================
+    {
+        let (domain, native) = CreateAnalyzeSession().unwrap();
+        native.execute("CREATE DATABASE pg_copy_16_db").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service = PgService::start(
+            listener,
+            Arc::new(ConcreteSessionDriver::new_for_test(
+                domain.clone(),
+                BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+            )),
+            Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+            false,
+        )
+        .unwrap();
+
+        struct ServiceGuard<'a> {
+            service: &'a PgService,
+            native: &'a ConcreteSession,
+        }
+        impl Drop for ServiceGuard<'_> {
+            fn drop(&mut self) {
+                self.service.close();
+                let _ = self.native.execute("DROP DATABASE IF EXISTS pg_copy_16_db");
+                for role in [
+                    "copy16_owner",
+                    "copy16_view_owner",
+                    "copy16_tbl_reader",
+                    "copy16_col_reader",
+                    "copy16_writer",
+                    "copy16_group",
+                    "copy16_member",
+                    "copy16_inh_group",
+                    "copy16_inh_member",
+                ] {
+                    let _ = self
+                        .native
+                        .execute(&format!("DROP USER IF EXISTS '{role}'@'%'"));
+                }
+            }
+        }
+        let _guard = ServiceGuard {
+            service: &service,
+            native: &native,
+        };
+
+        let connect_as = |version: u32, user: &str| -> TcpStream {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut body = version.to_be_bytes().to_vec();
+            body.extend_from_slice(
+                format!(
+                    "user\0{user}\0database\0pg_copy_16_db\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0"
+                )
+                .as_bytes(),
+            );
+            s.write_all(&((body.len() + 4) as u32).to_be_bytes())
+                .unwrap();
+            s.write_all(&body).unwrap();
+            let msgs = io_until_ready(&mut s);
+            assert!(
+                !msgs.iter().any(|m| m.0 == b'E'),
+                "startup for user `{user}` (version {version}) failed: {msgs:?}"
+            );
+            assert_eq!(msgs.last(), Some(&(b'Z', b"I".to_vec())));
+            s
+        };
+
+        let mut admin = connect_as(196610, "root");
+        for sql in [
+            "CREATE ROLE copy16_owner LOGIN",
+            "CREATE ROLE copy16_view_owner LOGIN",
+            "CREATE ROLE copy16_tbl_reader LOGIN",
+            "CREATE ROLE copy16_col_reader LOGIN",
+            "CREATE ROLE copy16_writer LOGIN",
+            "CREATE ROLE copy16_group NOLOGIN",
+            "CREATE ROLE copy16_member LOGIN",
+            "CREATE ROLE copy16_inh_group NOLOGIN",
+            "CREATE ROLE copy16_inh_member LOGIN",
+            "GRANT USAGE, CREATE ON SCHEMA public TO copy16_owner",
+            "CREATE SCHEMA copy16_ns AUTHORIZATION copy16_owner",
+            "CREATE SCHEMA \"Copy16MixedNs\" AUTHORIZATION copy16_owner",
+            "GRANT copy16_group TO copy16_member WITH INHERIT FALSE, SET TRUE",
+            "GRANT copy16_inh_group TO copy16_inh_member WITH INHERIT TRUE, SET TRUE",
+        ] {
+            io_ok(&mut admin, sql, b'I');
+        }
+
+        // Create all test objects as real non-root owner `copy16_owner`.
+        let mut owner_setup = connect_as(196610, "copy16_owner");
+        for sql in [
+            "CREATE TABLE copy16_ns.t_main (id integer PRIMARY KEY, v text, secret text)",
+            "CREATE TABLE copy16_ns.t_aux (id integer PRIMARY KEY, label text, secret text)",
+            "CREATE TABLE copy16_ns.t_empty (id integer PRIMARY KEY, v text)",
+            "CREATE TABLE copy16_ns.t_array (id integer, arr integer[])",
+            "CREATE TABLE copy16_ns.t_gen (id integer PRIMARY KEY, g integer GENERATED ALWAYS AS (id + 1) STORED)",
+            "CREATE TABLE \"Copy16MixedNs\".\"MixedTbl\" (\"MixedId\" integer PRIMARY KEY, \"MixedVal\" text, \"MixedSecret\" text)",
+            "INSERT INTO \"Copy16MixedNs\".\"MixedTbl\" VALUES (10, 'm0', 'ms0')",
+            "CREATE VIEW copy16_ns.v_pub AS SELECT id, v FROM copy16_ns.t_main",
+            "CREATE SEQUENCE copy16_ns.t_seq",
+            "CREATE INDEX copy16_ns_t_main_id_idx ON copy16_ns.t_main (id)",
+            "CREATE TABLE public.t_shadow (id integer PRIMARY KEY, src text)",
+            "INSERT INTO public.t_shadow VALUES (1, 'from_public')",
+            "CREATE TABLE copy16_ns.t_shadow (id integer PRIMARY KEY, src text)",
+            "INSERT INTO copy16_ns.t_shadow VALUES (1, 'from_ns')",
+            "INSERT INTO copy16_ns.t_aux VALUES (1, 'aux1', 'aux_sec1'), (3, 'aux3', 'aux_sec3')",
+            "INSERT INTO copy16_ns.t_gen (id) VALUES (7)",
+            "GRANT USAGE, CREATE ON SCHEMA copy16_ns TO copy16_view_owner",
+            "GRANT SELECT ON TABLE copy16_ns.t_main TO copy16_view_owner",
+        ] {
+            io_ok(&mut owner_setup, sql, b'I');
+        }
+        // Seed S0 rows into t_main via real COPY IN so NULL, empty, UTF-8,
+        // tab/comma/quote/backslash/CR/LF, and literal `\N` are stored faithfully.
+        let seed_sql = "COPY copy16_ns.t_main (id, v, secret) FROM STDIN";
+        io_send(&mut owner_setup, b'Q', &[seed_sql.as_bytes(), b"\0"].concat());
+        assert_eq!(
+            io_read(&mut owner_setup),
+            (b'G', encode_copy_in_response(3, false).unwrap())
+        );
+        let seed_payload: Vec<u8> = [
+            b"1\t\\N\tsec1\n".as_slice(),
+            b"2\t\tsec2\n".as_slice(),
+            "3\t\u{00E9}\tsec3\n".as_bytes(),
+            b"4\ta\\tb,c\"d\\\\e\\rf\\ng\tsec4\n".as_slice(),
+            b"5\t\\\\N\tsec5\n".as_slice(),
+        ]
+        .concat();
+        io_send(&mut owner_setup, b'd', &seed_payload);
+        io_send(&mut owner_setup, b'c', b"");
+        assert_eq!(
+            io_until_ready(&mut owner_setup),
+            vec![(b'C', b"COPY 5\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        io_send(&mut owner_setup, b'X', b"");
+        let mut eof = [0u8; 1];
+        assert_eq!(owner_setup.read(&mut eof).unwrap(), 0);
+
+        // Create delegated view owned by `copy16_view_owner` over `copy16_owner`'s `t_main`.
+        let mut view_owner_setup = connect_as(196610, "copy16_view_owner");
+        io_ok(
+            &mut view_owner_setup,
+            "CREATE VIEW copy16_ns.v_delegated AS SELECT id, v FROM copy16_ns.t_main",
+            b'I',
+        );
+        io_send(&mut view_owner_setup, b'X', b"");
+        assert_eq!(view_owner_setup.read(&mut eof).unwrap(), 0);
+
+        let expected_id_v: Vec<Vec<u8>> = vec![
+            b"1\t\\N\n".to_vec(),
+            b"2\t\n".to_vec(),
+            "3\t\u{00E9}\n".as_bytes().to_vec(),
+            b"4\ta\\tb,c\"d\\\\e\\rf\\ng\n".to_vec(),
+            b"5\t\\\\N\n".to_vec(),
+        ];
+        let expected_v_id: Vec<Vec<u8>> = vec![
+            b"\\N\t1\n".to_vec(),
+            b"\t2\n".to_vec(),
+            "\u{00E9}\t3\n".as_bytes().to_vec(),
+            b"a\\tb,c\"d\\\\e\\rf\\ng\t4\n".to_vec(),
+            b"\\\\N\t5\n".to_vec(),
+        ];
+        let expected_all: Vec<Vec<u8>> = vec![
+            b"1\t\\N\tsec1\n".to_vec(),
+            b"2\t\tsec2\n".to_vec(),
+            "3\t\u{00E9}\tsec3\n".as_bytes().to_vec(),
+            b"4\ta\\tb,c\"d\\\\e\\rf\\ng\tsec4\n".to_vec(),
+            b"5\t\\\\N\tsec5\n".to_vec(),
+        ];
+        let expected_id_only: Vec<Vec<u8>> = vec![
+            b"1\n".to_vec(),
+            b"2\n".to_vec(),
+            b"3\n".to_vec(),
+            b"4\n".to_vec(),
+            b"5\n".to_vec(),
+        ];
+
+        for (proto_label, version) in [("v3.0", 196608u32), ("v3.2", 196610u32)] {
+            let mut owner = connect_as(version, "copy16_owner");
+            let mut view_owner = connect_as(version, "copy16_view_owner");
+            let mut tbl_reader = connect_as(version, "copy16_tbl_reader");
+            let mut col_reader = connect_as(version, "copy16_col_reader");
+            let mut writer = connect_as(version, "copy16_writer");
+            let mut member = connect_as(version, "copy16_member");
+            let mut inh_member = connect_as(version, "copy16_inh_member");
+
+            // Reset grants cleanly at the start of each protocol round.
+            for revoke_sql in [
+                "REVOKE ALL ON TABLE copy16_ns.t_main FROM copy16_tbl_reader",
+                "REVOKE ALL ON TABLE copy16_ns.t_main FROM copy16_col_reader",
+                "REVOKE ALL ON TABLE copy16_ns.t_main FROM copy16_writer",
+                "REVOKE ALL ON TABLE copy16_ns.t_main FROM copy16_group",
+                "REVOKE ALL ON TABLE copy16_ns.t_main FROM copy16_inh_group",
+                "REVOKE ALL ON TABLE copy16_ns.t_main FROM PUBLIC",
+                "REVOKE ALL ON TABLE copy16_ns.t_aux FROM copy16_col_reader",
+                "REVOKE ALL ON TABLE copy16_ns.t_empty FROM copy16_col_reader",
+                "REVOKE ALL ON TABLE copy16_ns.v_pub FROM copy16_tbl_reader",
+                "REVOKE ALL ON TABLE copy16_ns.v_pub FROM copy16_col_reader",
+                "REVOKE USAGE ON SCHEMA copy16_ns FROM copy16_tbl_reader",
+                "REVOKE USAGE ON SCHEMA copy16_ns FROM copy16_col_reader",
+                "REVOKE USAGE ON SCHEMA copy16_ns FROM copy16_writer",
+                "REVOKE USAGE ON SCHEMA copy16_ns FROM copy16_group",
+                "REVOKE USAGE ON SCHEMA copy16_ns FROM copy16_inh_group",
+                "REVOKE USAGE ON SCHEMA copy16_ns FROM PUBLIC",
+                "GRANT SELECT ON TABLE copy16_ns.t_main TO copy16_view_owner",
+            ] {
+                io_ok(&mut owner, revoke_sql, b'I');
+            }
+            io_ok(
+                &mut view_owner,
+                "REVOKE ALL ON TABLE copy16_ns.v_delegated FROM copy16_tbl_reader",
+                b'I',
+            );
+
+            // 1. Owner (real non-root role) COPY OUT succeeds via Simple Q,
+            //    Extended P/B/D/E/S, 3-part name, column subset/reorder,
+            //    quoted/case-sensitive names, search_path, temp table shadowing,
+            //    and rejects non-table objects pre-H.
+            let (frames, cnt) = run_simple_copy_out_ok(
+                &mut owner,
+                "COPY copy16_ns.t_main (id, v, secret) TO STDOUT",
+                3,
+                b'I',
+                &format!("{proto_label}/owner_table_simple"),
+            );
+            assert_eq!(cnt, 5);
+            assert_eq!(multiset(frames), multiset(expected_all.clone()));
+
+            let (frames_3p, cnt_3p) = run_simple_copy_out_ok(
+                &mut owner,
+                "COPY pg_copy_16_db.copy16_ns.t_main (v, id) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/owner_3part_reordered"),
+            );
+            assert_eq!(cnt_3p, 5);
+            assert_eq!(multiset(frames_3p), multiset(expected_v_id.clone()));
+
+            let (frames_q, cnt_q) = run_simple_copy_out_ok(
+                &mut owner,
+                "COPY (SELECT id, v, secret FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                3,
+                b'I',
+                &format!("{proto_label}/owner_query_simple"),
+            );
+            assert_eq!(cnt_q, 5);
+            assert_eq!(frames_q, expected_all);
+
+            ext_prepare_bind_describe(
+                &mut owner,
+                "st_owner_tbl",
+                "p_owner_tbl",
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                &format!("{proto_label}/owner_table_ext"),
+            );
+            let (frames_ext, cnt_ext) = ext_execute_copy_out_ok(
+                &mut owner,
+                "p_owner_tbl",
+                2,
+                b'I',
+                &format!("{proto_label}/owner_table_ext"),
+            );
+            assert_eq!(cnt_ext, 5);
+            assert_eq!(multiset(frames_ext), multiset(expected_id_v.clone()));
+            ext_close(&mut owner, b'S', "st_owner_tbl");
+
+            ext_prepare_bind_describe(
+                &mut owner,
+                "st_owner_qry",
+                "p_owner_qry",
+                "COPY (SELECT id, v FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                &format!("{proto_label}/owner_query_ext"),
+            );
+            let (frames_qext, cnt_qext) = ext_execute_copy_out_ok(
+                &mut owner,
+                "p_owner_qry",
+                2,
+                b'I',
+                &format!("{proto_label}/owner_query_ext"),
+            );
+            assert_eq!(cnt_qext, 5);
+            assert_eq!(frames_qext, expected_id_v);
+            ext_close(&mut owner, b'S', "st_owner_qry");
+
+            // Quoted/case-sensitive schema, table, and columns.
+            let (mixed_frames, _) = run_simple_copy_out_ok(
+                &mut owner,
+                "COPY \"Copy16MixedNs\".\"MixedTbl\" (\"MixedId\", \"MixedVal\") TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/quoted_case_ok"),
+            );
+            assert_eq!(mixed_frames, vec![b"10\tm0\n".to_vec()]);
+            assert_copy_out_rejected_pre_h(
+                &mut owner,
+                "COPY \"Copy16MixedNs\".\"MixedTbl\" (mixedid, \"MixedVal\") TO STDOUT",
+                "42703",
+                b'I',
+                &format!("{proto_label}/unquoted_col_case_mismatch"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut owner,
+                "COPY copy16mixedns.mixedtbl TO STDOUT",
+                "42P01",
+                b'I',
+                &format!("{proto_label}/unquoted_rel_case_mismatch"),
+            );
+
+            // search_path precedence and local temp table shadowing.
+            io_ok(&mut owner, "SET search_path TO copy16_ns, public", b'I');
+            let (sp_ns, _) = run_simple_copy_out_ok(
+                &mut owner,
+                "COPY t_shadow (id, src) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/search_path_ns_first"),
+            );
+            assert_eq!(sp_ns, vec![b"1\tfrom_ns\n".to_vec()]);
+            io_ok(&mut owner, "SET search_path TO public, copy16_ns", b'I');
+            let (sp_pub, _) = run_simple_copy_out_ok(
+                &mut owner,
+                "COPY t_shadow (id, src) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/search_path_public_first"),
+            );
+            assert_eq!(sp_pub, vec![b"1\tfrom_public\n".to_vec()]);
+
+            io_ok(
+                &mut owner,
+                "CREATE TEMP TABLE t_shadow (id integer PRIMARY KEY, src text)",
+                b'I',
+            );
+            io_ok(&mut owner, "INSERT INTO t_shadow VALUES (9, 'from_temp')", b'I');
+            let (tmp_unqual, _) = run_simple_copy_out_ok(
+                &mut owner,
+                "COPY t_shadow (id, src) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/temp_unqual"),
+            );
+            assert_eq!(tmp_unqual, vec![b"9\tfrom_temp\n".to_vec()]);
+            let (tmp_pg, _) = run_simple_copy_out_ok(
+                &mut owner,
+                "COPY pg_temp.t_shadow (id, src) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/temp_pg_temp"),
+            );
+            assert_eq!(tmp_pg, vec![b"9\tfrom_temp\n".to_vec()]);
+            io_ok(&mut owner, "DROP TABLE t_shadow", b'I');
+
+            // Non-table & unknown-object rejections pre-H.
+            for (case_name, bad_sql, expected_state) in [
+                ("view_table_form", "COPY copy16_ns.v_pub TO STDOUT", "42809"),
+                ("sequence", "COPY copy16_ns.t_seq TO STDOUT", "42809"),
+                (
+                    "index",
+                    "COPY copy16_ns.copy16_ns_t_main_id_idx TO STDOUT",
+                    "42809",
+                ),
+                (
+                    "pg_catalog_table",
+                    "COPY pg_catalog.pg_class TO STDOUT",
+                    "0A000",
+                ),
+                (
+                    "pg_catalog_view",
+                    "COPY pg_catalog.pg_indexes TO STDOUT",
+                    "42809",
+                ),
+                (
+                    "info_schema_view",
+                    "COPY information_schema.tables TO STDOUT",
+                    "42809",
+                ),
+                (
+                    "unknown_table",
+                    "COPY copy16_ns.no_such_table TO STDOUT",
+                    "42P01",
+                ),
+                (
+                    "unknown_column",
+                    "COPY copy16_ns.t_main (no_such_col) TO STDOUT",
+                    "42703",
+                ),
+                (
+                    "duplicate_column",
+                    "COPY copy16_ns.t_main (id, id) TO STDOUT",
+                    "42701",
+                ),
+                (
+                    "cross_db_3part",
+                    "COPY other_db.copy16_ns.t_main TO STDOUT",
+                    "0A000",
+                ),
+                (
+                    "generated_col_owner",
+                    "COPY copy16_ns.t_gen (id, g) TO STDOUT",
+                    "0A000",
+                ),
+            ] {
+                assert_copy_out_rejected_pre_h(
+                    &mut owner,
+                    bad_sql,
+                    expected_state,
+                    b'I',
+                    &format!("{proto_label}/obj_reject/{case_name}"),
+                );
+            }
+            io_ok(&mut owner, "BEGIN", b'T');
+            assert_copy_out_rejected_pre_h(
+                &mut owner,
+                "COPY copy16_ns.v_pub TO STDOUT",
+                "42809",
+                b'E',
+                &format!("{proto_label}/obj_reject/view_in_tx"),
+            );
+            io_ok(&mut owner, "ROLLBACK", b'I');
+
+            // 2. Non-SELECT privileges (`INSERT, UPDATE, DELETE` only) rejected
+            //    pre-H with 42501 on BOTH table & query forms, and permission
+            //    gate precedes type/generated-column 0A000 gates.
+            io_ok(
+                &mut owner,
+                "GRANT USAGE ON SCHEMA copy16_ns TO copy16_writer",
+                b'I',
+            );
+            io_ok(
+                &mut owner,
+                "GRANT INSERT, UPDATE, DELETE ON TABLE copy16_ns.t_main TO copy16_writer",
+                b'I',
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut writer,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/writer_no_select_table"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut writer,
+                "COPY (SELECT id, v FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/writer_no_select_query"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut writer,
+                "COPY copy16_ns.t_array TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/writer_array_acl_before_0a000"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut writer,
+                "COPY copy16_ns.t_gen (id, g) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/writer_gen_acl_before_0a000"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut writer,
+                "COPY (SELECT id, arr FROM copy16_ns.t_array) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/writer_query_array_acl_before_0a000"),
+            );
+            // Explicit transaction T -> E -> 25P02 -> ROLLBACK -> I recovery.
+            io_ok(&mut writer, "BEGIN", b'T');
+            assert_copy_out_rejected_pre_h(
+                &mut writer,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                "42501",
+                b'E',
+                &format!("{proto_label}/writer_no_select_in_tx"),
+            );
+            let aborted = io_query(&mut writer, "SELECT 1");
+            assert_eq!(error_state(&aborted[0].1), Some("25P02"));
+            assert_eq!(aborted.last(), Some(&(b'Z', b"E".to_vec())));
+            io_ok(&mut writer, "ROLLBACK", b'I');
+
+            // 3. Table-level SELECT grant, schema USAGE gate, and REVOKE
+            //    invalidating already-prepared Extended COPY OUT statements.
+            assert_copy_out_rejected_pre_h(
+                &mut tbl_reader,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/tbl_reader_no_schema_usage_table"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut tbl_reader,
+                "COPY (SELECT id, v FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/tbl_reader_no_schema_usage_query"),
+            );
+
+            io_ok(
+                &mut owner,
+                "GRANT USAGE ON SCHEMA copy16_ns TO copy16_tbl_reader",
+                b'I',
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut tbl_reader,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/tbl_reader_no_table_select_table"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut tbl_reader,
+                "COPY (SELECT id, v FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/tbl_reader_no_table_select_query"),
+            );
+
+            io_ok(
+                &mut owner,
+                "GRANT SELECT ON TABLE copy16_ns.t_main TO copy16_tbl_reader",
+                b'I',
+            );
+            let (tr_tbl, _) = run_simple_copy_out_ok(
+                &mut tbl_reader,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/tbl_reader_granted_table_simple"),
+            );
+            assert_eq!(multiset(tr_tbl), multiset(expected_id_v.clone()));
+            let (tr_qry, _) = run_simple_copy_out_ok(
+                &mut tbl_reader,
+                "COPY (SELECT id, v FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/tbl_reader_granted_query_simple"),
+            );
+            assert_eq!(tr_qry, expected_id_v);
+
+            // Prepare & execute BOTH table and query COPY OUT via Extended protocol.
+            ext_prepare_bind_describe(
+                &mut tbl_reader,
+                "st_tbl_out",
+                "p_tbl_out_1",
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                &format!("{proto_label}/tbl_reader_granted_table_ext"),
+            );
+            let (tr_tbl_ext, _) = ext_execute_copy_out_ok(
+                &mut tbl_reader,
+                "p_tbl_out_1",
+                2,
+                b'I',
+                &format!("{proto_label}/tbl_reader_granted_table_ext"),
+            );
+            assert_eq!(multiset(tr_tbl_ext), multiset(expected_id_v.clone()));
+
+            ext_prepare_bind_describe(
+                &mut tbl_reader,
+                "st_qry_out",
+                "p_qry_out_1",
+                "COPY (SELECT id, v FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                &format!("{proto_label}/tbl_reader_granted_query_ext"),
+            );
+            let (tr_qry_ext, _) = ext_execute_copy_out_ok(
+                &mut tbl_reader,
+                "p_qry_out_1",
+                2,
+                b'I',
+                &format!("{proto_label}/tbl_reader_granted_query_ext"),
+            );
+            assert_eq!(tr_qry_ext, expected_id_v);
+
+            // REVOKE SELECT -> Simple Q AND re-executing prepared `st_tbl_out`
+            // and `st_qry_out` MUST fail with 42501 pre-H (zero rows leaked!).
+            io_ok(
+                &mut owner,
+                "REVOKE SELECT ON TABLE copy16_ns.t_main FROM copy16_tbl_reader",
+                b'I',
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut tbl_reader,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/tbl_reader_revoked_table_simple"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut tbl_reader,
+                "COPY (SELECT id, v FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/tbl_reader_revoked_query_simple"),
+            );
+            ext_expect_rejected_pre_h(
+                &mut tbl_reader,
+                "st_tbl_out",
+                "p_tbl_out_revoked",
+                "42501",
+                b'I',
+                &format!("{proto_label}/tbl_reader_revoked_table_ext"),
+            );
+            ext_expect_rejected_pre_h(
+                &mut tbl_reader,
+                "st_qry_out",
+                "p_qry_out_revoked",
+                "42501",
+                b'I',
+                &format!("{proto_label}/tbl_reader_revoked_query_ext"),
+            );
+            // Extended rejection inside BEGIN transitions T -> E cleanly.
+            io_ok(&mut tbl_reader, "BEGIN", b'T');
+            ext_expect_rejected_pre_h(
+                &mut tbl_reader,
+                "st_qry_out",
+                "p_qry_out_revoked_tx",
+                "42501",
+                b'E',
+                &format!("{proto_label}/tbl_reader_revoked_query_ext_tx"),
+            );
+            io_ok(&mut tbl_reader, "ROLLBACK", b'I');
+            ext_close(&mut tbl_reader, b'S', "st_tbl_out");
+            ext_close(&mut tbl_reader, b'S', "st_qry_out");
+
+            // Re-grant table SELECT, then REVOKE schema USAGE:
+            // explicit `copy16_ns.t_main` -> 42501; search_path unqualified -> 42P01.
+            io_ok(
+                &mut owner,
+                "GRANT SELECT ON TABLE copy16_ns.t_main TO copy16_tbl_reader",
+                b'I',
+            );
+            io_ok(
+                &mut owner,
+                "REVOKE USAGE ON SCHEMA copy16_ns FROM copy16_tbl_reader",
+                b'I',
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut tbl_reader,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/tbl_reader_revoked_schema_explicit_table"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut tbl_reader,
+                "COPY (SELECT id, v FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/tbl_reader_revoked_schema_explicit_query"),
+            );
+            io_ok(&mut tbl_reader, "SET search_path TO copy16_ns", b'I');
+            assert_copy_out_rejected_pre_h(
+                &mut tbl_reader,
+                "COPY t_main (id, v) TO STDOUT",
+                "42P01",
+                b'I',
+                &format!("{proto_label}/tbl_reader_revoked_schema_search_path_table"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut tbl_reader,
+                "COPY (SELECT id, v FROM t_main ORDER BY id) TO STDOUT",
+                "42P01",
+                b'I',
+                &format!("{proto_label}/tbl_reader_revoked_schema_search_path_query"),
+            );
+            io_ok(&mut tbl_reader, "SET search_path TO public", b'I');
+            io_ok(
+                &mut owner,
+                "REVOKE SELECT ON TABLE copy16_ns.t_main FROM copy16_tbl_reader",
+                b'I',
+            );
+
+            // 4. Column-level SELECT ONLY grant & revoke (table + query forms:
+            //    WHERE, ORDER BY, JOIN ON/USING, subqueries, CTEs, UNION ALL).
+            io_ok(
+                &mut owner,
+                "GRANT USAGE ON SCHEMA copy16_ns TO copy16_col_reader",
+                b'I',
+            );
+            io_ok(
+                &mut owner,
+                "GRANT SELECT (id, v) ON TABLE copy16_ns.t_main TO copy16_col_reader",
+                b'I',
+            );
+            io_ok(
+                &mut owner,
+                "GRANT SELECT (id, label) ON TABLE copy16_ns.t_aux TO copy16_col_reader",
+                b'I',
+            );
+            io_ok(
+                &mut owner,
+                "GRANT SELECT (id) ON TABLE copy16_ns.t_empty TO copy16_col_reader",
+                b'I',
+            );
+
+            // 4a. Table form column subset OK; ungranted `secret` and full-table denied pre-H.
+            let (col_tbl_ok, _) = run_simple_copy_out_ok(
+                &mut col_reader,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/col_reader_table_subset_ok"),
+            );
+            assert_eq!(multiset(col_tbl_ok), multiset(expected_id_v.clone()));
+            let (col_tbl_reord, _) = run_simple_copy_out_ok(
+                &mut col_reader,
+                "COPY copy16_ns.t_main (v, id) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/col_reader_table_reordered_ok"),
+            );
+            assert_eq!(multiset(col_tbl_reord), multiset(expected_v_id.clone()));
+            for (case_name, bad_sql) in [
+                (
+                    "table_with_secret",
+                    "COPY copy16_ns.t_main (id, v, secret) TO STDOUT",
+                ),
+                ("table_implicit_all", "COPY copy16_ns.t_main TO STDOUT"),
+                ("table_only_secret", "COPY copy16_ns.t_main (secret) TO STDOUT"),
+                (
+                    "query_star",
+                    "COPY (SELECT * FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                ),
+                (
+                    "query_where_secret",
+                    "COPY (SELECT id FROM copy16_ns.t_main WHERE secret = 'sec1') TO STDOUT",
+                ),
+                (
+                    "query_order_by_secret",
+                    "COPY (SELECT id FROM copy16_ns.t_main ORDER BY secret) TO STDOUT",
+                ),
+                (
+                    "query_join_on_left_secret",
+                    "COPY (SELECT m.id, a.label FROM copy16_ns.t_main m JOIN copy16_ns.t_aux a ON m.id = a.id AND m.secret = 'sec1') TO STDOUT",
+                ),
+                (
+                    "query_join_where_right_secret",
+                    "COPY (SELECT m.id, a.label FROM copy16_ns.t_main m JOIN copy16_ns.t_aux a ON m.id = a.id WHERE a.secret = 'aux_sec1') TO STDOUT",
+                ),
+                (
+                    "query_join_using_secret",
+                    "COPY (SELECT m.id FROM copy16_ns.t_main m JOIN copy16_ns.t_aux a USING (secret)) TO STDOUT",
+                ),
+                (
+                    "query_cte_secret",
+                    "COPY (WITH c AS (SELECT id, secret FROM copy16_ns.t_main) SELECT id FROM c) TO STDOUT",
+                ),
+                (
+                    "query_unused_cte_denied_tbl",
+                    "COPY (WITH unused_cte AS (SELECT id FROM copy16_ns.t_array) SELECT 1) TO STDOUT",
+                ),
+                (
+                    "query_where_false_exists_denied_tbl",
+                    "COPY (SELECT id FROM copy16_ns.t_main WHERE false AND EXISTS (SELECT 1 FROM copy16_ns.t_array)) TO STDOUT",
+                ),
+                (
+                    "query_empty_outer_scalar_subquery_denied_tbl",
+                    "COPY (SELECT id, (SELECT id FROM copy16_ns.t_array LIMIT 1) FROM copy16_ns.t_empty) TO STDOUT",
+                ),
+                (
+                    "query_union_denied_branch",
+                    "COPY (SELECT id FROM copy16_ns.t_main WHERE id = 1 UNION ALL SELECT id FROM copy16_ns.t_array) TO STDOUT",
+                ),
+            ] {
+                assert_copy_out_rejected_pre_h(
+                    &mut col_reader,
+                    bad_sql,
+                    "42501",
+                    b'I',
+                    &format!("{proto_label}/col_reader_deny/{case_name}"),
+                );
+            }
+
+            // 4b. Allowed query forms with column-level SELECT:
+            //     basic SELECT, COUNT(*), SELECT 1, JOIN, used CTE, shadowing CTE.
+            let (col_qry_ok, _) = run_simple_copy_out_ok(
+                &mut col_reader,
+                "COPY (SELECT id, v FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/col_reader_query_subset_ok"),
+            );
+            assert_eq!(col_qry_ok, expected_id_v);
+            let (cnt_star, _) = run_simple_copy_out_ok(
+                &mut col_reader,
+                "COPY (SELECT count(*) FROM copy16_ns.t_main) TO STDOUT",
+                1,
+                b'I',
+                &format!("{proto_label}/col_reader_count_star_ok"),
+            );
+            assert_eq!(cnt_star, vec![b"5\n".to_vec()]);
+            let (join_ok, _) = run_simple_copy_out_ok(
+                &mut col_reader,
+                "COPY (SELECT m.id, m.v, a.label FROM copy16_ns.t_main m JOIN copy16_ns.t_aux a ON m.id = a.id ORDER BY m.id) TO STDOUT",
+                3,
+                b'I',
+                &format!("{proto_label}/col_reader_join_ok"),
+            );
+            assert_eq!(
+                join_ok,
+                vec![b"1\t\\N\taux1\n".to_vec(), "3\t\u{00E9}\taux3\n".as_bytes().to_vec()]
+            );
+            let (cte_ok, _) = run_simple_copy_out_ok(
+                &mut col_reader,
+                "COPY (WITH c AS (SELECT id, v FROM copy16_ns.t_main WHERE id <= 2) SELECT id, v FROM c ORDER BY id) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/col_reader_cte_ok"),
+            );
+            assert_eq!(cte_ok, vec![b"1\t\\N\n".to_vec(), b"2\t\n".to_vec()]);
+            let (cte_shadow, _) = run_simple_copy_out_ok(
+                &mut col_reader,
+                "COPY (WITH t_array AS (SELECT 42 AS id) SELECT id FROM t_array) TO STDOUT",
+                1,
+                b'I',
+                &format!("{proto_label}/col_reader_cte_shadows_denied_tbl"),
+            );
+            assert_eq!(cte_shadow, vec![b"42\n".to_vec()]);
+
+            // 4c. Scoped subquery column check: grant full SELECT on `t_aux`,
+            //     keep ONLY `(id, v)` on `t_main`.
+            //     Inner `SELECT *` / inner `secret` on `t_aux` must NOT bleed into
+            //     outer `t_main`, while correlated `m.secret` MUST still be denied!
+            io_ok(
+                &mut owner,
+                "GRANT SELECT ON TABLE copy16_ns.t_aux TO copy16_col_reader",
+                b'I',
+            );
+            let (subq_star_ok, _) = run_simple_copy_out_ok(
+                &mut col_reader,
+                "COPY (SELECT m.id FROM copy16_ns.t_main m WHERE EXISTS (SELECT * FROM copy16_ns.t_aux a WHERE a.id = m.id) ORDER BY m.id) TO STDOUT",
+                1,
+                b'I',
+                &format!("{proto_label}/col_reader_inner_star_no_bleed"),
+            );
+            assert_eq!(subq_star_ok, vec![b"1\n".to_vec(), b"3\n".to_vec()]);
+            let (subq_secret_ok, _) = run_simple_copy_out_ok(
+                &mut col_reader,
+                "COPY (SELECT m.id FROM copy16_ns.t_main m WHERE m.id IN (SELECT id FROM copy16_ns.t_aux WHERE secret = 'aux_sec1') ORDER BY m.id) TO STDOUT",
+                1,
+                b'I',
+                &format!("{proto_label}/col_reader_inner_unqual_secret_no_bleed"),
+            );
+            assert_eq!(subq_secret_ok, vec![b"1\n".to_vec()]);
+            assert_copy_out_rejected_pre_h(
+                &mut col_reader,
+                "COPY (SELECT m.id FROM copy16_ns.t_main m WHERE EXISTS (SELECT 1 FROM copy16_ns.t_aux a WHERE a.secret = m.secret)) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/col_reader_correlated_outer_secret_denied"),
+            );
+
+            // 4d. Partial column revoke: revoke `v`, `(id, v)` fails, `(id)` still works.
+            io_ok(
+                &mut owner,
+                "REVOKE SELECT (v) ON TABLE copy16_ns.t_main FROM copy16_col_reader",
+                b'I',
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut col_reader,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/col_reader_revoked_v_table"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut col_reader,
+                "COPY (SELECT id, v FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/col_reader_revoked_v_query"),
+            );
+            let (id_only_tbl, _) = run_simple_copy_out_ok(
+                &mut col_reader,
+                "COPY copy16_ns.t_main (id) TO STDOUT",
+                1,
+                b'I',
+                &format!("{proto_label}/col_reader_id_still_ok_table"),
+            );
+            assert_eq!(multiset(id_only_tbl), multiset(expected_id_only.clone()));
+            let (id_only_qry, _) = run_simple_copy_out_ok(
+                &mut col_reader,
+                "COPY (SELECT id FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                1,
+                b'I',
+                &format!("{proto_label}/col_reader_id_still_ok_query"),
+            );
+            assert_eq!(id_only_qry, expected_id_only);
+
+            // Revoke remaining column `id` -> both `(id)` and `count(*)` denied pre-H.
+            io_ok(
+                &mut owner,
+                "REVOKE SELECT (id) ON TABLE copy16_ns.t_main FROM copy16_col_reader",
+                b'I',
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut col_reader,
+                "COPY copy16_ns.t_main (id) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/col_reader_revoked_all_table"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut col_reader,
+                "COPY (SELECT count(*) FROM copy16_ns.t_main) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/col_reader_revoked_all_count_star"),
+            );
+
+            // 5. PG View SECURITY DEFINER (view owner vs caller semantics):
+            //    - caller without view grant -> 42501 pre-H
+            //    - caller WITH view grant (NO base table grant) -> SUCCEEDS!
+            //    - caller WITH column-only view grant -> subset OK, ungranted col 42501
+            //    - revoking base table SELECT from delegated view owner -> 42501 pre-H
+            io_ok(
+                &mut owner,
+                "GRANT USAGE ON SCHEMA copy16_ns TO copy16_tbl_reader",
+                b'I',
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut tbl_reader,
+                "COPY (SELECT id, v FROM copy16_ns.v_pub ORDER BY id) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/view_denied_without_grant"),
+            );
+            io_ok(
+                &mut owner,
+                "GRANT SELECT ON TABLE copy16_ns.v_pub TO copy16_tbl_reader",
+                b'I',
+            );
+            let (view_ok, _) = run_simple_copy_out_ok(
+                &mut tbl_reader,
+                "COPY (SELECT id, v FROM copy16_ns.v_pub ORDER BY id) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/view_owner_definer_allows_caller"),
+            );
+            assert_eq!(view_ok, expected_id_v);
+            // Direct base table access remains denied for caller.
+            assert_copy_out_rejected_pre_h(
+                &mut tbl_reader,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/view_caller_still_denied_base_table"),
+            );
+            // Column-level SELECT on view.
+            io_ok(
+                &mut owner,
+                "GRANT SELECT (id) ON TABLE copy16_ns.v_pub TO copy16_col_reader",
+                b'I',
+            );
+            let (view_col_ok, _) = run_simple_copy_out_ok(
+                &mut col_reader,
+                "COPY (SELECT id FROM copy16_ns.v_pub ORDER BY id) TO STDOUT",
+                1,
+                b'I',
+                &format!("{proto_label}/view_col_grant_id_ok"),
+            );
+            assert_eq!(view_col_ok, expected_id_only);
+            assert_copy_out_rejected_pre_h(
+                &mut col_reader,
+                "COPY (SELECT id, v FROM copy16_ns.v_pub ORDER BY id) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/view_col_grant_v_denied"),
+            );
+            // Delegated view: succeeds while view owner has base SELECT; fails
+            // once base SELECT is revoked from view owner (even with WHERE false!).
+            io_ok(
+                &mut view_owner,
+                "GRANT SELECT ON TABLE copy16_ns.v_delegated TO copy16_tbl_reader",
+                b'I',
+            );
+            let (del_ok, _) = run_simple_copy_out_ok(
+                &mut tbl_reader,
+                "COPY (SELECT id, v FROM copy16_ns.v_delegated ORDER BY id) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/delegated_view_ok_before_owner_revoke"),
+            );
+            assert_eq!(del_ok, expected_id_v);
+            io_ok(
+                &mut owner,
+                "REVOKE SELECT ON TABLE copy16_ns.t_main FROM copy16_view_owner",
+                b'I',
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut tbl_reader,
+                "COPY (SELECT id, v FROM copy16_ns.v_delegated ORDER BY id) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/delegated_view_denied_after_owner_revoke"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut tbl_reader,
+                "COPY (SELECT id, v FROM copy16_ns.v_delegated WHERE false) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/delegated_view_where_false_denied_after_owner_revoke"),
+            );
+
+            // 6. SET ROLE / RESET ROLE (NOINHERIT), INHERIT TRUE, and PUBLIC grants.
+            io_ok(
+                &mut owner,
+                "GRANT USAGE ON SCHEMA copy16_ns TO copy16_group",
+                b'I',
+            );
+            io_ok(
+                &mut owner,
+                "GRANT SELECT ON TABLE copy16_ns.t_main TO copy16_group",
+                b'I',
+            );
+            // Before SET ROLE, NOINHERIT member is denied on both table & query forms.
+            assert_copy_out_rejected_pre_h(
+                &mut member,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/member_before_set_role_table"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut member,
+                "COPY (SELECT id, v FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/member_before_set_role_query"),
+            );
+            // After SET ROLE copy16_group, both Simple & Extended succeed.
+            io_ok(&mut member, "SET ROLE copy16_group", b'I');
+            let (mem_tbl, _) = run_simple_copy_out_ok(
+                &mut member,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/member_after_set_role_table"),
+            );
+            assert_eq!(multiset(mem_tbl), multiset(expected_id_v.clone()));
+            ext_prepare_bind_describe(
+                &mut member,
+                "st_mem_qry",
+                "p_mem_qry_1",
+                "COPY (SELECT id, v FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                &format!("{proto_label}/member_after_set_role_query_ext"),
+            );
+            let (mem_qry_ext, _) = ext_execute_copy_out_ok(
+                &mut member,
+                "p_mem_qry_1",
+                2,
+                b'I',
+                &format!("{proto_label}/member_after_set_role_query_ext"),
+            );
+            assert_eq!(mem_qry_ext, expected_id_v);
+            // After RESET ROLE, Simple AND re-executing prepared `st_mem_qry` deny pre-H!
+            io_ok(&mut member, "RESET ROLE", b'I');
+            assert_copy_out_rejected_pre_h(
+                &mut member,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/member_after_reset_role_table"),
+            );
+            ext_expect_rejected_pre_h(
+                &mut member,
+                "st_mem_qry",
+                "p_mem_qry_reset",
+                "42501",
+                b'I',
+                &format!("{proto_label}/member_after_reset_role_query_ext"),
+            );
+            ext_close(&mut member, b'S', "st_mem_qry");
+
+            // INHERIT TRUE group membership automatically authorizes & revokes.
+            io_ok(
+                &mut owner,
+                "GRANT USAGE ON SCHEMA copy16_ns TO copy16_inh_group",
+                b'I',
+            );
+            io_ok(
+                &mut owner,
+                "GRANT SELECT ON TABLE copy16_ns.t_main TO copy16_inh_group",
+                b'I',
+            );
+            let (inh_tbl, _) = run_simple_copy_out_ok(
+                &mut inh_member,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/inherit_member_table_ok"),
+            );
+            assert_eq!(multiset(inh_tbl), multiset(expected_id_v.clone()));
+            let (inh_qry, _) = run_simple_copy_out_ok(
+                &mut inh_member,
+                "COPY (SELECT id, v FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/inherit_member_query_ok"),
+            );
+            assert_eq!(inh_qry, expected_id_v);
+            io_ok(
+                &mut owner,
+                "REVOKE SELECT ON TABLE copy16_ns.t_main FROM copy16_inh_group",
+                b'I',
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut inh_member,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/inherit_member_revoked_table"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut inh_member,
+                "COPY (SELECT id, v FROM copy16_ns.t_main ORDER BY id) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/inherit_member_revoked_query"),
+            );
+
+            // PUBLIC SELECT grant & revoke.
+            io_ok(
+                &mut owner,
+                "GRANT SELECT ON TABLE copy16_ns.t_main TO PUBLIC",
+                b'I',
+            );
+            let (pub_ok, _) = run_simple_copy_out_ok(
+                &mut writer,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                2,
+                b'I',
+                &format!("{proto_label}/public_grant_ok"),
+            );
+            assert_eq!(multiset(pub_ok), multiset(expected_id_v.clone()));
+            io_ok(
+                &mut owner,
+                "REVOKE SELECT ON TABLE copy16_ns.t_main FROM PUBLIC",
+                b'I',
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut writer,
+                "COPY copy16_ns.t_main (id, v) TO STDOUT",
+                "42501",
+                b'I',
+                &format!("{proto_label}/public_revoked_denied"),
+            );
+
+            for sock in [
+                &mut owner,
+                &mut view_owner,
+                &mut tbl_reader,
+                &mut col_reader,
+                &mut writer,
+                &mut member,
+                &mut inh_member,
+            ] {
+                io_send(sock, b'X', b"");
+                assert_eq!(sock.read(&mut eof).unwrap(), 0);
+            }
+        }
+
+        io_send(&mut admin, b'X', b"");
+        assert_eq!(admin.read(&mut eof).unwrap(), 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while service.resource_counts().1 != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "Part 1 PG socket cleanup timed out: {:?}",
+                service.resource_counts()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(_guard);
+        assert_eq!(service.resource_counts(), (0, 0, 0));
+    }
+
+    // =========================================================================
+    // Part 2: Real TLS + SCRAM-SHA-256 non-root authentication (`SecureUnsupported`)
+    //         proving authenticated session identity flows into table & query
+    //         COPY OUT SELECT ACL gates without falling back to dev `root`.
+    // =========================================================================
+    {
+        let (domain, native) = CreateAnalyzeSession().unwrap();
+        crate::pg_conn_test::import_scram_user(&native, "copy16_scram_reader");
+        crate::pg_conn_test::import_scram_user(&native, "copy16_scram_col_reader");
+        crate::pg_conn_test::import_scram_user(&native, "copy16_scram_denied");
+
+        let mut pg_admin = ConcreteSession::new_with_dialect(domain.clone(), SqlDialect::PostgreSQL);
+        pg_admin.SetAuthenticatedUser("root".into(), true);
+        pg_admin.execute("CREATE DATABASE pg_copy_16_scram").unwrap();
+        pg_admin.execute("USE pg_copy_16_scram").unwrap();
+        pg_admin
+            .pg_schema_command(&PgSchemaCommand::Owner {
+                schema: "public".into(),
+                owner: "root".into(),
+            })
+            .unwrap();
+        for user in [
+            "copy16_scram_reader",
+            "copy16_scram_col_reader",
+            "copy16_scram_denied",
+        ] {
+            pg_admin.pg_database_role_id(user).unwrap();
+        }
+        pg_admin
+            .execute(
+                "CREATE TABLE scram_out_t (id integer PRIMARY KEY, v text, secret text)",
+            )
+            .unwrap();
+        pg_admin
+            .execute(
+                "INSERT INTO scram_out_t VALUES (1, 'scram_a', 'top_secret_1'), (2, 'scram_b', 'top_secret_2')",
+            )
+            .unwrap();
+        for user in [
+            "copy16_scram_reader",
+            "copy16_scram_col_reader",
+            "copy16_scram_denied",
+        ] {
+            pg_admin
+                .pg_database_facts(Some(&PgDatabaseCommand::Privileges {
+                    database: "pg_copy_16_scram".into(),
+                    role: user.into(),
+                    public: false,
+                    privileges: "CONNECT".into(),
+                    grant: true,
+                    grant_option: false,
+                    cascade: false,
+                }))
+                .unwrap();
+            pg_admin
+                .pg_schema_privilege_command(&PgSchemaCommand::Privileges {
+                    schema: "public".into(),
+                    grantee: user.into(),
+                    public: false,
+                    privileges: "USAGE".into(),
+                    grant: true,
+                    grant_option: false,
+                    cascade: false,
+                })
+                .unwrap();
+        }
+        pg_admin
+            .pg_schema_privilege_command(&PgSchemaCommand::TablePrivileges {
+                sequence: false,
+                columns: Vec::new(),
+                schema: Some("public".into()),
+                table: "scram_out_t".into(),
+                grantee: "copy16_scram_reader".into(),
+                public: false,
+                privileges: "SELECT".into(),
+                grant: true,
+                grant_option: false,
+                cascade: false,
+            })
+            .unwrap();
+        pg_admin
+            .pg_schema_privilege_command(&PgSchemaCommand::TablePrivileges {
+                sequence: false,
+                columns: vec!["id".into(), "v".into()],
+                schema: Some("public".into()),
+                table: "scram_out_t".into(),
+                grantee: "copy16_scram_col_reader".into(),
+                public: false,
+                privileges: "SELECT".into(),
+                grant: true,
+                grant_option: false,
+                cascade: false,
+            })
+            .unwrap();
+
+        let certificates = CertificateDirectory::self_signed();
+        let cert = certificates.0.join("cert.pem");
+        let key = certificates.0.join("key.pem");
+        let client_tls = client_config(&cert);
+        let config = listener_config(&cert, &key);
+        let driver = Arc::new(ObservedDriver::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::SecureUnsupported,
+        )));
+        let ids = Arc::new(ObservedConnectionDomain::new(Arc::new(
+            CanonicalConnectionDomain::new(domain.clone()),
+        )));
+        let server = start_server_with_runtime(config, driver, ids.clone());
+        let addr = server.0.postgres_listener_addr().unwrap();
+        let pg_service = server.0.postgres_service_for_test();
+
+        let scram_connect = |user: &str| {
+            let mut socket = tls_connect(addr, &client_tls);
+            let mut startup = 196610u32.to_be_bytes().to_vec();
+            startup.extend_from_slice(
+                format!("user\0{user}\0database\0pg_copy_16_scram\0\0").as_bytes(),
+            );
+            socket
+                .write_all(&((startup.len() + 4) as u32).to_be_bytes())
+                .unwrap();
+            socket.write_all(&startup).unwrap();
+            socket.flush().unwrap();
+
+            let (tag, body) = io_read(&mut socket);
+            assert_eq!(tag, b'R', "expected AuthenticationSASL for `{user}`");
+            assert_eq!(u32::from_be_bytes(body[..4].try_into().unwrap()), 10);
+            assert_eq!(&body[4..], b"SCRAM-SHA-256\0\0");
+
+            let gs2 = "n,,";
+            let first_bare = format!("n={user},r=copy16-nonce");
+            let first_msg = format!("{gs2}{first_bare}");
+            let mut initial = b"SCRAM-SHA-256\0".to_vec();
+            initial.extend_from_slice(&(first_msg.len() as u32).to_be_bytes());
+            initial.extend_from_slice(first_msg.as_bytes());
+            io_send(&mut socket, b'p', &initial);
+
+            let (tag, body) = io_read(&mut socket);
+            assert_eq!(tag, b'R', "expected AuthenticationSASLContinue for `{user}`");
+            assert_eq!(u32::from_be_bytes(body[..4].try_into().unwrap()), 11);
+            let server_first = String::from_utf8(body[4..].to_vec()).unwrap();
+            let fields: Vec<_> = server_first.split(',').collect();
+            assert_eq!(fields.len(), 3);
+            let nonce = fields[0].strip_prefix("r=").unwrap();
+            let salt = fields[1].strip_prefix("s=").unwrap();
+            let final_bare = format!("c={},r={nonce}", STANDARD.encode(gs2));
+            let transcript = format!("{first_bare},{server_first},{final_bare}");
+            let mut salted = [0u8; 32];
+            pbkdf2::derive(
+                pbkdf2::PBKDF2_HMAC_SHA256,
+                4096.try_into().unwrap(),
+                &STANDARD.decode(salt).unwrap(),
+                b"pencil",
+                &mut salted,
+            );
+            let sign = |k: &[u8], d: &[u8]| hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, k), d);
+            let client_key = sign(&salted, b"Client Key");
+            let stored_key = digest::digest(&digest::SHA256, client_key.as_ref());
+            let client_sig = sign(stored_key.as_ref(), transcript.as_bytes());
+            let proof: Vec<u8> = client_key
+                .as_ref()
+                .iter()
+                .zip(client_sig.as_ref())
+                .map(|(a, b)| a ^ b)
+                .collect();
+            let server_key = sign(&salted, b"Server Key");
+            let expected_sig = format!(
+                "v={}",
+                STANDARD.encode(sign(server_key.as_ref(), transcript.as_bytes()).as_ref())
+            );
+            let client_final = format!("{final_bare},p={}", STANDARD.encode(proof));
+            io_send(&mut socket, b'p', client_final.as_bytes());
+
+            let (tag, body) = io_read(&mut socket);
+            assert_eq!(tag, b'R', "expected AuthenticationSASLFinal for `{user}`");
+            assert_eq!(u32::from_be_bytes(body[..4].try_into().unwrap()), 12);
+            assert_eq!(&body[4..], expected_sig.as_bytes());
+
+            let msgs = io_until_ready(&mut socket);
+            assert!(
+                msgs.iter()
+                    .any(|m| m.0 == b'R' && m.1 == 0u32.to_be_bytes()),
+                "missing AuthenticationOk for `{user}`"
+            );
+            assert_eq!(msgs.last(), Some(&(b'Z', b"I".to_vec())));
+            socket
+        };
+
+        let mut eof = [0u8; 1];
+
+        // 1. Denied SCRAM user: rejected pre-H with 42501 on table & query (Simple & Extended).
+        let mut scram_denied = scram_connect("copy16_scram_denied");
+        assert_copy_out_rejected_pre_h(
+            &mut scram_denied,
+            "COPY public.scram_out_t (id, v) TO STDOUT",
+            "42501",
+            b'I',
+            "tls_scram/denied_table_simple",
+        );
+        assert_copy_out_rejected_pre_h(
+            &mut scram_denied,
+            "COPY (SELECT id, v FROM public.scram_out_t ORDER BY id) TO STDOUT",
+            "42501",
+            b'I',
+            "tls_scram/denied_query_simple",
+        );
+        ext_prepare_bind_describe(
+            &mut scram_denied,
+            "st_denied",
+            "p_denied",
+            "COPY (SELECT id, v FROM public.scram_out_t ORDER BY id) TO STDOUT",
+            "tls_scram/denied_query_ext",
+        );
+        ext_expect_rejected_pre_h(
+            &mut scram_denied,
+            "st_denied",
+            "p_denied_exec",
+            "42501",
+            b'I',
+            "tls_scram/denied_query_ext",
+        );
+        ext_close(&mut scram_denied, b'S', "st_denied");
+        io_send(&mut scram_denied, b'X', b"");
+        assert_eq!(scram_denied.read(&mut eof).unwrap(), 0);
+
+        // 2. Column-only SCRAM user: (id, v) succeeds; `secret` denied pre-H.
+        let mut scram_col = scram_connect("copy16_scram_col_reader");
+        let (col_tbl, _) = run_simple_copy_out_ok(
+            &mut scram_col,
+            "COPY public.scram_out_t (id, v) TO STDOUT",
+            2,
+            b'I',
+            "tls_scram/col_table_ok",
+        );
+        assert_eq!(
+            multiset(col_tbl),
+            multiset(vec![b"1\tscram_a\n".to_vec(), b"2\tscram_b\n".to_vec()])
+        );
+        let (col_qry, _) = run_simple_copy_out_ok(
+            &mut scram_col,
+            "COPY (SELECT id, v FROM public.scram_out_t ORDER BY id) TO STDOUT",
+            2,
+            b'I',
+            "tls_scram/col_query_ok",
+        );
+        assert_eq!(
+            col_qry,
+            vec![b"1\tscram_a\n".to_vec(), b"2\tscram_b\n".to_vec()]
+        );
+        assert_copy_out_rejected_pre_h(
+            &mut scram_col,
+            "COPY public.scram_out_t (id, secret) TO STDOUT",
+            "42501",
+            b'I',
+            "tls_scram/col_table_secret_denied",
+        );
+        assert_copy_out_rejected_pre_h(
+            &mut scram_col,
+            "COPY (SELECT id FROM public.scram_out_t WHERE secret = 'top_secret_1') TO STDOUT",
+            "42501",
+            b'I',
+            "tls_scram/col_query_where_secret_denied",
+        );
+        io_send(&mut scram_col, b'X', b"");
+        assert_eq!(scram_col.read(&mut eof).unwrap(), 0);
+
+        // 3. Full table SELECT SCRAM user: Simple & Extended succeed on all 3 columns.
+        let mut scram_reader = scram_connect("copy16_scram_reader");
+        let (full_tbl, _) = run_simple_copy_out_ok(
+            &mut scram_reader,
+            "COPY public.scram_out_t (id, v, secret) TO STDOUT",
+            3,
+            b'I',
+            "tls_scram/full_table_simple",
+        );
+        assert_eq!(
+            multiset(full_tbl),
+            multiset(vec![
+                b"1\tscram_a\ttop_secret_1\n".to_vec(),
+                b"2\tscram_b\ttop_secret_2\n".to_vec(),
+            ])
+        );
+        ext_prepare_bind_describe(
+            &mut scram_reader,
+            "st_scram_qry",
+            "p_scram_qry",
+            "COPY (SELECT id, v, secret FROM public.scram_out_t ORDER BY id) TO STDOUT",
+            "tls_scram/full_query_ext",
+        );
+        let (full_qry_ext, _) = ext_execute_copy_out_ok(
+            &mut scram_reader,
+            "p_scram_qry",
+            3,
+            b'I',
+            "tls_scram/full_query_ext",
+        );
+        assert_eq!(
+            full_qry_ext,
+            vec![
+                b"1\tscram_a\ttop_secret_1\n".to_vec(),
+                b"2\tscram_b\ttop_secret_2\n".to_vec(),
+            ]
+        );
+        ext_close(&mut scram_reader, b'S', "st_scram_qry");
+        io_send(&mut scram_reader, b'X', b"");
+        assert_eq!(scram_reader.read(&mut eof).unwrap(), 0);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pg_service.resource_counts().1 != 0 || ids.allocated_count() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "Part 2 TLS+SCRAM cleanup timed out"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        server.0.close();
+        assert_eq!(pg_service.resource_counts(), (0, 0, 0));
+    }
+}
+
+#[test]
+fn pg_copy_18() {
+    use crate::conn::ColumnInfo;
+    use crate::pg_client_integration_test::{mysql_handshake, mysql_query};
+    use crate::pg_copy::{
+        CopyCsvDecoder, CopyCsvEncoder, CopyDirective, CopyEncoding, encode_copy_out_response,
+        parse_copy_directive, resolve_force_quote_flags, validate_extended_copy_open,
+        validate_simple_copy_open,
+    };
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    struct CopyOut18Driver;
+    impl crate::server::ServerDriver for CopyOut18Driver {
+        fn name(&self) -> &str {
+            "tidb"
+        }
+    }
+    struct CopyOut18Domain;
+    impl crate::server::Domain for CopyOut18Domain {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            1
+        }
+    }
+
+    fn multiset(items: Vec<Vec<u8>>) -> BTreeMap<Vec<u8>, usize> {
+        let mut counts = BTreeMap::new();
+        for item in items {
+            *counts.entry(item).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    fn make_col(name: &str) -> ColumnInfo {
+        ColumnInfo {
+            schema: String::new(),
+            table: String::new(),
+            org_table: String::new(),
+            name: name.to_owned(),
+            org_name: name.to_owned(),
+            charset: 0,
+            column_length: 0,
+            column_type: 0,
+            flags: 0,
+            decimals: 0,
+            default_value: None,
+        }
+    }
+
+    fn decode_text_rows(messages: &[(u8, Vec<u8>)]) -> Vec<Vec<Option<String>>> {
+        messages
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| {
+                let body = &m.1;
+                let count = i16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+                let mut offset = 2;
+                let mut cols = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let len = i32::from_be_bytes(body[offset..offset + 4].try_into().unwrap());
+                    offset += 4;
+                    if len == -1 {
+                        cols.push(None);
+                    } else {
+                        let len = len as usize;
+                        cols.push(Some(
+                            String::from_utf8(body[offset..offset + len].to_vec()).unwrap(),
+                        ));
+                        offset += len;
+                    }
+                }
+                assert_eq!(offset, body.len());
+                cols
+            })
+            .collect()
+    }
+
+    // Dedicated COPY OUT stream consumer that explicitly reads H -> d* -> c -> C -> Z
+    // without reusing simple_query. Distinguishes total `d` frame count (which includes
+    // an optional header frame) from the `COPY n` row count in `CommandComplete`.
+    #[track_caller]
+    fn run_csv_copy_out_ok(
+        sock: &mut TcpStream,
+        sql: &str,
+        expected_cols: i16,
+        has_header: bool,
+        expected_txn_status: u8,
+        ctx: &str,
+    ) -> (Option<Vec<u8>>, Vec<Vec<u8>>, u64) {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+
+        let (h_tag, h_body) = read(sock);
+        assert_eq!(
+            h_tag,
+            b'H',
+            "{ctx}: expected CopyOutResponse H for `{sql}`, got `{}` ({:?})",
+            h_tag as char,
+            String::from_utf8_lossy(&h_body)
+        );
+        assert_eq!(
+            h_body,
+            encode_copy_out_response(expected_cols as usize, false).unwrap(),
+            "{ctx}: CopyOutResponse H payload mismatch (overall=0, all col formats=0)"
+        );
+
+        let mut frames = Vec::new();
+        loop {
+            let (tag, body) = read(sock);
+            assert!(
+                !matches!(tag, b'T' | b'D' | b'E'),
+                "{ctx}: unexpected tag `{}` during COPY OUT CSV stream: {:?}",
+                tag as char,
+                String::from_utf8_lossy(&body)
+            );
+            match tag {
+                b'd' => {
+                    assert!(
+                        body.ends_with(b"\n"),
+                        "{ctx}: each CSV COPY OUT d frame must end with LF, got {body:?}"
+                    );
+                    frames.push(body);
+                }
+                b'c' => {
+                    assert!(body.is_empty(), "{ctx}: CopyDone c must be empty (L=4)");
+                    break;
+                }
+                other => panic!("{ctx}: unexpected tag {other:#x} during COPY OUT CSV"),
+            }
+        }
+
+        let (header, data_frames) = if has_header {
+            assert!(
+                !frames.is_empty(),
+                "{ctx}: HEADER true must emit header CopyData frame even on 0 rows"
+            );
+            let mut iter = frames.into_iter();
+            let hdr = iter.next().unwrap();
+            (Some(hdr), iter.collect::<Vec<_>>())
+        } else {
+            (None, frames)
+        };
+
+        let (c_tag, c_body) = read(sock);
+        assert_eq!(
+            c_tag,
+            b'C',
+            "{ctx}: expected CommandComplete C after CopyDone, got `{}`",
+            c_tag as char
+        );
+        let expected_tag = format!("COPY {}\0", data_frames.len());
+        assert_eq!(
+            c_body,
+            expected_tag.as_bytes(),
+            "{ctx}: CommandComplete must count ONLY data rows (not header, not embedded newlines)"
+        );
+
+        let (z_tag, z_body) = read(sock);
+        assert_eq!(z_tag, b'Z', "{ctx}: expected ReadyForQuery Z");
+        assert_eq!(
+            z_body,
+            vec![expected_txn_status],
+            "{ctx}: ReadyForQuery status mismatch"
+        );
+
+        let copied = data_frames.len() as u64;
+        (header, data_frames, copied)
+    }
+
+    #[track_caller]
+    fn assert_copy_out_rejected_pre_h(
+        sock: &mut TcpStream,
+        sql: &str,
+        expected_state: &str,
+        expected_txn_status: u8,
+        ctx: &str,
+    ) {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let mut msgs = Vec::new();
+        loop {
+            let msg = read(sock);
+            assert!(
+                !matches!(msg.0, b'H' | b'G' | b'W' | b'd' | b'c' | b'T' | b'D'),
+                "{ctx}: pre-H rejection for `{sql}` must never emit `{}`",
+                msg.0 as char
+            );
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(
+            msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{ctx}: expected [E, Z] for `{sql}`, got {:?}",
+            msgs.iter().map(|m| m.0 as char).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            error_state(&msgs[0].1),
+            Some(expected_state),
+            "{ctx}: SQLSTATE mismatch for `{sql}`, body={:?}",
+            String::from_utf8_lossy(&msgs[0].1)
+        );
+        assert_eq!(
+            msgs[1].1,
+            vec![expected_txn_status],
+            "{ctx}: ReadyForQuery status mismatch for `{sql}`"
+        );
+    }
+
+    fn send_describe(sock: &mut TcpStream, kind: u8, name: &str) {
+        let mut body = vec![kind];
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        send(sock, b'D', &body);
+    }
+
+    fn send_close(sock: &mut TcpStream, kind: u8, name: &str) {
+        let mut body = vec![kind];
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        send(sock, b'C', &body);
+    }
+
+    fn send_execute_limit(sock: &mut TcpStream, portal: &str, max_rows: u32) {
+        let mut body = [portal.as_bytes(), b"\0"].concat();
+        body.extend_from_slice(&max_rows.to_be_bytes());
+        send(sock, b'E', &body);
+    }
+
+    // =========================================================================
+    // 1. Pure unit tests: CopyCsvEncoder, resolve_force_quote_flags, and
+    //    Simple/Extended capability gating.
+    // =========================================================================
+    {
+        // 1a. Default CSV encoding: NULL unquoted, empty string quoted `""`,
+        //     auto-quoting on comma/quote/CR/LF/CRLF, doubled quotes, unescaped
+        //     TAB/backslash, multi-col vs single-col `\.`, UTF-8, and decoder round-trip.
+        let enc = CopyCsvEncoder::new(b',', Vec::new(), b'"', b'"', vec![false; 10])
+            .with_encoding(CopyEncoding::Utf8);
+        assert_eq!(enc.delimiter(), b',');
+        assert_eq!(enc.null_bytes(), b"");
+        assert_eq!(enc.quote(), b'"');
+        assert_eq!(enc.escape(), b'"');
+        assert_eq!(enc.encoding(), CopyEncoding::Utf8);
+
+        let row_fields = vec![
+            Some(b"1".to_vec()),
+            None,
+            Some(Vec::new()),
+            Some(b"a,b".to_vec()),
+            Some(b"say \"hi\"".to_vec()),
+            Some(b"r1\r\nr2\nr3\rr4".to_vec()),
+            Some(b"tab\there\\slash".to_vec()),
+            Some(b"\\.".to_vec()),
+            Some("中文é🚀∅".as_bytes().to_vec()),
+            Some(b"plain".to_vec()),
+        ];
+        let encoded = enc.encode_row_checked(&row_fields).unwrap();
+        let expected = [
+            b"1,,\"\",\"a,b\",\"say \"\"hi\"\"\",\"r1\r\nr2\nr3\rr4\",tab\there\\slash,\\.,".as_slice(),
+            "中文é🚀∅".as_bytes(),
+            b",plain\n".as_slice(),
+        ]
+        .concat();
+        assert_eq!(encoded, expected, "unit/1a/default_csv_row_bytes");
+
+        // Decode back via CopyCsvDecoder (byte-by-byte) and verify exact round-trip.
+        let col_names: Vec<String> = (0..10).map(|i| format!("c{i}")).collect();
+        let mut dec = CopyCsvDecoder::new(b',', Vec::new(), b'"', b'"', col_names);
+        let mut decoded = Vec::new();
+        for &byte in &encoded {
+            decoded.extend(dec.feed(&[byte]).unwrap());
+        }
+        decoded.extend(dec.finish().unwrap());
+        assert_eq!(decoded.len(), 1, "unit/1a/multiline_is_one_logical_record");
+        let expected_decoded: Vec<Option<String>> = row_fields
+            .iter()
+            .map(|f| f.as_ref().map(|b| String::from_utf8(b.clone()).unwrap()))
+            .collect();
+        assert_eq!(decoded[0], expected_decoded, "unit/1a/roundtrip_decode_eq");
+
+        // Single-column `\.` safeguard vs NULL vs empty string.
+        let single_enc = CopyCsvEncoder::new(b',', Vec::new(), b'"', b'"', vec![false]);
+        assert_eq!(
+            single_enc.encode_row_checked(&[Some(b"\\.".to_vec())]).unwrap(),
+            b"\"\\.\"\n",
+            "unit/1a/single_col_dot_marker_quoted"
+        );
+        assert_eq!(
+            single_enc.encode_row_checked(&[None]).unwrap(),
+            b"\n",
+            "unit/1a/single_col_null_unquoted"
+        );
+        assert_eq!(
+            single_enc.encode_row_checked(&[Some(Vec::new())]).unwrap(),
+            b"\"\"\n",
+            "unit/1a/single_col_empty_quoted"
+        );
+
+        // Single-column `\.` with ESCAPE '\' escapes backslash inside quotes (`"\\."`).
+        let single_bs_enc = CopyCsvEncoder::new(b',', Vec::new(), b'"', b'\\', vec![false]);
+        let bs_dot = single_bs_enc
+            .encode_row_checked(&[Some(b"\\.".to_vec())])
+            .unwrap();
+        assert_eq!(bs_dot, b"\"\\\\.\"\n", "unit/1a/single_col_dot_with_backslash_escape");
+        let mut bs_dec = CopyCsvDecoder::new(b',', Vec::new(), b'"', b'\\', vec!["v".into()]);
+        assert_eq!(
+            bs_dec.feed(&bs_dot).unwrap(),
+            vec![vec![Some("\\.".to_owned())]],
+            "unit/1a/single_col_dot_bs_roundtrip"
+        );
+
+        // 1b. FORCE_QUOTE (* and selective) NEVER quotes NULL, and HEADER is never force-quoted.
+        let fq_all = CopyCsvEncoder::new(b',', Vec::new(), b'"', b'"', vec![true, true, true]);
+        assert_eq!(fq_all.force_quote(), &[true, true, true]);
+        assert_eq!(
+            fq_all
+                .encode_row_checked(&[Some(b"1".to_vec()), None, Some(Vec::new())])
+                .unwrap(),
+            b"\"1\",,\"\"\n",
+            "unit/1b/force_quote_all_never_quotes_null"
+        );
+        assert_eq!(
+            fq_all
+                .encode_header_checked(&["id", "Val,1", "Quote\"Col"])
+                .unwrap(),
+            b"id,\"Val,1\",\"Quote\"\"Col\"\n",
+            "unit/1b/header_not_force_quoted_but_auto_quoted"
+        );
+
+        let fq_sel = CopyCsvEncoder::new(b',', Vec::new(), b'"', b'"', vec![false, true, false]);
+        assert_eq!(
+            fq_sel
+                .encode_row_checked(&[Some(b"1".to_vec()), Some(b"ok".to_vec()), Some(b"2".to_vec())])
+                .unwrap(),
+            b"1,\"ok\",2\n",
+            "unit/1b/force_quote_selective_non_null"
+        );
+        assert_eq!(
+            fq_sel
+                .encode_row_checked(&[Some(b"1".to_vec()), None, Some(b"2".to_vec())])
+                .unwrap(),
+            b"1,,2\n",
+            "unit/1b/force_quote_selective_null_unquoted"
+        );
+
+        // 1c. Custom NULL, QUOTE, ESCAPE, DELIMITER, ESCAPE == DELIMITER, UTF-8 NULL,
+        //     and UTF-8 / NUL error checks (22021).
+        let custom_null_enc =
+            CopyCsvEncoder::new(b',', b"NA".to_vec(), b'"', b'"', vec![false; 4]);
+        assert_eq!(
+            custom_null_enc
+                .encode_row_checked(&[
+                    Some(b"1".to_vec()),
+                    None,
+                    Some(b"NA".to_vec()),
+                    Some(Vec::new()),
+                ])
+                .unwrap(),
+            b"1,NA,\"NA\",\n",
+            "unit/1c/custom_null_na_vs_empty"
+        );
+        let custom_null_fq =
+            CopyCsvEncoder::new(b',', b"NA".to_vec(), b'"', b'"', vec![true; 4]);
+        assert_eq!(
+            custom_null_fq
+                .encode_row_checked(&[
+                    Some(b"1".to_vec()),
+                    None,
+                    Some(b"NA".to_vec()),
+                    Some(Vec::new()),
+                ])
+                .unwrap(),
+            b"\"1\",NA,\"NA\",\"\"\n",
+            "unit/1c/custom_null_na_with_force_quote"
+        );
+
+        // ESCAPE == DELIMITER ('|'), QUOTE '"', NULL 'NIL'.
+        let pipe_esc_enc =
+            CopyCsvEncoder::new(b'|', b"NIL".to_vec(), b'"', b'|', vec![false; 3]);
+        let pipe_row = pipe_esc_enc
+            .encode_row_checked(&[
+                None,
+                Some(b"a|b\"c".to_vec()),
+                Some(b"NIL".to_vec()),
+            ])
+            .unwrap();
+        assert_eq!(pipe_row, b"NIL|\"a||b|\"c\"|\"NIL\"\n", "unit/1c/escape_eq_delim");
+        let mut pipe_dec = CopyCsvDecoder::new(
+            b'|',
+            b"NIL".to_vec(),
+            b'"',
+            b'|',
+            vec!["a".into(), "b".into(), "c".into()],
+        );
+        assert_eq!(
+            pipe_dec.feed(&pipe_row).unwrap(),
+            vec![vec![None, Some("a|b\"c".into()), Some("NIL".into())]],
+            "unit/1c/escape_eq_delim_roundtrip"
+        );
+
+        // Full custom combination: DELIMITER ';', QUOTE '~', ESCAPE '$', NULL '∅'.
+        let combo_enc = CopyCsvEncoder::new(
+            b';',
+            "∅".as_bytes().to_vec(),
+            b'~',
+            b'$',
+            vec![false, true, false],
+        );
+        let combo_row = combo_enc
+            .encode_row_checked(&[
+                None,
+                Some(b"a~b$c;d\r\ne".to_vec()),
+                Some("∅".as_bytes().to_vec()),
+            ])
+            .unwrap();
+        assert_eq!(
+            combo_row,
+            [
+                "∅".as_bytes(),
+                b";~a$~b$$c;d\r\ne~;~".as_slice(),
+                "∅".as_bytes(),
+                b"~\n".as_slice(),
+            ]
+            .concat(),
+            "unit/1c/combo_custom_bytes"
+        );
+        let mut combo_dec = CopyCsvDecoder::new(
+            b';',
+            "∅".as_bytes().to_vec(),
+            b'~',
+            b'$',
+            vec!["a".into(), "b".into(), "c".into()],
+        );
+        assert_eq!(
+            combo_dec.feed(&combo_row).unwrap(),
+            vec![vec![
+                None,
+                Some("a~b$c;d\r\ne".into()),
+                Some("∅".into()),
+            ]],
+            "unit/1c/combo_custom_roundtrip"
+        );
+
+        // NUL and invalid UTF-8 rejected with 22021 in both row and header.
+        let nul_err = enc
+            .encode_row_checked(&[Some(b"a\0b".to_vec())])
+            .unwrap_err();
+        assert_eq!(nul_err.state, "22021", "unit/1c/row_nul_22021");
+        let utf8_err = enc
+            .encode_row_checked(&[Some(vec![0xff, 0xfe])])
+            .unwrap_err();
+        assert_eq!(utf8_err.state, "22021", "unit/1c/row_bad_utf8_22021");
+        let hdr_nul_err = enc.encode_header_checked(&["bad\0col"]).unwrap_err();
+        assert_eq!(hdr_nul_err.state, "22021", "unit/1c/header_nul_22021");
+
+        // 1d. resolve_force_quote_flags unit checks & validation gates.
+        let cols = vec![make_col("id"), make_col("MixedVal"), make_col("v")];
+        {
+            let sql = "COPY public.t TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (v, \"MixedVal\"))";
+            let CopyDirective::Copy(stmt) = parse_copy_directive(sql).unwrap().unwrap() else {
+                panic!("expected COPY");
+            };
+            let flags = resolve_force_quote_flags(&stmt.options, &cols, Some("t")).unwrap();
+            assert_eq!(flags, vec![false, true, true], "unit/1d/resolve_quoted_cols");
+        }
+        {
+            let sql = "COPY public.t TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (missing_col))";
+            let CopyDirective::Copy(stmt) = parse_copy_directive(sql).unwrap().unwrap() else {
+                panic!("expected COPY");
+            };
+            let err = resolve_force_quote_flags(&stmt.options, &cols, Some("t")).unwrap_err();
+            assert_eq!(err.state, "42703", "unit/1d/unknown_force_quote_42703");
+            assert!(err.pg_position(sql).is_some(), "unit/1d/unknown_col_span");
+        }
+        {
+            let sql = "COPY public.t TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (v, v))";
+            let CopyDirective::Copy(stmt) = parse_copy_directive(sql).unwrap().unwrap() else {
+                panic!("expected COPY");
+            };
+            let err = resolve_force_quote_flags(&stmt.options, &cols, Some("t")).unwrap_err();
+            assert_eq!(err.state, "42701", "unit/1d/dup_force_quote_42701");
+            assert!(err.pg_position(sql).is_some(), "unit/1d/dup_col_span");
+        }
+
+        // Opened CSV COPY OUT forms (Simple & Extended).
+        for (label, sql) in [
+            ("table_csv", "COPY public.t TO STDOUT WITH (FORMAT csv)"),
+            (
+                "table_csv_full_opts",
+                "COPY public.t (v, id) TO STDOUT WITH (FORMAT csv, HEADER true, DELIMITER '|', NULL 'NA', QUOTE '''', ESCAPE '\\', FORCE_QUOTE (v), ENCODING 'UTF8')",
+            ),
+            (
+                "table_legacy_csv",
+                "COPY public.t TO STDOUT CSV HEADER DELIMITER ';' NULL 'NIL' QUOTE '~' ESCAPE '$' FORCE QUOTE * ENCODING 'UNICODE'",
+            ),
+            (
+                "query_csv",
+                "COPY (SELECT id, v FROM public.t ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER false, FORCE_QUOTE *)",
+            ),
+        ] {
+            let dir = parse_copy_directive(sql).unwrap().unwrap();
+            assert!(
+                validate_simple_copy_open(&dir).is_ok(),
+                "unit/1d/open_simple/{label}"
+            );
+            assert!(
+                validate_extended_copy_open(&dir).is_ok(),
+                "unit/1d/open_ext/{label}"
+            );
+        }
+
+        // Gated / invalid options still rejected pre-H.
+        for (label, sql, expected_state) in [
+            (
+                "header_match_out",
+                "COPY public.t TO STDOUT WITH (FORMAT csv, HEADER match)",
+                "0A000",
+            ),
+            (
+                "force_not_null_out",
+                "COPY public.t TO STDOUT WITH (FORMAT csv, FORCE_NOT_NULL (v))",
+                "0A000",
+            ),
+            (
+                "force_null_out",
+                "COPY public.t TO STDOUT WITH (FORMAT csv, FORCE_NULL (v))",
+                "0A000",
+            ),
+            (
+                "delim_eq_quote",
+                "COPY public.t TO STDOUT WITH (FORMAT csv, DELIMITER ',', QUOTE ',')",
+                "0A000",
+            ),
+            (
+                "null_contains_delim",
+                "COPY public.t TO STDOUT WITH (FORMAT csv, DELIMITER ',', NULL 'a,b')",
+                "0A000",
+            ),
+            (
+                "null_contains_quote",
+                "COPY public.t TO STDOUT WITH (FORMAT csv, QUOTE '\"', NULL 'a\"b')",
+                "0A000",
+            ),
+            (
+                "unsupported_encoding",
+                "COPY public.t TO STDOUT WITH (FORMAT csv, ENCODING 'LATIN1')",
+                "0A000",
+            ),
+            (
+                "invalid_encoding",
+                "COPY public.t TO STDOUT WITH (FORMAT csv, ENCODING 'NO_SUCH_ENC')",
+                "22023",
+            ),
+            (
+                "text_header_still_gated",
+                "COPY public.t TO STDOUT WITH (FORMAT text, HEADER true)",
+                "0A000",
+            ),
+            (
+                "text_force_quote_rejected",
+                "COPY public.t TO STDOUT WITH (FORMAT text, FORCE_QUOTE *)",
+                "0A000",
+            ),
+            (
+                "dml_returning_csv_gated",
+                "COPY (INSERT INTO public.t VALUES (1) RETURNING id) TO STDOUT WITH (FORMAT csv)",
+                "0A000",
+            ),
+        ] {
+            let err = match parse_copy_directive(sql) {
+                Err(err) => err,
+                Ok(Some(dir)) => validate_simple_copy_open(&dir)
+                    .expect_err(&format!("unit/1d/reject/{label}: must reject `{sql}`")),
+                Ok(None) => panic!("unit/1d/reject/{label}: expected COPY directive"),
+            };
+            assert_eq!(
+                err.state, expected_state,
+                "unit/1d/reject/{label}: SQLSTATE mismatch: {err:?}"
+            );
+        }
+    }
+
+    // =========================================================================
+    // 2. Live dual PG + MySQL server over shared ConcreteSessionDriver & storage.
+    // =========================================================================
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            postgres_port: Some(0),
+            status: crate::server::StatusConfig {
+                report_status: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(CopyOut18Driver),
+    );
+    server
+        .set_connection_runtime(driver, Arc::new(CanonicalConnectionDomain::new(domain)))
+        .unwrap();
+    server.run(Arc::new(CopyOut18Domain)).unwrap();
+
+    struct DualServerGuard(Arc<crate::server::Server>);
+    impl Drop for DualServerGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let server = DualServerGuard(server);
+    let pg_addr = server.0.postgres_listener_addr().unwrap();
+    let mysql_addr = server.0.listener_addr().unwrap();
+    let pg_service = server.0.postgres_service_for_test();
+
+    let connect_pg = |version: u32| -> TcpStream {
+        let mut sock = TcpStream::connect(pg_addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let startup = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0test\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0",
+        ]
+        .concat();
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        assert_eq!(read(&mut sock).0, b'R');
+        loop {
+            let (tag, body) = read(&mut sock);
+            if tag == b'Z' {
+                assert_eq!(body, b"I");
+                return sock;
+            }
+        }
+    };
+
+    let mut conn_mysql = TcpStream::connect(mysql_addr).unwrap();
+    conn_mysql
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    mysql_handshake(&mut conn_mysql);
+
+    // Setup fixture tables and seed real data via COPY FROM STDIN.
+    {
+        let mut setup = connect_pg(196610);
+        for sql in [
+            "CREATE TABLE public.wire_copy_out18_probe (id integer PRIMARY KEY, v text, n integer)",
+            "CREATE TABLE public.wire_copy_out18_mirror (id integer PRIMARY KEY, v text, n integer)",
+            "CREATE TABLE public.wire_copy_out18_single (v text)",
+            "CREATE TABLE public.wire_copy_out18_single_mirror (v text)",
+            "CREATE TABLE public.wire_copy_out18_empty (id integer PRIMARY KEY, v text)",
+            "CREATE TABLE public.wire_copy_out18_types ( \
+                id integer PRIMARY KEY, \
+                flag boolean, \
+                big bigint, \
+                num numeric(10, 2), \
+                raw bytea, \
+                d date, \
+                tm time, \
+                ts timestamp, \
+                tstz timestamp with time zone, \
+                iv interval, \
+                js json, \
+                jb jsonb \
+            )",
+            "CREATE SCHEMA \"Copy18MixedNs\"",
+            "CREATE TABLE \"Copy18MixedNs\".\"MixedCsv\" (\"MixedId\" integer PRIMARY KEY, \"MixedVal\" text, \"Has,Comma\" text)",
+        ] {
+            pg10_ok(&mut setup, sql, b'I');
+        }
+
+        // Seed wire_copy_out18_probe with NULL, empty string, comma, double quotes,
+        // embedded CRLF/LF/CR, TAB/backslash, literal `\.`, literal `NA`, and UTF-8.
+        let seed_sql = "COPY public.wire_copy_out18_probe (id, v, n) FROM STDIN";
+        send(&mut setup, b'Q', &[seed_sql.as_bytes(), b"\0"].concat());
+        assert_eq!(read(&mut setup).0, b'G');
+        let seed_rows = [
+            b"1\t\\N\t\\N\n".as_slice(),
+            b"2\t\t20\n".as_slice(),
+            b"3\ta,b\t30\n".as_slice(),
+            b"4\tsay \"hi\"\t40\n".as_slice(),
+            b"5\tline1\\r\\nline2\\nline3\\rline4\t50\n".as_slice(),
+            b"6\ta\\tb\\\\c\t60\n".as_slice(),
+            b"7\t\\\\.\t70\n".as_slice(),
+            b"8\tNA\t80\n".as_slice(),
+            "9\t中文é🚀∅\t90\n".as_bytes(),
+        ]
+        .concat();
+        send(&mut setup, b'd', &seed_rows);
+        send(&mut setup, b'c', b"");
+        assert_eq!(read(&mut setup), (b'C', b"COPY 9\0".to_vec()));
+        assert_eq!(read(&mut setup), (b'Z', b"I".to_vec()));
+
+        // Seed 1-column table wire_copy_out18_single.
+        let single_sql = "COPY public.wire_copy_out18_single (v) FROM STDIN";
+        send(&mut setup, b'Q', &[single_sql.as_bytes(), b"\0"].concat());
+        assert_eq!(read(&mut setup).0, b'G');
+        let single_rows = [
+            b"\\N\n".as_slice(),
+            b"\n".as_slice(),
+            b"\\\\.\n".as_slice(),
+            b"plain\n".as_slice(),
+            b"a,b\\r\\nc\n".as_slice(),
+        ]
+        .concat();
+        send(&mut setup, b'd', &single_rows);
+        send(&mut setup, b'c', b"");
+        assert_eq!(read(&mut setup), (b'C', b"COPY 5\0".to_vec()));
+        assert_eq!(read(&mut setup), (b'Z', b"I".to_vec()));
+
+        // Seed wire_copy_out18_types.
+        let types_sql = "COPY public.wire_copy_out18_types FROM STDIN";
+        send(&mut setup, b'Q', &[types_sql.as_bytes(), b"\0"].concat());
+        assert_eq!(read(&mut setup).0, b'G');
+        let types_rows = [
+            b"1\tt\t9000000000001\t123.45\t\\\\xdead00beef\t2026-04-15\t12:34:56\t2026-04-15 12:34:56\t2026-04-15 12:34:56+00\t1 day 02:03:04\t{\"b\": 2, \"a\": 1}\t{\"b\": 2, \"a\": 1}\n".as_slice(),
+            b"2\tf\t-42\t-0.50\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\n".as_slice(),
+        ]
+        .concat();
+        send(&mut setup, b'd', &types_rows);
+        send(&mut setup, b'c', b"");
+        assert_eq!(read(&mut setup), (b'C', b"COPY 2\0".to_vec()));
+        assert_eq!(read(&mut setup), (b'Z', b"I".to_vec()));
+
+        pg10_ok(
+            &mut setup,
+            "INSERT INTO \"Copy18MixedNs\".\"MixedCsv\" VALUES (10, 'MixedA', 'x,y'), (20, NULL, '')",
+            b'I',
+        );
+
+        send(&mut setup, b'X', b"");
+        let mut eof = [0u8; 1];
+        assert_eq!(setup.read(&mut eof).unwrap(), 0);
+    }
+
+    let expected_default_csv: Vec<Vec<u8>> = vec![
+        b"1,,\n".to_vec(),
+        b"2,\"\",20\n".to_vec(),
+        b"3,\"a,b\",30\n".to_vec(),
+        b"4,\"say \"\"hi\"\"\",40\n".to_vec(),
+        b"5,\"line1\r\nline2\nline3\rline4\",50\n".to_vec(),
+        b"6,a\tb\\c,60\n".to_vec(),
+        b"7,\\.,70\n".to_vec(),
+        b"8,NA,80\n".to_vec(),
+        "9,中文é🚀∅,90\n".as_bytes().to_vec(),
+    ];
+
+    let mut eof = [0u8; 1];
+
+    for (proto_label, version) in [("proto_3_0", 196608u32), ("proto_3_2", 196610u32)] {
+        let mut conn_a = connect_pg(version);
+        let mut conn_b = connect_pg(version);
+
+        // 2a. Default CSV COPY OUT (table & ORDER BY query), 1-logical-record-per-d
+        //     including embedded CRLF/LF/CR, and full round-trip into mirror verified
+        //     by PG observer B and MySQL!
+        {
+            let (hdr, tbl_frames, tbl_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT csv)",
+                3,
+                false,
+                b'I',
+                &format!("{proto_label}/2a/default_table"),
+            );
+            assert!(hdr.is_none());
+            assert_eq!(tbl_cnt, 9);
+            assert_eq!(
+                multiset(tbl_frames.clone()),
+                multiset(expected_default_csv.clone()),
+                "{proto_label}/2a/default_table_bytes"
+            );
+
+            // Ordered query produces exact byte-for-byte sequence; row 5 is ONE d frame.
+            let (_, qry_frames, qry_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, v, n FROM public.wire_copy_out18_probe ORDER BY id) TO STDOUT WITH (FORMAT csv)",
+                3,
+                false,
+                b'I',
+                &format!("{proto_label}/2a/default_query_ordered"),
+            );
+            assert_eq!(qry_cnt, 9);
+            assert_eq!(
+                qry_frames, expected_default_csv,
+                "{proto_label}/2a/default_query_ordered_bytes"
+            );
+
+            // Round-trip CSV COPY OUT frames into mirror via CSV COPY FROM STDIN.
+            pg10_ok(&mut conn_a, "DELETE FROM public.wire_copy_out18_mirror", b'I');
+            let copy_in_sql =
+                "COPY public.wire_copy_out18_mirror (id, v, n) FROM STDIN WITH (FORMAT csv)";
+            send(&mut conn_a, b'Q', &[copy_in_sql.as_bytes(), b"\0"].concat());
+            assert_eq!(read(&mut conn_a).0, b'G');
+            for frame in &qry_frames {
+                send(&mut conn_a, b'd', frame);
+            }
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(read(&mut conn_a), (b'C', b"COPY 9\0".to_vec()));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+            let orig_pg = decode_text_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_out18_probe ORDER BY id",
+                b'I',
+            ));
+            let mirror_pg = decode_text_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_out18_mirror ORDER BY id",
+                b'I',
+            ));
+            assert_eq!(mirror_pg, orig_pg, "{proto_label}/2a/roundtrip_pg_eq");
+
+            let orig_mysql = mysql_query(
+                &mut conn_mysql,
+                "SELECT id, v, n FROM test.wire_copy_out18_probe ORDER BY id",
+            );
+            let mirror_mysql = mysql_query(
+                &mut conn_mysql,
+                "SELECT id, v, n FROM test.wire_copy_out18_mirror ORDER BY id",
+            );
+            assert_eq!(
+                mirror_mysql, orig_mysql,
+                "{proto_label}/2a/roundtrip_mysql_eq"
+            );
+        }
+
+        // 2b. HEADER true/false/1/0/legacy CSV HEADER: real column names, NOT counted
+        //     in COPY n, emitted on 0-row tables/queries, and round-trips into HEADER match!
+        {
+            // Table reordered subset with HEADER true.
+            let (hdr, frames, cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out18_probe (v, id) TO STDOUT WITH (FORMAT csv, HEADER true)",
+                2,
+                true,
+                b'I',
+                &format!("{proto_label}/2b/table_reordered_header"),
+            );
+            assert_eq!(hdr.as_deref(), Some(b"v,id\n".as_slice()));
+            assert_eq!(cnt, 9);
+            assert_eq!(frames.len(), 9);
+
+            // HEADER false emits no header.
+            let (hdr_off, frames_off, cnt_off) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out18_probe (id, v) TO STDOUT WITH (FORMAT csv, HEADER false)",
+                2,
+                false,
+                b'I',
+                &format!("{proto_label}/2b/header_false"),
+            );
+            assert!(hdr_off.is_none());
+            assert_eq!(cnt_off, 9);
+            assert_eq!(frames_off.len(), 9);
+
+            // Query aliases containing comma & quote are properly CSV-quoted in header.
+            let (q_hdr, q_frames, q_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id AS \"Row,Id\", v AS \"Val\"\"Name\" FROM public.wire_copy_out18_probe WHERE id <= 2 ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER 1)",
+                2,
+                true,
+                b'I',
+                &format!("{proto_label}/2b/query_quoted_alias_header"),
+            );
+            assert_eq!(
+                q_hdr.as_deref(),
+                Some(b"\"Row,Id\",\"Val\"\"Name\"\n".as_slice())
+            );
+            assert_eq!(q_cnt, 2);
+            assert_eq!(q_frames, vec![b"1,\n".to_vec(), b"2,\"\"\n".to_vec()]);
+
+            // Quoted mixed-case schema/table/columns with comma in column name.
+            let (m_hdr, m_frames, m_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY \"Copy18MixedNs\".\"MixedCsv\" TO STDOUT WITH (FORMAT csv, HEADER)",
+                3,
+                true,
+                b'I',
+                &format!("{proto_label}/2b/mixed_case_header"),
+            );
+            assert_eq!(
+                m_hdr.as_deref(),
+                Some(b"MixedId,MixedVal,\"Has,Comma\"\n".as_slice())
+            );
+            assert_eq!(m_cnt, 2);
+            assert_eq!(
+                multiset(m_frames),
+                multiset(vec![
+                    b"10,MixedA,\"x,y\"\n".to_vec(),
+                    b"20,,\"\"\n".to_vec(),
+                ])
+            );
+
+            // Empty table & 0-row query: HEADER true emits header d + COPY 0; HEADER false emits 0 d + COPY 0.
+            let (e_hdr, e_frames, e_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out18_empty TO STDOUT WITH (FORMAT csv, HEADER true)",
+                2,
+                true,
+                b'I',
+                &format!("{proto_label}/2b/empty_table_header_true"),
+            );
+            assert_eq!(e_hdr.as_deref(), Some(b"id,v\n".as_slice()));
+            assert!(e_frames.is_empty());
+            assert_eq!(e_cnt, 0);
+
+            let (e_no_hdr, e_no_frames, e_no_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out18_empty TO STDOUT WITH (FORMAT csv, HEADER 0)",
+                2,
+                false,
+                b'I',
+                &format!("{proto_label}/2b/empty_table_header_false"),
+            );
+            assert!(e_no_hdr.is_none());
+            assert!(e_no_frames.is_empty());
+            assert_eq!(e_no_cnt, 0);
+
+            let (zq_hdr, zq_frames, zq_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, v FROM public.wire_copy_out18_probe WHERE 1 = 0) TO STDOUT WITH (FORMAT csv, HEADER true)",
+                2,
+                true,
+                b'I',
+                &format!("{proto_label}/2b/zero_row_query_header_true"),
+            );
+            assert_eq!(zq_hdr.as_deref(), Some(b"id,v\n".as_slice()));
+            assert!(zq_frames.is_empty());
+            assert_eq!(zq_cnt, 0);
+
+            // Round-trip HEADER true output directly into COPY FROM STDIN WITH (FORMAT csv, HEADER match)!
+            let (rt_hdr, rt_frames, rt_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out18_probe (id, v, n) TO STDOUT CSV HEADER",
+                3,
+                true,
+                b'I',
+                &format!("{proto_label}/2b/legacy_csv_header_export"),
+            );
+            assert_eq!(rt_hdr.as_deref(), Some(b"id,v,n\n".as_slice()));
+            assert_eq!(rt_cnt, 9);
+
+            pg10_ok(&mut conn_a, "DELETE FROM public.wire_copy_out18_mirror", b'I');
+            let match_in = "COPY public.wire_copy_out18_mirror (id, v, n) FROM STDIN WITH (FORMAT csv, HEADER match)";
+            send(&mut conn_a, b'Q', &[match_in.as_bytes(), b"\0"].concat());
+            assert_eq!(read(&mut conn_a).0, b'G');
+            send(&mut conn_a, b'd', rt_hdr.as_ref().unwrap());
+            for frame in &rt_frames {
+                send(&mut conn_a, b'd', frame);
+            }
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(read(&mut conn_a), (b'C', b"COPY 9\0".to_vec()));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+        }
+
+        // 2c. FORCE_QUOTE * and FORCE_QUOTE (col, ...) — NULL is NEVER quoted,
+        //     HEADER is NOT force-quoted, works on table, quoted cols, query, legacy syntax.
+        {
+            let (fq_hdr, fq_frames, fq_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, v, n FROM public.wire_copy_out18_probe WHERE id IN (1, 2, 6, 8) ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER true, FORCE_QUOTE *)",
+                3,
+                true,
+                b'I',
+                &format!("{proto_label}/2c/force_quote_star"),
+            );
+            assert_eq!(fq_hdr.as_deref(), Some(b"id,v,n\n".as_slice()));
+            assert_eq!(fq_cnt, 4);
+            assert_eq!(
+                fq_frames,
+                vec![
+                    b"\"1\",,\n".to_vec(),
+                    b"\"2\",\"\",\"20\"\n".to_vec(),
+                    b"\"6\",\"a\tb\\c\",\"60\"\n".to_vec(),
+                    b"\"8\",\"NA\",\"80\"\n".to_vec(),
+                ],
+                "{proto_label}/2c/force_quote_star_bytes"
+            );
+
+            // Selective FORCE_QUOTE (v) on table: v quoted when non-NULL, NULL still unquoted.
+            let (_, sel_frames, sel_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out18_probe (id, v, n) TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (v))",
+                3,
+                false,
+                b'I',
+                &format!("{proto_label}/2c/force_quote_selective_table"),
+            );
+            assert_eq!(sel_cnt, 9);
+            assert_eq!(
+                multiset(sel_frames),
+                multiset(vec![
+                    b"1,,\n".to_vec(),
+                    b"2,\"\",20\n".to_vec(),
+                    b"3,\"a,b\",30\n".to_vec(),
+                    b"4,\"say \"\"hi\"\"\",40\n".to_vec(),
+                    b"5,\"line1\r\nline2\nline3\rline4\",50\n".to_vec(),
+                    b"6,\"a\tb\\c\",60\n".to_vec(),
+                    b"7,\"\\.\",70\n".to_vec(),
+                    b"8,\"NA\",80\n".to_vec(),
+                    "9,\"中文é🚀∅\",90\n".as_bytes().to_vec(),
+                ]),
+                "{proto_label}/2c/force_quote_selective_table_bytes"
+            );
+
+            // Quoted mixed-case column in FORCE_QUOTE ("MixedVal").
+            let (_, mc_frames, mc_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY \"Copy18MixedNs\".\"MixedCsv\" (\"MixedId\", \"MixedVal\") TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (\"MixedVal\"))",
+                2,
+                false,
+                b'I',
+                &format!("{proto_label}/2c/force_quote_mixed_case"),
+            );
+            assert_eq!(mc_cnt, 2);
+            assert_eq!(
+                multiset(mc_frames),
+                multiset(vec![b"10,\"MixedA\"\n".to_vec(), b"20,\n".to_vec()])
+            );
+
+            // Query alias in FORCE_QUOTE (label) + legacy FORCE QUOTE syntax.
+            let (_, qa_frames, qa_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, v AS label FROM public.wire_copy_out18_probe WHERE id <= 2 ORDER BY id) TO STDOUT CSV FORCE QUOTE label",
+                2,
+                false,
+                b'I',
+                &format!("{proto_label}/2c/legacy_force_quote_query_alias"),
+            );
+            assert_eq!(qa_cnt, 2);
+            assert_eq!(qa_frames, vec![b"1,\n".to_vec(), b"2,\"\"\n".to_vec()]);
+        }
+
+        // 2d. Custom DELIMITER, NULL, QUOTE, ESCAPE, ENCODING individually & combined,
+        //     including lossless round-trip into mirror via matching COPY IN options.
+        {
+            // Custom NULL 'NA' without FORCE_QUOTE: NULL->NA, 'NA'->"NA", ''->unquoted empty!
+            let (_, na_frames, na_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, v, n FROM public.wire_copy_out18_probe WHERE id IN (1, 2, 8) ORDER BY id) TO STDOUT WITH (FORMAT csv, NULL 'NA')",
+                3,
+                false,
+                b'I',
+                &format!("{proto_label}/2d/custom_null_na"),
+            );
+            assert_eq!(na_cnt, 3);
+            assert_eq!(
+                na_frames,
+                vec![
+                    b"1,NA,NA\n".to_vec(),
+                    b"2,,20\n".to_vec(),
+                    b"8,\"NA\",80\n".to_vec(),
+                ]
+            );
+
+            // Custom NULL 'NA' WITH FORCE_QUOTE *: NULL STILL unquoted NA, '' becomes "", 'NA' becomes "NA".
+            let (_, na_fq_frames, na_fq_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, v, n FROM public.wire_copy_out18_probe WHERE id IN (1, 2, 8) ORDER BY id) TO STDOUT WITH (FORMAT csv, NULL 'NA', FORCE_QUOTE *)",
+                3,
+                false,
+                b'I',
+                &format!("{proto_label}/2d/custom_null_na_force_quote"),
+            );
+            assert_eq!(na_fq_cnt, 3);
+            assert_eq!(
+                na_fq_frames,
+                vec![
+                    b"\"1\",NA,NA\n".to_vec(),
+                    b"\"2\",\"\",\"20\"\n".to_vec(),
+                    b"\"8\",\"NA\",\"80\"\n".to_vec(),
+                ]
+            );
+
+            // Custom QUOTE '''' (default ESCAPE='''') + doubled custom quote + custom ESCAPE '\'.
+            let (_, sq_frames, sq_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, v FROM public.wire_copy_out18_probe WHERE id IN (2, 3, 4) ORDER BY id) TO STDOUT WITH (FORMAT csv, QUOTE '''')",
+                2,
+                false,
+                b'I',
+                &format!("{proto_label}/2d/custom_single_quote"),
+            );
+            assert_eq!(sq_cnt, 3);
+            assert_eq!(
+                sq_frames,
+                vec![
+                    b"2,''\n".to_vec(),
+                    b"3,'a,b'\n".to_vec(),
+                    b"4,say \"hi\"\n".to_vec(),
+                ]
+            );
+
+            let (_, sq_dup_frames, sq_dup_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY (VALUES (1, 'it''s'), (2, 'a,b')) TO STDOUT WITH (FORMAT csv, QUOTE '''')",
+                2,
+                false,
+                b'I',
+                &format!("{proto_label}/2d/custom_single_quote_doubled"),
+            );
+            assert_eq!(sq_dup_cnt, 2);
+            assert_eq!(
+                sq_dup_frames,
+                vec![b"1,'it''s'\n".to_vec(), b"2,'a,b'\n".to_vec()]
+            );
+
+            let (_, bs_frames, bs_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, v FROM public.wire_copy_out18_probe WHERE id IN (4, 6) ORDER BY id) TO STDOUT WITH (FORMAT csv, QUOTE '\"', ESCAPE '\\', FORCE_QUOTE (v))",
+                2,
+                false,
+                b'I',
+                &format!("{proto_label}/2d/custom_backslash_escape"),
+            );
+            assert_eq!(bs_cnt, 2);
+            assert_eq!(
+                bs_frames,
+                vec![
+                    b"4,\"say \\\"hi\\\"\"\n".to_vec(),
+                    b"6,\"a\tb\\\\c\"\n".to_vec(),
+                ]
+            );
+
+            // Full custom combination: DELIMITER ';', QUOTE '~', ESCAPE '$', NULL '∅',
+            // HEADER true, FORCE_QUOTE (v), ENCODING 'UNICODE' -> round-trip into mirror!
+            let (c_hdr, c_frames, c_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out18_probe (id, v, n) TO STDOUT WITH (FORMAT csv, DELIMITER ';', QUOTE '~', ESCAPE '$', NULL '∅', HEADER true, FORCE_QUOTE (v), ENCODING 'UNICODE')",
+                3,
+                true,
+                b'I',
+                &format!("{proto_label}/2d/full_custom_combo"),
+            );
+            assert_eq!(c_hdr.as_deref(), Some(b"id;v;n\n".as_slice()));
+            assert_eq!(c_cnt, 9);
+
+            pg10_ok(&mut conn_a, "DELETE FROM public.wire_copy_out18_mirror", b'I');
+            let combo_in = "COPY public.wire_copy_out18_mirror (id, v, n) FROM STDIN WITH (FORMAT csv, DELIMITER ';', QUOTE '~', ESCAPE '$', NULL '∅', HEADER match, ENCODING 'UTF8')";
+            send(&mut conn_a, b'Q', &[combo_in.as_bytes(), b"\0"].concat());
+            assert_eq!(read(&mut conn_a).0, b'G');
+            send(&mut conn_a, b'd', c_hdr.as_ref().unwrap());
+            for frame in &c_frames {
+                send(&mut conn_a, b'd', frame);
+            }
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(read(&mut conn_a), (b'C', b"COPY 9\0".to_vec()));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+            let orig_pg = decode_text_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_out18_probe ORDER BY id",
+                b'I',
+            ));
+            let mirror_pg = decode_text_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_out18_mirror ORDER BY id",
+                b'I',
+            ));
+            assert_eq!(
+                mirror_pg, orig_pg,
+                "{proto_label}/2d/full_custom_combo_roundtrip_eq"
+            );
+        }
+
+        // 2e. Single-column table `\.` safeguard + round-trip.
+        {
+            let (_, s_frames, s_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out18_single TO STDOUT WITH (FORMAT csv)",
+                1,
+                false,
+                b'I',
+                &format!("{proto_label}/2e/single_col_default"),
+            );
+            assert_eq!(s_cnt, 5);
+            assert_eq!(
+                multiset(s_frames.clone()),
+                multiset(vec![
+                    b"\n".to_vec(),
+                    b"\"\"\n".to_vec(),
+                    b"\"\\.\"\n".to_vec(),
+                    b"plain\n".to_vec(),
+                    b"\"a,b\r\nc\"\n".to_vec(),
+                ]),
+                "{proto_label}/2e/single_col_default_bytes"
+            );
+
+            // Round-trip single-column CSV frames into wire_copy_out18_single_mirror.
+            pg10_ok(
+                &mut conn_a,
+                "DELETE FROM public.wire_copy_out18_single_mirror",
+                b'I',
+            );
+            let s_in = "COPY public.wire_copy_out18_single_mirror (v) FROM STDIN WITH (FORMAT csv)";
+            send(&mut conn_a, b'Q', &[s_in.as_bytes(), b"\0"].concat());
+            assert_eq!(read(&mut conn_a).0, b'G');
+            for frame in &s_frames {
+                send(&mut conn_a, b'd', frame);
+            }
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(read(&mut conn_a), (b'C', b"COPY 5\0".to_vec()));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+            let orig_s = pg10_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT v FROM public.wire_copy_out18_single",
+                b'I',
+            ));
+            let mirror_s = pg10_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT v FROM public.wire_copy_out18_single_mirror",
+                b'I',
+            ));
+            assert_eq!(mirror_s, orig_s, "{proto_label}/2e/single_col_roundtrip_eq");
+        }
+
+        // 2f. Multi-type CSV COPY OUT (JSON/JSONB quote-doubling, bytea raw `\x...`, NULLs).
+        {
+            let (t_hdr, t_frames, t_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, flag, big, num, raw, d, tm, ts, tstz, iv, js, jb FROM public.wire_copy_out18_types ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER true)",
+                12,
+                true,
+                b'I',
+                &format!("{proto_label}/2f/multi_types_csv"),
+            );
+            assert_eq!(
+                t_hdr.as_deref(),
+                Some(b"id,flag,big,num,raw,d,tm,ts,tstz,iv,js,jb\n".as_slice())
+            );
+            assert_eq!(t_cnt, 2);
+            assert_eq!(
+                t_frames,
+                vec![
+                    b"1,t,9000000000001,123.45,\\xdead00beef,2026-04-15,12:34:56,2026-04-15 12:34:56,2026-04-15 12:34:56+00,1 day 02:03:04,\"{\"\"b\"\": 2, \"\"a\"\": 1}\",\"{\"\"a\"\": 1, \"\"b\"\": 2}\"\n".to_vec(),
+                    b"2,f,-42,-0.50,,,,,,,,\n".to_vec(),
+                ],
+                "{proto_label}/2f/multi_types_csv_bytes"
+            );
+        }
+
+        // 2g. Extended Query (Parse / Describe / Bind / Execute maxRows=1 / Sync) CSV COPY OUT
+        //     for both table and SELECT sources, plus pre-H error skip-until-Sync recovery.
+        {
+            for (tag, sql, expected_header, expected_rows) in [
+                (
+                    "ext_table_csv",
+                    "COPY \"Copy18MixedNs\".\"MixedCsv\" (\"MixedId\", \"MixedVal\") TO STDOUT WITH (FORMAT csv, HEADER true, FORCE_QUOTE (\"MixedVal\"))",
+                    b"MixedId,MixedVal\n".as_slice(),
+                    vec![b"10,\"MixedA\"\n".to_vec(), b"20,\n".to_vec()],
+                ),
+                (
+                    "ext_query_csv",
+                    "COPY (SELECT id, v FROM public.wire_copy_out18_probe WHERE id IN (1, 5) ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER true, FORCE_QUOTE (v))",
+                    b"id,v\n".as_slice(),
+                    vec![
+                        b"1,\n".to_vec(),
+                        b"5,\"line1\r\nline2\nline3\rline4\"\n".to_vec(),
+                    ],
+                ),
+            ] {
+                parse(&mut conn_a, "st_csv18", sql, &[]);
+                send_describe(&mut conn_a, b'S', "st_csv18");
+                // Requesting binary result format (1) in Bind must NOT alter COPY CSV format!
+                bind(&mut conn_a, "p_csv18", "st_csv18", &[], &[], &[1]);
+                send_describe(&mut conn_a, b'P', "p_csv18");
+                // maxRows = 1 must NOT paginate COPY OUT (no PortalSuspended `s`).
+                send_execute_limit(&mut conn_a, "p_csv18", 1);
+                send(&mut conn_a, b'S', b"");
+
+                assert_eq!(read(&mut conn_a), (b'1', vec![]), "{proto_label}/2g/{tag}/1");
+                assert_eq!(
+                    read(&mut conn_a),
+                    (b't', vec![0, 0]),
+                    "{proto_label}/2g/{tag}/t"
+                );
+                assert_eq!(read(&mut conn_a), (b'n', vec![]), "{proto_label}/2g/{tag}/n_s");
+                assert_eq!(read(&mut conn_a), (b'2', vec![]), "{proto_label}/2g/{tag}/2");
+                assert_eq!(read(&mut conn_a), (b'n', vec![]), "{proto_label}/2g/{tag}/n_p");
+
+                let (h_tag, h_body) = read(&mut conn_a);
+                assert_eq!(h_tag, b'H', "{proto_label}/2g/{tag}/H");
+                assert_eq!(h_body, encode_copy_out_response(2, false).unwrap());
+
+                let (hdr_tag, hdr_body) = read(&mut conn_a);
+                assert_eq!(hdr_tag, b'd', "{proto_label}/2g/{tag}/hdr_d");
+                assert_eq!(hdr_body, expected_header, "{proto_label}/2g/{tag}/hdr_bytes");
+
+                let mut ext_rows = Vec::new();
+                loop {
+                    let (t, b) = read(&mut conn_a);
+                    assert_ne!(t, b's', "{proto_label}/2g/{tag}: COPY must never suspend");
+                    match t {
+                        b'd' => ext_rows.push(b),
+                        b'c' => {
+                            assert!(b.is_empty());
+                            break;
+                        }
+                        other => panic!("{proto_label}/2g/{tag}: unexpected tag {other:#x}"),
+                    }
+                }
+                assert_eq!(
+                    read(&mut conn_a),
+                    (b'C', format!("COPY {}\0", expected_rows.len()).into_bytes()),
+                    "{proto_label}/2g/{tag}/C"
+                );
+                assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()), "{proto_label}/2g/{tag}/Z");
+                if tag == "ext_table_csv" {
+                    assert_eq!(multiset(ext_rows), multiset(expected_rows));
+                } else {
+                    assert_eq!(ext_rows, expected_rows);
+                }
+
+                send_close(&mut conn_a, b'S', "st_csv18");
+                send(&mut conn_a, b'S', b"");
+                assert_eq!(read(&mut conn_a), (b'3', vec![]));
+                assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+            }
+
+            // Extended Execute pre-H error (FORCE_QUOTE unknown col 42703) skips trailing
+            // queued INSERT until Sync, leaves 0 side effects on observer B, and recovers.
+            parse(
+                &mut conn_a,
+                "st_bad_fq",
+                "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (no_such_col))",
+                &[],
+            );
+            bind(&mut conn_a, "p_bad_fq", "st_bad_fq", &[], &[], &[]);
+            send_execute_limit(&mut conn_a, "p_bad_fq", 0);
+            parse(
+                &mut conn_a,
+                "st_skip_ins",
+                "INSERT INTO public.wire_copy_out18_empty VALUES (888, 'skipped')",
+                &[],
+            );
+            bind(&mut conn_a, "p_skip_ins", "st_skip_ins", &[], &[], &[]);
+            send_execute_limit(&mut conn_a, "p_skip_ins", 0);
+            send(&mut conn_a, b'S', b"");
+
+            assert_eq!(read(&mut conn_a), (b'1', vec![]));
+            assert_eq!(read(&mut conn_a), (b'2', vec![]));
+            let (err_tag, err_body) = read(&mut conn_a);
+            assert_eq!(err_tag, b'E', "{proto_label}/2g/ext_bad_fq_error");
+            assert_eq!(error_state(&err_body), Some("42703"));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+            let empty_after = pg10_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, v FROM public.wire_copy_out18_empty",
+                b'I',
+            ));
+            assert!(
+                empty_after.is_empty(),
+                "{proto_label}/2g/ext_bad_fq_skipped_insert"
+            );
+            send_close(&mut conn_a, b'S', "st_bad_fq");
+            send(&mut conn_a, b'S', b"");
+            assert_eq!(read(&mut conn_a), (b'3', vec![]));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+        }
+
+        // 2h. Multi-statement Simple Query (`Q`) with CSV COPY OUT (success + failure skip).
+        {
+            let multi_ok = "COPY (SELECT id, v FROM public.wire_copy_out18_probe WHERE id <= 2 ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER true); SELECT count(*) FROM public.wire_copy_out18_probe";
+            send(&mut conn_a, b'Q', &[multi_ok.as_bytes(), b"\0"].concat());
+            assert_eq!(
+                read(&mut conn_a),
+                (b'H', encode_copy_out_response(2, false).unwrap())
+            );
+            assert_eq!(read(&mut conn_a), (b'd', b"id,v\n".to_vec()));
+            assert_eq!(read(&mut conn_a), (b'd', b"1,\n".to_vec()));
+            assert_eq!(read(&mut conn_a), (b'd', b"2,\"\"\n".to_vec()));
+            assert_eq!(read(&mut conn_a), (b'c', vec![]));
+            assert_eq!(read(&mut conn_a), (b'C', b"COPY 2\0".to_vec()));
+            let mut tail = Vec::new();
+            loop {
+                let msg = read(&mut conn_a);
+                let done = msg.0 == b'Z';
+                tail.push(msg);
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(
+                decode_text_rows(&tail),
+                vec![vec![Some("9".to_owned())]],
+                "{proto_label}/2h/multi_ok_tail_select"
+            );
+            assert_eq!(tail.last(), Some(&(b'Z', b"I".to_vec())));
+
+            let multi_fail = "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (no_such_col)); INSERT INTO public.wire_copy_out18_empty VALUES (999, 'must_skip')";
+            assert_copy_out_rejected_pre_h(
+                &mut conn_a,
+                multi_fail,
+                "42703",
+                b'I',
+                &format!("{proto_label}/2h/multi_fail_skips_insert"),
+            );
+            let empty_after = pg10_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, v FROM public.wire_copy_out18_empty",
+                b'I',
+            ));
+            assert!(
+                empty_after.is_empty(),
+                "{proto_label}/2h/multi_fail_zero_side_effects"
+            );
+        }
+
+        // 2i. Transaction read-your-writes (T / ROLLBACK), pre-H option rejections,
+        //     and aborted transaction (E / 25P02) recovery.
+        {
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            pg10_ok(
+                &mut conn_a,
+                "INSERT INTO public.wire_copy_out18_empty VALUES (101, 'a,b\r\nc')",
+                b'T',
+            );
+            let (a_hdr, a_frames, a_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out18_empty TO STDOUT WITH (FORMAT csv, HEADER true)",
+                2,
+                true,
+                b'T',
+                &format!("{proto_label}/2i/txn_a_sees_uncommitted"),
+            );
+            assert_eq!(a_hdr.as_deref(), Some(b"id,v\n".as_slice()));
+            assert_eq!(a_cnt, 1);
+            assert_eq!(a_frames, vec![b"101,\"a,b\r\nc\"\n".to_vec()]);
+
+            let (b_hdr, b_frames, b_cnt) = run_csv_copy_out_ok(
+                &mut conn_b,
+                "COPY public.wire_copy_out18_empty TO STDOUT WITH (FORMAT csv, HEADER true)",
+                2,
+                true,
+                b'I',
+                &format!("{proto_label}/2i/txn_b_sees_baseline"),
+            );
+            assert_eq!(b_hdr.as_deref(), Some(b"id,v\n".as_slice()));
+            assert_eq!(b_cnt, 0);
+            assert!(b_frames.is_empty());
+
+            pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+            let (_, rb_frames, rb_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out18_empty TO STDOUT WITH (FORMAT csv, HEADER true)",
+                2,
+                true,
+                b'I',
+                &format!("{proto_label}/2i/txn_after_rollback"),
+            );
+            assert_eq!(rb_cnt, 0);
+            assert!(rb_frames.is_empty());
+
+            // Pre-H rejections over live wire.
+            for (name, sql, expected_state) in [
+                (
+                    "header_match_rejected",
+                    "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT csv, HEADER match)",
+                    "0A000",
+                ),
+                (
+                    "force_quote_unknown_table_col",
+                    "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (no_such_col))",
+                    "42703",
+                ),
+                (
+                    "force_quote_unprojected_col",
+                    "COPY public.wire_copy_out18_probe (id) TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (v))",
+                    "42703",
+                ),
+                (
+                    "force_quote_unknown_query_col",
+                    "COPY (SELECT id, v FROM public.wire_copy_out18_probe) TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (no_such_col))",
+                    "42703",
+                ),
+                (
+                    "force_quote_case_mismatch",
+                    "COPY \"Copy18MixedNs\".\"MixedCsv\" TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (mixedval))",
+                    "42703",
+                ),
+                (
+                    "force_quote_duplicate",
+                    "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (v, v))",
+                    "42701",
+                ),
+                (
+                    "force_not_null_on_to",
+                    "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT csv, FORCE_NOT_NULL (v))",
+                    "0A000",
+                ),
+                (
+                    "force_null_on_to",
+                    "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT csv, FORCE_NULL (v))",
+                    "0A000",
+                ),
+                (
+                    "delim_eq_quote",
+                    "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT csv, DELIMITER ',', QUOTE ',')",
+                    "0A000",
+                ),
+                (
+                    "null_has_delim",
+                    "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT csv, NULL 'a,b')",
+                    "0A000",
+                ),
+                (
+                    "null_has_quote",
+                    "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT csv, NULL 'a\"b')",
+                    "0A000",
+                ),
+                (
+                    "encoding_latin1_rejected",
+                    "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT csv, ENCODING 'LATIN1')",
+                    "0A000",
+                ),
+                (
+                    "encoding_invalid_rejected",
+                    "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT csv, ENCODING 'NO_SUCH_ENC')",
+                    "22023",
+                ),
+                (
+                    "text_force_quote_rejected",
+                    "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT text, FORCE_QUOTE *)",
+                    "0A000",
+                ),
+                (
+                    "text_header_still_gated",
+                    "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT text, HEADER true)",
+                    "0A000",
+                ),
+            ] {
+                assert_copy_out_rejected_pre_h(
+                    &mut conn_a,
+                    sql,
+                    expected_state,
+                    b'I',
+                    &format!("{proto_label}/2i/{name}"),
+                );
+            }
+
+            // Aborted transaction E -> 25P02 pre-H -> ROLLBACK -> I recovery.
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            assert_copy_out_rejected_pre_h(
+                &mut conn_a,
+                "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (no_such_col))",
+                "42703",
+                b'E',
+                &format!("{proto_label}/2i/txn_enters_e"),
+            );
+            assert_copy_out_rejected_pre_h(
+                &mut conn_a,
+                "COPY public.wire_copy_out18_probe TO STDOUT WITH (FORMAT csv)",
+                "25P02",
+                b'E',
+                &format!("{proto_label}/2i/aborted_txn_25p02"),
+            );
+            pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+            let (_, rec_frames, rec_cnt) = run_csv_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT 1 AS ok) TO STDOUT WITH (FORMAT csv, HEADER true)",
+                1,
+                true,
+                b'I',
+                &format!("{proto_label}/2i/recovered_after_rollback"),
+            );
+            assert_eq!(rec_cnt, 1);
+            assert_eq!(rec_frames, vec![b"1\n".to_vec()]);
+        }
+
+        send(&mut conn_a, b'X', b"");
+        assert_eq!(conn_a.read(&mut eof).unwrap(), 0);
+        send(&mut conn_b, b'X', b"");
+        assert_eq!(conn_b.read(&mut eof).unwrap(), 0);
+    }
+
+    // =========================================================================
+    // 3. Teardown fixtures outside transactions & confirm resource convergence.
+    // =========================================================================
+    {
+        let mut cleanup = connect_pg(196610);
+        for sql in [
+            "DROP TABLE public.wire_copy_out18_probe",
+            "DROP TABLE public.wire_copy_out18_mirror",
+            "DROP TABLE public.wire_copy_out18_single",
+            "DROP TABLE public.wire_copy_out18_single_mirror",
+            "DROP TABLE public.wire_copy_out18_empty",
+            "DROP TABLE public.wire_copy_out18_types",
+            "DROP TABLE \"Copy18MixedNs\".\"MixedCsv\"",
+            "DROP SCHEMA \"Copy18MixedNs\"",
+        ] {
+            pg10_ok(&mut cleanup, sql, b'I');
+        }
+        send(&mut cleanup, b'X', b"");
+        assert_eq!(cleanup.read(&mut eof).unwrap(), 0);
+    }
+    drop(conn_mysql);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pg_service.resource_counts().1 != 0 {
+        assert!(Instant::now() < deadline, "pg_copy_18 cleanup timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server.0.close();
+    assert_eq!(pg_service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg_copy_19() {
+    use crate::conn::{NativeType, Value};
+    use crate::pg_client_integration_test::{mysql_handshake, mysql_query};
+    use crate::pg_copy::{
+        COPY_BINARY_FIXED_HEADER_LEN, COPY_BINARY_SIGNATURE, CopyBinaryDecoder, CopyBinaryEncoder,
+        encode_copy_in_response, encode_copy_out_response, parse_copy_directive,
+        validate_extended_copy_open, validate_simple_copy_open,
+    };
+    use crate::pg_result::{
+        encode_copy_binary_cell, encoding_sqlstate, validate_copy_binary_columns,
+    };
+    use std::time::Instant;
+
+    struct CopyOut19Driver;
+    impl crate::server::ServerDriver for CopyOut19Driver {
+        fn name(&self) -> &str {
+            "tidb"
+        }
+    }
+    struct CopyOut19Domain;
+    impl crate::server::Domain for CopyOut19Domain {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            1
+        }
+    }
+
+    fn expected_binary_header() -> [u8; COPY_BINARY_FIXED_HEADER_LEN] {
+        let mut hdr = [0u8; COPY_BINARY_FIXED_HEADER_LEN];
+        hdr[..11].copy_from_slice(&COPY_BINARY_SIGNATURE);
+        // flags = 0i32 BE (bytes 11..15), ext_len = 0i32 BE (bytes 15..19).
+        hdr
+    }
+
+    fn expected_binary_tuple(fields: &[Option<Vec<u8>>]) -> Vec<u8> {
+        let mut out = (fields.len() as i16).to_be_bytes().to_vec();
+        for field in fields {
+            match field {
+                None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(bytes) => {
+                    out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                    out.extend_from_slice(bytes);
+                }
+            }
+        }
+        out
+    }
+
+    fn decode_text_rows(messages: &[(u8, Vec<u8>)]) -> Vec<Vec<Option<String>>> {
+        messages
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| {
+                let body = &m.1;
+                let count = i16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+                let mut offset = 2;
+                let mut cols = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let len = i32::from_be_bytes(body[offset..offset + 4].try_into().unwrap());
+                    offset += 4;
+                    if len == -1 {
+                        cols.push(None);
+                    } else {
+                        let len = len as usize;
+                        cols.push(Some(
+                            String::from_utf8(body[offset..offset + len].to_vec()).unwrap(),
+                        ));
+                        offset += len;
+                    }
+                }
+                assert_eq!(offset, body.len());
+                cols
+            })
+            .collect()
+    }
+
+    fn native_type(code: u8) -> NativeType {
+        NativeType {
+            code,
+            flags: 0,
+            length: -1,
+            decimal: -1,
+            postgresql_text_oid: None,
+            postgresql_array_element: None,
+            postgresql_record_fields: None,
+        }
+    }
+
+    // Dedicated binary COPY OUT reader: reads H -> d* -> c -> C (without waiting for Z,
+    // so both Simple Query, multi-statement Q, and Extended Execute can reuse it),
+    // verifying exact PG18 framing:
+    // - H has overall format=1 and all column format codes=1
+    // - never emits T or D
+    // - N == 0 rows: exactly 1 `d` frame of 21 bytes = [19-byte header || -1i16 trailer]
+    // - N >= 1 rows: exactly N + 1 `d` frames, where d[0] starts with exact 19-byte header
+    //   followed by row 0, and d[N] is exact 2-byte trailer `[0xff, 0xff]`
+    // - decodes all frames via CopyBinaryDecoder and checks COPY n == decoded row count
+    #[track_caller]
+    fn read_binary_copy_out_stream(
+        sock: &mut TcpStream,
+        expected_cols: usize,
+        ctx: &str,
+    ) -> (Vec<Vec<u8>>, Vec<Vec<Option<Vec<u8>>>>, u64) {
+        let (h_tag, h_body) = read(sock);
+        assert_eq!(
+            h_tag,
+            b'H',
+            "{ctx}: expected CopyOutResponse H, got `{}` ({:?})",
+            h_tag as char,
+            String::from_utf8_lossy(&h_body)
+        );
+        let want_h = encode_copy_out_response(expected_cols, true).unwrap();
+        assert_eq!(
+            h_body, want_h,
+            "{ctx}: CopyOutResponse H mismatch (overall=1, all col formats=1)"
+        );
+        assert_eq!(h_body[0], 1, "{ctx}: H overall format must be 1 (binary)");
+        assert_eq!(
+            h_body.len(),
+            3 + 2 * expected_cols,
+            "{ctx}: H body length must be 3 + 2*N"
+        );
+
+        let mut raw_frames = Vec::new();
+        loop {
+            let (tag, body) = read(sock);
+            assert!(
+                !matches!(tag, b'T' | b'D' | b'E' | b's'),
+                "{ctx}: unexpected tag `{}` during binary COPY OUT stream: {:?}",
+                tag as char,
+                String::from_utf8_lossy(&body)
+            );
+            match tag {
+                b'd' => raw_frames.push(body),
+                b'c' => {
+                    assert!(body.is_empty(), "{ctx}: CopyDone c must have empty body");
+                    break;
+                }
+                other => panic!(
+                    "{ctx}: unexpected tag `{}` ({other:#x}) during binary COPY OUT: {body:?}",
+                    other as char
+                ),
+            }
+        }
+
+        let (c_tag, c_body) = read(sock);
+        assert_eq!(c_tag, b'C', "{ctx}: expected CommandComplete C after c");
+        let c_str = std::str::from_utf8(&c_body).unwrap();
+        let count: u64 = c_str
+            .strip_prefix("COPY ")
+            .and_then(|rest| rest.strip_suffix('\0'))
+            .unwrap_or_else(|| panic!("{ctx}: expected COPY <n>\\0, got {c_str:?}"))
+            .parse()
+            .unwrap_or_else(|_| panic!("{ctx}: non-numeric COPY count in {c_str:?}"));
+
+        let hdr = expected_binary_header();
+        if count == 0 {
+            assert_eq!(
+                raw_frames.len(),
+                1,
+                "{ctx}: 0-row binary COPY OUT must still emit 1 d frame (header+trailer)"
+            );
+            let mut want_empty = hdr.to_vec();
+            want_empty.extend_from_slice(&(-1i16).to_be_bytes());
+            assert_eq!(
+                raw_frames[0], want_empty,
+                "{ctx}: 0-row binary COPY OUT frame must be exact 19-byte header + 2-byte -1 trailer"
+            );
+        } else {
+            assert_eq!(
+                raw_frames.len() as u64,
+                count + 1,
+                "{ctx}: binary COPY OUT d frame count must be N + 1 (N rows + separate trailer d)"
+            );
+            assert!(
+                raw_frames[0].len() > COPY_BINARY_FIXED_HEADER_LEN,
+                "{ctx}: first row d frame must contain 19-byte header prefix + row 0"
+            );
+            assert_eq!(
+                &raw_frames[0][..COPY_BINARY_FIXED_HEADER_LEN],
+                &hdr,
+                "{ctx}: first row d frame must begin with exact 19-byte binary header"
+            );
+            assert_eq!(
+                raw_frames.last().unwrap().as_slice(),
+                &(-1i16).to_be_bytes(),
+                "{ctx}: last d frame must be exact 2-byte -1i16 trailer"
+            );
+        }
+
+        // Decode concatenated frames via CopyBinaryDecoder (also verifying trailer_seen and exact row count).
+        let mut decoder = CopyBinaryDecoder::new(expected_cols);
+        let mut decoded_rows = Vec::new();
+        for frame in &raw_frames {
+            decoded_rows.extend(
+                decoder
+                    .feed(frame)
+                    .unwrap_or_else(|e| panic!("{ctx}: CopyBinaryDecoder feed failed: {e:?}")),
+            );
+        }
+        assert!(
+            decoder.trailer_seen(),
+            "{ctx}: binary COPY OUT stream must include explicit -1 trailer"
+        );
+        decoder
+            .finish()
+            .unwrap_or_else(|e| panic!("{ctx}: CopyBinaryDecoder finish failed: {e:?}"));
+        assert_eq!(
+            decoded_rows.len() as u64,
+            count,
+            "{ctx}: COPY n must equal actual data rows (excluding header/trailer framing)"
+        );
+
+        (raw_frames, decoded_rows, count)
+    }
+
+    #[track_caller]
+    fn run_simple_binary_copy_out_ok(
+        sock: &mut TcpStream,
+        sql: &str,
+        expected_cols: usize,
+        expected_txn_status: u8,
+        ctx: &str,
+    ) -> (Vec<Vec<u8>>, Vec<Vec<Option<Vec<u8>>>>, u64) {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let res = read_binary_copy_out_stream(sock, expected_cols, ctx);
+        let (z_tag, z_body) = read(sock);
+        assert_eq!(z_tag, b'Z', "{ctx}: expected ReadyForQuery Z after C");
+        assert_eq!(
+            z_body,
+            vec![expected_txn_status],
+            "{ctx}: unexpected Z transaction status"
+        );
+        res
+    }
+
+    #[track_caller]
+    fn assert_binary_copy_out_rejected_pre_h(
+        sock: &mut TcpStream,
+        sql: &str,
+        expected_state: &str,
+        expected_txn_status: u8,
+        ctx: &str,
+    ) {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let mut seen_e = false;
+        loop {
+            let (tag, body) = read(sock);
+            assert!(
+                !matches!(tag, b'H' | b'd' | b'c' | b'C' | b'T' | b'D'),
+                "{ctx}: pre-H rejection for `{sql}` must never emit `{}`",
+                tag as char
+            );
+            match tag {
+                b'E' => {
+                    assert_eq!(
+                        error_state(&body),
+                        Some(expected_state),
+                        "{ctx}: SQLSTATE mismatch for `{sql}`: {:?}",
+                        String::from_utf8_lossy(&body)
+                    );
+                    seen_e = true;
+                }
+                b'Z' => {
+                    assert!(seen_e, "{ctx}: expected ErrorResponse E before Z");
+                    assert_eq!(
+                        body,
+                        vec![expected_txn_status],
+                        "{ctx}: unexpected Z status after pre-H rejection"
+                    );
+                    return;
+                }
+                b'N' => {}
+                other => panic!(
+                    "{ctx}: unexpected tag `{}` ({other:#x}) during pre-H rejection",
+                    other as char
+                ),
+            }
+        }
+    }
+
+    // =========================================================================
+    // 1. Unit tests: CopyBinaryEncoder framing, binary column codec validation,
+    //    cell encoding, and Simple/Extended gate validation.
+    // =========================================================================
+    {
+        // 1a. CopyBinaryEncoder exact framing: 0 rows vs multi-row.
+        let hdr = expected_binary_header();
+
+        let mut enc_zero = CopyBinaryEncoder::new(3).unwrap();
+        let zero_frame = enc_zero.finish_trailer();
+        let mut want_zero = hdr.to_vec();
+        want_zero.extend_from_slice(&(-1i16).to_be_bytes());
+        assert_eq!(zero_frame.len(), 21, "unit/1a/zero_len");
+        assert_eq!(zero_frame, want_zero, "unit/1a/zero_bytes");
+        let mut dec_zero = CopyBinaryDecoder::new(3);
+        assert!(dec_zero.feed(&zero_frame).unwrap().is_empty());
+        assert!(dec_zero.trailer_seen());
+        assert!(dec_zero.finish().is_ok());
+
+        let mut enc_rows = CopyBinaryEncoder::new(3).unwrap();
+        // Column count mismatch does not consume pending header.
+        let mismatch = enc_rows.encode_row(&[None]).unwrap_err();
+        assert_eq!(mismatch.state, "XX000", "unit/1a/col_mismatch");
+
+        let r0 = vec![
+            Some(1i32.to_be_bytes().to_vec()),
+            Some(Vec::new()), // empty non-NULL -> length 0
+            None,             // NULL -> length -1
+        ];
+        let r1 = vec![
+            Some((-42i32).to_be_bytes().to_vec()),
+            Some(b"hello\0world\xff".to_vec()),
+            Some("中文🦀".as_bytes().to_vec()),
+        ];
+        let f0 = enc_rows.encode_row(&r0).unwrap();
+        let f1 = enc_rows.encode_row(&r1).unwrap();
+        let ft = enc_rows.finish_trailer();
+
+        // f0 = 19-byte header + tuple(r0); f1 = tuple(r1); ft = 2-byte -1 trailer.
+        let mut want_f0 = hdr.to_vec();
+        want_f0.extend_from_slice(&expected_binary_tuple(&r0));
+        assert_eq!(f0, want_f0, "unit/1a/first_row_has_header_prefix");
+        assert_eq!(f1, expected_binary_tuple(&r1), "unit/1a/second_row_no_header");
+        assert_eq!(ft, (-1i16).to_be_bytes().to_vec(), "unit/1a/separate_trailer");
+
+        // Verify byte-by-byte stream round-trip through CopyBinaryDecoder across 1-byte chunks.
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&f0);
+        combined.extend_from_slice(&f1);
+        combined.extend_from_slice(&ft);
+        let mut dec = CopyBinaryDecoder::new(3);
+        let mut decoded = Vec::new();
+        for b in combined.chunks(1) {
+            decoded.extend(dec.feed(b).unwrap());
+        }
+        assert!(dec.trailer_seen());
+        assert!(dec.finish().is_ok());
+        assert_eq!(decoded, vec![r0, r1], "unit/1a/1byte_roundtrip");
+
+        // 1b. validate_copy_binary_columns & encode_copy_binary_cell.
+        let supported_oids = [
+            16u32, 17, 20, 21, 23, 25, 114, 700, 701, 1007, 1009, 1042, 1043, 1082, 1083, 1114,
+            1184, 1186, 1700, 2950, 3802, 3904, 3906,
+        ];
+        let supported_natives = vec![native_type(3); supported_oids.len()];
+        assert!(
+            validate_copy_binary_columns(&supported_oids, &supported_natives).is_ok(),
+            "unit/1b/supported_oids"
+        );
+
+        // Unsupported OID 1002 ("char"[]) and unknown OID 999999 reject with 0A000.
+        for bad_oid in [1002u32, 999_999] {
+            let err = validate_copy_binary_columns(&[bad_oid], &[native_type(219)])
+                .expect_err("unit/1b/bad_oid must reject");
+            assert_eq!(encoding_sqlstate(&err), "0A000", "unit/1b/bad_oid/{bad_oid}");
+        }
+        // Record (OID 2249) missing field layout or containing unsupported nested field rejects with 0A000.
+        let err_missing_rec = validate_copy_binary_columns(&[2249], &[native_type(253)])
+            .expect_err("unit/1b/record_missing_layout");
+        assert_eq!(encoding_sqlstate(&err_missing_rec), "0A000");
+
+        let mut bad_nested_rec = native_type(253);
+        bad_nested_rec.postgresql_record_fields = Some(vec![
+            astersql_session::runtime::PostgreSQLRecordField {
+                oid: 23,
+                fields: None,
+            },
+            astersql_session::runtime::PostgreSQLRecordField {
+                oid: 1002,
+                fields: None,
+            },
+        ]);
+        let err_nested = validate_copy_binary_columns(&[2249], &[bad_nested_rec])
+            .expect_err("unit/1b/record_nested_unsupported");
+        assert_eq!(encoding_sqlstate(&err_nested), "0A000");
+
+        // Cell encoder unit checks: NULL, empty text, empty bytea, NUL bytea, json vs jsonb, native TIMESTAMP bridge.
+        assert_eq!(
+            encode_copy_binary_cell(&Value::Null, 25, &native_type(253)).unwrap(),
+            None
+        );
+        assert_eq!(
+            encode_copy_binary_cell(&Value::Text(String::new()), 25, &native_type(253)).unwrap(),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            encode_copy_binary_cell(&Value::Bytes(Vec::new()), 17, &native_type(252)).unwrap(),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            encode_copy_binary_cell(&Value::Bytes(vec![0x00, 0xff]), 17, &native_type(252))
+                .unwrap(),
+            Some(vec![0x00, 0xff])
+        );
+        assert_eq!(
+            encode_copy_binary_cell(
+                &Value::Text(r#"{"a": 1}"#.to_owned()),
+                114,
+                &native_type(astersql_parser_mysql::r#type::TypePgJson)
+            )
+            .unwrap(),
+            Some(br#"{"a": 1}"#.to_vec())
+        );
+        assert_eq!(
+            encode_copy_binary_cell(
+                &Value::Text(r#"{"b": 2, "a": 1}"#.to_owned()),
+                3802,
+                &native_type(astersql_parser_mysql::r#type::TypePgJsonb)
+            )
+            .unwrap(),
+            Some([&[1u8][..], br#"{"a": 1, "b": 2}"#].concat())
+        );
+        // MySQL native TIMESTAMP (code 7): NULL succeeds, non-NULL rejects with TimestampBridge.
+        assert_eq!(
+            encode_copy_binary_cell(&Value::Null, 1114, &native_type(7)).unwrap(),
+            None
+        );
+        assert!(
+            encode_copy_binary_cell(
+                &Value::Text("2024-01-01 00:00:00".to_owned()),
+                1114,
+                &native_type(7)
+            )
+            .is_err()
+        );
+
+        // 1c. Gate checks: binary COPY OUT opened for Simple & Extended; incompatible options still rejected.
+        for (label, sql) in [
+            ("table_modern", "COPY public.t TO STDOUT WITH (FORMAT binary)"),
+            (
+                "table_cols_utf8",
+                "COPY public.t (id, v) TO STDOUT (FORMAT binary, ENCODING 'UTF8')",
+            ),
+            ("table_legacy_binary", "COPY public.t TO STDOUT BINARY"),
+            ("table_legacy_with_binary", "COPY public.t TO STDOUT WITH BINARY"),
+            (
+                "query_select",
+                "COPY (SELECT id, v FROM public.t ORDER BY id) TO STDOUT WITH (FORMAT binary)",
+            ),
+            (
+                "query_values",
+                "COPY (VALUES (1, 'a'), (2, NULL)) TO STDOUT BINARY",
+            ),
+        ] {
+            let dir = parse_copy_directive(sql).unwrap().unwrap();
+            assert!(
+                validate_simple_copy_open(&dir).is_ok(),
+                "unit/1c/open_simple/{label}"
+            );
+            assert!(
+                validate_extended_copy_open(&dir).is_ok(),
+                "unit/1c/open_ext/{label}"
+            );
+        }
+
+        for (label, sql, expected_state) in [
+            (
+                "binary_delimiter",
+                "COPY public.t TO STDOUT WITH (FORMAT binary, DELIMITER ',')",
+                "0A000",
+            ),
+            (
+                "binary_null",
+                "COPY public.t TO STDOUT WITH (FORMAT binary, NULL '')",
+                "0A000",
+            ),
+            (
+                "binary_header_true",
+                "COPY public.t TO STDOUT WITH (FORMAT binary, HEADER true)",
+                "0A000",
+            ),
+            (
+                "binary_header_false",
+                "COPY public.t TO STDOUT WITH (FORMAT binary, HEADER false)",
+                "0A000",
+            ),
+            (
+                "binary_quote",
+                "COPY public.t TO STDOUT WITH (FORMAT binary, QUOTE '\"')",
+                "0A000",
+            ),
+            (
+                "binary_escape",
+                "COPY public.t TO STDOUT WITH (FORMAT binary, ESCAPE '\\')",
+                "0A000",
+            ),
+            (
+                "binary_force_quote",
+                "COPY public.t TO STDOUT WITH (FORMAT binary, FORCE_QUOTE *)",
+                "0A000",
+            ),
+            (
+                "binary_encoding_latin1",
+                "COPY public.t TO STDOUT WITH (FORMAT binary, ENCODING 'LATIN1')",
+                "0A000",
+            ),
+            (
+                "binary_encoding_invalid",
+                "COPY public.t TO STDOUT WITH (FORMAT binary, ENCODING 'NO_SUCH_ENC')",
+                "22023",
+            ),
+            (
+                "binary_to_file",
+                "COPY public.t TO '/tmp/pg_copy_19_forbidden.bin' WITH (FORMAT binary)",
+                "0A000",
+            ),
+            (
+                "binary_to_program",
+                "COPY public.t TO PROGRAM 'cat' WITH (FORMAT binary)",
+                "0A000",
+            ),
+            (
+                "binary_dml_returning",
+                "COPY (INSERT INTO public.t VALUES (1) RETURNING id) TO STDOUT WITH (FORMAT binary)",
+                "0A000",
+            ),
+        ] {
+            let err = match parse_copy_directive(sql) {
+                Err(err) => err,
+                Ok(Some(dir)) => validate_simple_copy_open(&dir)
+                    .expect_err(&format!("unit/1c/reject/{label}: must reject `{sql}`")),
+                Ok(None) => panic!("unit/1c/reject/{label}: expected COPY directive"),
+            };
+            assert_eq!(
+                err.state, expected_state,
+                "unit/1c/reject/{label}: SQLSTATE mismatch: {err:?}"
+            );
+        }
+    }
+
+    // =========================================================================
+    // 2. Live dual PG + MySQL server over shared ConcreteSessionDriver & storage.
+    // =========================================================================
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            postgres_port: Some(0),
+            status: crate::server::StatusConfig {
+                report_status: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(CopyOut19Driver),
+    );
+    server
+        .set_connection_runtime(driver, Arc::new(CanonicalConnectionDomain::new(domain)))
+        .unwrap();
+    server.run(Arc::new(CopyOut19Domain)).unwrap();
+
+    struct DualServerGuard(Arc<crate::server::Server>);
+    impl Drop for DualServerGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let server = DualServerGuard(server);
+    let pg_addr = server.0.postgres_listener_addr().unwrap();
+    let mysql_addr = server.0.listener_addr().unwrap();
+    let pg_service = server.0.postgres_service_for_test();
+
+    let connect_pg = |version: u32| -> TcpStream {
+        let mut sock = TcpStream::connect(pg_addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let startup = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0test\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0",
+        ]
+        .concat();
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        assert_eq!(read(&mut sock).0, b'R');
+        loop {
+            let (tag, body) = read(&mut sock);
+            if tag == b'Z' {
+                assert_eq!(body, b"I");
+                return sock;
+            }
+        }
+    };
+
+    let mut conn_mysql = TcpStream::connect(mysql_addr).unwrap();
+    conn_mysql
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    mysql_handshake(&mut conn_mysql);
+
+    // Expected 16-column binary rows seeded into wire_copy_out19_types.
+    let expected_type_rows: Vec<Vec<Option<Vec<u8>>>> = vec![
+        vec![
+            Some(1i32.to_be_bytes().to_vec()),
+            Some(vec![1u8]),
+            Some((-32768i16).to_be_bytes().to_vec()),
+            Some(i64::MAX.to_be_bytes().to_vec()),
+            Some(3.5f32.to_be_bytes().to_vec()),
+            Some((-125.75f64).to_be_bytes().to_vec()),
+            Some(
+                "12345.670"
+                    .parse::<astersql_types::pg_numeric::PgNumeric>()
+                    .unwrap()
+                    .to_binary(),
+            ),
+            Some("utf8-€-🦀\t\n\\N".as_bytes().to_vec()),
+            Some(b"vc_ok".to_vec()),
+            Some(b"ab  ".to_vec()),
+            Some(vec![0x00, 0xff, 0x01, 0x7f]),
+            Some(
+                "2000-01-02"
+                    .parse::<astersql_types::pg_temporal::PgDate>()
+                    .unwrap()
+                    .to_binary()
+                    .to_vec(),
+            ),
+            Some(
+                "12:34:56"
+                    .parse::<astersql_types::pg_temporal::PgTime>()
+                    .unwrap()
+                    .to_binary()
+                    .to_vec(),
+            ),
+            Some(
+                "2000-01-02 00:00:00"
+                    .parse::<astersql_types::pg_temporal::PgTimestamp>()
+                    .unwrap()
+                    .to_binary()
+                    .to_vec(),
+            ),
+            Some(
+                "2000-01-01 01:01:01+00"
+                    .parse::<astersql_types::pg_temporal::PgTimestampTz>()
+                    .unwrap()
+                    .to_binary()
+                    .to_vec(),
+            ),
+            Some(
+                "1 year 2 mons 3 days 04:05:06"
+                    .parse::<astersql_types::pg_temporal::PgInterval>()
+                    .unwrap()
+                    .to_binary()
+                    .to_vec(),
+            ),
+        ],
+        vec![
+            Some(2i32.to_be_bytes().to_vec()),
+            Some(vec![0u8]),
+            Some(32767i16.to_be_bytes().to_vec()),
+            Some(i64::MIN.to_be_bytes().to_vec()),
+            Some(f32::INFINITY.to_be_bytes().to_vec()),
+            Some(f64::NAN.to_be_bytes().to_vec()),
+            Some(
+                "-0.005"
+                    .parse::<astersql_types::pg_numeric::PgNumeric>()
+                    .unwrap()
+                    .to_binary(),
+            ),
+            Some(Vec::new()), // empty text -> length 0
+            Some(Vec::new()), // empty varchar -> length 0
+            Some(b"    ".to_vec()),
+            Some(Vec::new()), // empty bytea -> length 0
+            Some(
+                "infinity"
+                    .parse::<astersql_types::pg_temporal::PgDate>()
+                    .unwrap()
+                    .to_binary()
+                    .to_vec(),
+            ),
+            Some(
+                "00:00:00"
+                    .parse::<astersql_types::pg_temporal::PgTime>()
+                    .unwrap()
+                    .to_binary()
+                    .to_vec(),
+            ),
+            Some(
+                "infinity"
+                    .parse::<astersql_types::pg_temporal::PgTimestamp>()
+                    .unwrap()
+                    .to_binary()
+                    .to_vec(),
+            ),
+            Some(
+                "2000-01-01 00:00:00+00"
+                    .parse::<astersql_types::pg_temporal::PgTimestampTz>()
+                    .unwrap()
+                    .to_binary()
+                    .to_vec(),
+            ),
+            Some(
+                "00:00:00"
+                    .parse::<astersql_types::pg_temporal::PgInterval>()
+                    .unwrap()
+                    .to_binary()
+                    .to_vec(),
+            ),
+        ],
+        vec![
+            Some(3i32.to_be_bytes().to_vec()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
+    ];
+
+    let expected_json_rows: Vec<Vec<Option<Vec<u8>>>> = vec![
+        vec![
+            Some(1i32.to_be_bytes().to_vec()),
+            Some(br#"{"b": 2, "a": 1}"#.to_vec()),
+            Some([&[1u8][..], br#"{"a": 1, "b": 2}"#].concat()),
+        ],
+        vec![Some(2i32.to_be_bytes().to_vec()), None, None],
+    ];
+
+    // Setup fixture tables & seed real rows via binary COPY FROM STDIN.
+    {
+        let mut setup = connect_pg(196610);
+        for sql in [
+            "CREATE TABLE public.wire_copy_out19_types ( \
+                id integer PRIMARY KEY, \
+                b boolean, \
+                i2 smallint, \
+                i8 bigint, \
+                f4 real, \
+                f8 double precision, \
+                num numeric(12, 3), \
+                txt text, \
+                vc varchar(32), \
+                ch char(4), \
+                bin bytea, \
+                dt date, \
+                tm time, \
+                ts timestamp, \
+                tstz timestamptz, \
+                iv interval \
+            )",
+            "CREATE TABLE public.wire_copy_out19_types_mirror ( \
+                id integer PRIMARY KEY, \
+                b boolean, \
+                i2 smallint, \
+                i8 bigint, \
+                f4 real, \
+                f8 double precision, \
+                num numeric(12, 3), \
+                txt text, \
+                vc varchar(32), \
+                ch char(4), \
+                bin bytea, \
+                dt date, \
+                tm time, \
+                ts timestamp, \
+                tstz timestamptz, \
+                iv interval \
+            )",
+            "CREATE TABLE public.wire_copy_out19_json (id integer PRIMARY KEY, j json, jb jsonb)",
+            "CREATE TABLE public.wire_copy_out19_json_mirror (id integer PRIMARY KEY, j json, jb jsonb)",
+            "CREATE TABLE public.wire_copy_out19_empty (id integer PRIMARY KEY, v text)",
+        ] {
+            pg10_ok(&mut setup, sql, b'I');
+        }
+
+        // Seed wire_copy_out19_types via binary COPY IN.
+        let mut enc = CopyBinaryEncoder::new(16).unwrap();
+        let mut seed_stream = Vec::new();
+        for row in &expected_type_rows {
+            seed_stream.extend_from_slice(&enc.encode_row(row).unwrap());
+        }
+        seed_stream.extend_from_slice(&enc.finish_trailer());
+        let seed_sql = "COPY public.wire_copy_out19_types FROM STDIN WITH (FORMAT binary)";
+        send(&mut setup, b'Q', &[seed_sql.as_bytes(), b"\0"].concat());
+        assert_eq!(
+            read(&mut setup),
+            (b'G', encode_copy_in_response(16, true).unwrap())
+        );
+        send(&mut setup, b'd', &seed_stream);
+        send(&mut setup, b'c', b"");
+        assert_eq!(read(&mut setup), (b'C', b"COPY 3\0".to_vec()));
+        assert_eq!(read(&mut setup), (b'Z', b"I".to_vec()));
+
+        // Seed wire_copy_out19_json via binary COPY IN.
+        let mut enc_j = CopyBinaryEncoder::new(3).unwrap();
+        let mut seed_j = Vec::new();
+        for row in &expected_json_rows {
+            seed_j.extend_from_slice(&enc_j.encode_row(row).unwrap());
+        }
+        seed_j.extend_from_slice(&enc_j.finish_trailer());
+        let seed_j_sql =
+            "COPY public.wire_copy_out19_json (id, j, jb) FROM STDIN WITH (FORMAT binary)";
+        send(&mut setup, b'Q', &[seed_j_sql.as_bytes(), b"\0"].concat());
+        assert_eq!(
+            read(&mut setup),
+            (b'G', encode_copy_in_response(3, true).unwrap())
+        );
+        send(&mut setup, b'd', &seed_j);
+        send(&mut setup, b'c', b"");
+        assert_eq!(read(&mut setup), (b'C', b"COPY 2\0".to_vec()));
+        assert_eq!(read(&mut setup), (b'Z', b"I".to_vec()));
+
+        send(&mut setup, b'X', b"");
+        let mut eof = [0u8; 1];
+        assert_eq!(setup.read(&mut eof).unwrap(), 0);
+    }
+
+    // Create a MySQL-only BIT(8) table via the shared MySQL listener to verify
+    // pre-H rejection of unsupported binary output types on table COPY OUT.
+    mysql_query(
+        &mut conn_mysql,
+        "CREATE TABLE test.wire_copy_out19_mysql_bit (id INT PRIMARY KEY, bits BIT(8))",
+    );
+
+    let mut eof = [0u8; 1];
+    for (proto_ver, proto_label) in [(196608u32, "v3.0"), (196610u32, "v3.2")] {
+        let mut conn_a = connect_pg(proto_ver);
+        let mut conn_b = connect_pg(proto_ver);
+
+        // ---------------------------------------------------------------------
+        // 2a. Full 16-column binary type matrix + json/jsonb: table & query
+        //     byte-for-byte verification AND binary COPY OUT -> binary COPY IN round-trip.
+        // ---------------------------------------------------------------------
+        {
+            let (tbl_frames, mut tbl_rows, tbl_cnt) = run_simple_binary_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out19_types TO STDOUT WITH (FORMAT binary)",
+                16,
+                b'I',
+                &format!("{proto_label}/2a/types_table"),
+            );
+            assert_eq!(tbl_cnt, 3);
+            assert_eq!(tbl_frames.len(), 4);
+            tbl_rows.sort_by_key(|row| {
+                i32::from_be_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap())
+            });
+            assert_eq!(
+                tbl_rows, expected_type_rows,
+                "{proto_label}/2a/types_table_exact_bytes"
+            );
+
+            // Ordered query export: exact row-by-row framing and payloads.
+            let (qry_frames, qry_rows, qry_cnt) = run_simple_binary_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, b, i2, i8, f4, f8, num, txt, vc, ch, bin, dt, tm, ts, tstz, iv \
+                 FROM public.wire_copy_out19_types ORDER BY id) TO STDOUT WITH (FORMAT binary)",
+                16,
+                b'I',
+                &format!("{proto_label}/2a/types_query"),
+            );
+            assert_eq!(qry_cnt, 3);
+            assert_eq!(qry_frames.len(), 4);
+            assert_eq!(qry_rows, expected_type_rows);
+            // Verify first frame = 19-byte header + tuple(row 0), middle frames = tuple(row 1/2),
+            // last frame = 2-byte trailer (-1i16).
+            let mut want_d0 = expected_binary_header().to_vec();
+            want_d0.extend_from_slice(&expected_binary_tuple(&expected_type_rows[0]));
+            assert_eq!(qry_frames[0], want_d0, "{proto_label}/2a/d0_header_plus_row0");
+            assert_eq!(
+                qry_frames[1],
+                expected_binary_tuple(&expected_type_rows[1]),
+                "{proto_label}/2a/d1_row1_null_empty"
+            );
+            assert_eq!(
+                qry_frames[2],
+                expected_binary_tuple(&expected_type_rows[2]),
+                "{proto_label}/2a/d2_row2_all_null"
+            );
+            assert_eq!(
+                qry_frames[3],
+                (-1i16).to_be_bytes().to_vec(),
+                "{proto_label}/2a/d3_trailer"
+            );
+
+            // Round-trip: feed raw exported binary `d` frames directly into mirror table
+            // via binary COPY FROM STDIN (re-chunked across 7-byte boundaries!).
+            pg10_ok(
+                &mut conn_a,
+                "DELETE FROM public.wire_copy_out19_types_mirror",
+                b'I',
+            );
+            let combined_types: Vec<u8> = tbl_frames.into_iter().flatten().collect();
+            let in_sql = "COPY public.wire_copy_out19_types_mirror FROM STDIN WITH (FORMAT binary)";
+            send(&mut conn_a, b'Q', &[in_sql.as_bytes(), b"\0"].concat());
+            assert_eq!(
+                read(&mut conn_a),
+                (b'G', encode_copy_in_response(16, true).unwrap())
+            );
+            for chunk in combined_types.chunks(7) {
+                send(&mut conn_a, b'd', chunk);
+            }
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(read(&mut conn_a), (b'C', b"COPY 3\0".to_vec()));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+            let orig_pg = decode_text_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, b, i2, i8, f4, f8, num, txt, vc, ch, bin, dt, tm, ts, tstz, iv \
+                 FROM public.wire_copy_out19_types ORDER BY id",
+                b'I',
+            ));
+            let mirror_pg = decode_text_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, b, i2, i8, f4, f8, num, txt, vc, ch, bin, dt, tm, ts, tstz, iv \
+                 FROM public.wire_copy_out19_types_mirror ORDER BY id",
+                b'I',
+            ));
+            assert_eq!(
+                mirror_pg, orig_pg,
+                "{proto_label}/2a/roundtrip_16types_exact_eq"
+            );
+
+            // json (no version byte) & jsonb (0x01 version byte + canonical JSON) round-trip.
+            let (j_frames, mut j_rows, j_cnt) = run_simple_binary_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out19_json TO STDOUT WITH (FORMAT binary)",
+                3,
+                b'I',
+                &format!("{proto_label}/2a/json_table"),
+            );
+            assert_eq!(j_cnt, 2);
+            assert_eq!(j_frames.len(), 3);
+            j_rows.sort_by_key(|row| {
+                i32::from_be_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap())
+            });
+            assert_eq!(j_rows, expected_json_rows, "{proto_label}/2a/json_bytes");
+
+            pg10_ok(
+                &mut conn_a,
+                "DELETE FROM public.wire_copy_out19_json_mirror",
+                b'I',
+            );
+            let combined_j: Vec<u8> = j_frames.into_iter().flatten().collect();
+            let in_j_sql =
+                "COPY public.wire_copy_out19_json_mirror (id, j, jb) FROM STDIN WITH (FORMAT binary)";
+            send(&mut conn_a, b'Q', &[in_j_sql.as_bytes(), b"\0"].concat());
+            assert_eq!(
+                read(&mut conn_a),
+                (b'G', encode_copy_in_response(3, true).unwrap())
+            );
+            send(&mut conn_a, b'd', &combined_j);
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(read(&mut conn_a), (b'C', b"COPY 2\0".to_vec()));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+            let orig_j = decode_text_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, j, jb FROM public.wire_copy_out19_json ORDER BY id",
+                b'I',
+            ));
+            let mirror_j = decode_text_rows(&pg10_ok(
+                &mut conn_b,
+                "SELECT id, j, jb FROM public.wire_copy_out19_json_mirror ORDER BY id",
+                b'I',
+            ));
+            assert_eq!(mirror_j, orig_j, "{proto_label}/2a/roundtrip_json_exact_eq");
+        }
+
+        // ---------------------------------------------------------------------
+        // 2b. Zero-row table & zero-row query still emit exact 19-byte header +
+        //     2-byte -1 trailer (1 `d` frame of 21 bytes) and COPY 0.
+        // ---------------------------------------------------------------------
+        {
+            let (empty_tbl_frames, empty_tbl_rows, empty_tbl_cnt) = run_simple_binary_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out19_empty TO STDOUT WITH (FORMAT binary)",
+                2,
+                b'I',
+                &format!("{proto_label}/2b/empty_table"),
+            );
+            assert_eq!(empty_tbl_cnt, 0);
+            assert!(empty_tbl_rows.is_empty());
+            assert_eq!(empty_tbl_frames.len(), 1);
+            assert_eq!(empty_tbl_frames[0].len(), 21);
+
+            let (empty_qry_frames, empty_qry_rows, empty_qry_cnt) = run_simple_binary_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT id, txt FROM public.wire_copy_out19_types WHERE false) TO STDOUT WITH (FORMAT binary)",
+                2,
+                b'I',
+                &format!("{proto_label}/2b/empty_query"),
+            );
+            assert_eq!(empty_qry_cnt, 0);
+            assert!(empty_qry_rows.is_empty());
+            assert_eq!(empty_qry_frames, empty_tbl_frames);
+
+            // Round-trip 0-row binary frame into binary COPY FROM STDIN -> COPY 0.
+            let in_empty =
+                "COPY public.wire_copy_out19_empty FROM STDIN WITH (FORMAT binary)";
+            send(&mut conn_a, b'Q', &[in_empty.as_bytes(), b"\0"].concat());
+            assert_eq!(
+                read(&mut conn_a),
+                (b'G', encode_copy_in_response(2, true).unwrap())
+            );
+            send(&mut conn_a, b'd', &empty_tbl_frames[0]);
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(read(&mut conn_a), (b'C', b"COPY 0\0".to_vec()));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+        }
+
+        // ---------------------------------------------------------------------
+        // 2c. Column reorder/subset, legacy BINARY syntax, ENCODING 'UTF8', and
+        //     additional binary types (uuid, int4range, numrange, arrays, record).
+        // ---------------------------------------------------------------------
+        {
+            let (_, mut sub_rows, sub_cnt) = run_simple_binary_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out19_types (txt, id, bin) TO STDOUT BINARY",
+                3,
+                b'I',
+                &format!("{proto_label}/2c/subset_legacy_binary"),
+            );
+            assert_eq!(sub_cnt, 3);
+            sub_rows.sort_by_key(|row| {
+                i32::from_be_bytes(row[1].as_ref().unwrap().as_slice().try_into().unwrap())
+            });
+            assert_eq!(
+                sub_rows,
+                vec![
+                    vec![
+                        Some("utf8-€-🦀\t\n\\N".as_bytes().to_vec()),
+                        Some(1i32.to_be_bytes().to_vec()),
+                        Some(vec![0x00, 0xff, 0x01, 0x7f]),
+                    ],
+                    vec![
+                        Some(Vec::new()),
+                        Some(2i32.to_be_bytes().to_vec()),
+                        Some(Vec::new()),
+                    ],
+                    vec![None, Some(3i32.to_be_bytes().to_vec()), None],
+                ]
+            );
+
+            let (_, extra_rows, extra_cnt) = run_simple_binary_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT \
+                    'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, \
+                    '[1,5)'::int4range, \
+                    ARRAY[10, NULL, 30]::integer[], \
+                    ROW(7::int4, NULL::text, 'ok'::text) \
+                 ) TO STDOUT WITH (FORMAT binary, ENCODING 'UTF8')",
+                4,
+                b'I',
+                &format!("{proto_label}/2c/extra_binary_types"),
+            );
+            assert_eq!(extra_cnt, 1);
+            let want_uuid = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+                .parse::<astersql_types::pg_uuid::PgUuid>()
+                .unwrap()
+                .as_bytes()
+                .to_vec();
+            let want_range = "[1,5)"
+                .parse::<astersql_types::pg_int4range::PgInt4Range>()
+                .unwrap()
+                .to_binary();
+            // ARRAY[10, NULL, 30]::int4[]: ndim=1, has_null=1, elem_oid=23, dim=3, lbound=1, 4+10, -1, 4+30.
+            let mut want_arr = Vec::new();
+            want_arr.extend_from_slice(&1i32.to_be_bytes());
+            want_arr.extend_from_slice(&1i32.to_be_bytes());
+            want_arr.extend_from_slice(&23u32.to_be_bytes());
+            want_arr.extend_from_slice(&3i32.to_be_bytes());
+            want_arr.extend_from_slice(&1i32.to_be_bytes());
+            want_arr.extend_from_slice(&4i32.to_be_bytes());
+            want_arr.extend_from_slice(&10i32.to_be_bytes());
+            want_arr.extend_from_slice(&(-1i32).to_be_bytes());
+            want_arr.extend_from_slice(&4i32.to_be_bytes());
+            want_arr.extend_from_slice(&30i32.to_be_bytes());
+            // ROW(7::int4, NULL::text, 'ok'::text): nfields=3, (23, 4, 7), (25, -1), (25, 2, "ok").
+            let mut want_rec = Vec::new();
+            want_rec.extend_from_slice(&3i32.to_be_bytes());
+            want_rec.extend_from_slice(&23u32.to_be_bytes());
+            want_rec.extend_from_slice(&4i32.to_be_bytes());
+            want_rec.extend_from_slice(&7i32.to_be_bytes());
+            want_rec.extend_from_slice(&25u32.to_be_bytes());
+            want_rec.extend_from_slice(&(-1i32).to_be_bytes());
+            want_rec.extend_from_slice(&25u32.to_be_bytes());
+            want_rec.extend_from_slice(&2i32.to_be_bytes());
+            want_rec.extend_from_slice(b"ok");
+
+            assert_eq!(
+                extra_rows,
+                vec![vec![
+                    Some(want_uuid),
+                    Some(want_range),
+                    Some(want_arr),
+                    Some(want_rec),
+                ]],
+                "{proto_label}/2c/extra_binary_payloads"
+            );
+        }
+
+        // ---------------------------------------------------------------------
+        // 2d. Multi-statement Simple Query (`Q`) with binary COPY OUT.
+        // ---------------------------------------------------------------------
+        {
+            let multi_sql = "SELECT 100; COPY (SELECT id, txt FROM public.wire_copy_out19_types ORDER BY id) TO STDOUT WITH (FORMAT binary); SELECT 200";
+            send(&mut conn_a, b'Q', &[multi_sql.as_bytes(), b"\0"].concat());
+            assert_eq!(read(&mut conn_a).0, b'T');
+            assert_eq!(read(&mut conn_a).0, b'D');
+            assert_eq!(read(&mut conn_a), (b'C', b"SELECT 1\0".to_vec()));
+
+            let (m_frames, m_rows, m_cnt) = read_binary_copy_out_stream(
+                &mut conn_a,
+                2,
+                &format!("{proto_label}/2d/multi_q_binary"),
+            );
+            assert_eq!(m_cnt, 3);
+            assert_eq!(m_frames.len(), 4);
+            assert_eq!(
+                m_rows,
+                vec![
+                    vec![
+                        Some(1i32.to_be_bytes().to_vec()),
+                        Some("utf8-€-🦀\t\n\\N".as_bytes().to_vec()),
+                    ],
+                    vec![Some(2i32.to_be_bytes().to_vec()), Some(Vec::new())],
+                    vec![Some(3i32.to_be_bytes().to_vec()), None],
+                ]
+            );
+
+            assert_eq!(read(&mut conn_a).0, b'T');
+            assert_eq!(read(&mut conn_a).0, b'D');
+            assert_eq!(read(&mut conn_a), (b'C', b"SELECT 1\0".to_vec()));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+        }
+
+        // ---------------------------------------------------------------------
+        // 2e. Extended Query (Parse/Bind/Describe/Execute/Sync) for table, query,
+        //     maxRows=1 (must NOT paginate), Bind result_format=0 (COPY SQL wins),
+        //     and 0-row binary COPY OUT.
+        // ---------------------------------------------------------------------
+        {
+            // Table source via Extended Query with maxRows=1 and Bind result_formats=[0].
+            parse(
+                &mut conn_a,
+                "bin_tbl_stmt",
+                "COPY public.wire_copy_out19_json (id, j, jb) TO STDOUT WITH (FORMAT binary)",
+                &[],
+            );
+            send(&mut conn_a, b'D', b"Sbin_tbl_stmt\0");
+            bind(&mut conn_a, "bin_tbl_p", "bin_tbl_stmt", &[], &[], &[0]);
+            send(&mut conn_a, b'D', b"Pbin_tbl_p\0");
+            let mut exec_max1 = b"bin_tbl_p\0".to_vec();
+            exec_max1.extend_from_slice(&1u32.to_be_bytes());
+            send(&mut conn_a, b'E', &exec_max1);
+            send(&mut conn_a, b'S', b"");
+
+            assert_eq!(read(&mut conn_a), (b'1', vec![]));
+            assert_eq!(read(&mut conn_a), (b't', 0i16.to_be_bytes().to_vec()));
+            assert_eq!(read(&mut conn_a), (b'n', vec![]));
+            assert_eq!(read(&mut conn_a), (b'2', vec![]));
+            assert_eq!(read(&mut conn_a), (b'n', vec![]));
+            let (ext_frames, mut ext_rows, ext_cnt) = read_binary_copy_out_stream(
+                &mut conn_a,
+                3,
+                &format!("{proto_label}/2e/ext_table_max1"),
+            );
+            assert_eq!(ext_cnt, 2);
+            assert_eq!(ext_frames.len(), 3);
+            ext_rows.sort_by_key(|row| {
+                i32::from_be_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap())
+            });
+            assert_eq!(ext_rows, expected_json_rows);
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+            // Query source (0 rows) via Extended Query.
+            parse(
+                &mut conn_a,
+                "bin_zero_stmt",
+                "COPY (SELECT id, v FROM public.wire_copy_out19_empty) TO STDOUT WITH (FORMAT binary)",
+                &[],
+            );
+            bind(&mut conn_a, "bin_zero_p", "bin_zero_stmt", &[], &[], &[]);
+            execute(&mut conn_a, "bin_zero_p");
+            send(&mut conn_a, b'S', b"");
+
+            assert_eq!(read(&mut conn_a), (b'1', vec![]));
+            assert_eq!(read(&mut conn_a), (b'2', vec![]));
+            let (ext_z_frames, ext_z_rows, ext_z_cnt) = read_binary_copy_out_stream(
+                &mut conn_a,
+                2,
+                &format!("{proto_label}/2e/ext_query_zero"),
+            );
+            assert_eq!(ext_z_cnt, 0);
+            assert!(ext_z_rows.is_empty());
+            assert_eq!(ext_z_frames.len(), 1);
+            assert_eq!(ext_z_frames[0].len(), 21);
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+            for close_body in [
+                b"Pbin_tbl_p\0".as_slice(),
+                b"Sbin_tbl_stmt\0".as_slice(),
+                b"Pbin_zero_p\0".as_slice(),
+                b"Sbin_zero_stmt\0".as_slice(),
+            ] {
+                send(&mut conn_a, b'C', close_body);
+            }
+            send(&mut conn_a, b'S', b"");
+            for _ in 0..4 {
+                assert_eq!(read(&mut conn_a), (b'3', vec![]));
+            }
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+        }
+
+        // ---------------------------------------------------------------------
+        // 2f. Explicit transaction visibility & snapshot isolation.
+        // ---------------------------------------------------------------------
+        {
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            pg10_ok(
+                &mut conn_a,
+                "INSERT INTO public.wire_copy_out19_empty VALUES (10, 'in_txn')",
+                b'T',
+            );
+            let (a_frames, a_rows, a_cnt) = run_simple_binary_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out19_empty TO STDOUT WITH (FORMAT binary)",
+                2,
+                b'T',
+                &format!("{proto_label}/2f/txn_a_sees_uncommitted"),
+            );
+            assert_eq!(a_cnt, 1);
+            assert_eq!(a_frames.len(), 2);
+            assert_eq!(
+                a_rows,
+                vec![vec![
+                    Some(10i32.to_be_bytes().to_vec()),
+                    Some(b"in_txn".to_vec()),
+                ]]
+            );
+
+            // Independent B still sees baseline (0 rows -> 21-byte header+trailer frame).
+            let (b_frames, b_rows, b_cnt) = run_simple_binary_copy_out_ok(
+                &mut conn_b,
+                "COPY public.wire_copy_out19_empty TO STDOUT WITH (FORMAT binary)",
+                2,
+                b'I',
+                &format!("{proto_label}/2f/txn_b_sees_baseline"),
+            );
+            assert_eq!(b_cnt, 0);
+            assert!(b_rows.is_empty());
+            assert_eq!(b_frames.len(), 1);
+            assert_eq!(b_frames[0].len(), 21);
+
+            pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+            let (rb_frames, rb_rows, rb_cnt) = run_simple_binary_copy_out_ok(
+                &mut conn_a,
+                "COPY public.wire_copy_out19_empty TO STDOUT WITH (FORMAT binary)",
+                2,
+                b'I',
+                &format!("{proto_label}/2f/txn_after_rollback"),
+            );
+            assert_eq!(rb_cnt, 0);
+            assert!(rb_rows.is_empty());
+            assert_eq!(rb_frames.len(), 1);
+            assert_eq!(rb_frames[0].len(), 21);
+        }
+
+        // ---------------------------------------------------------------------
+        // 2g. Earliest-stage (pre-H) rejections: unsupported binary codecs (even
+        //     on 0 rows!), invalid binary options, and T -> E -> 25P02 -> ROLLBACK recovery.
+        // ---------------------------------------------------------------------
+        {
+            for (name, sql, expected_state) in [
+                (
+                    "unsupported_codec_oid1002_zero_rows",
+                    "COPY (SELECT proargmodes FROM pg_catalog.pg_proc LIMIT 0) TO STDOUT WITH (FORMAT binary)",
+                    "0A000",
+                ),
+                (
+                    "unsupported_codec_oid1002_nonempty",
+                    "COPY (SELECT proargmodes FROM pg_catalog.pg_proc LIMIT 1) TO STDOUT WITH (FORMAT binary)",
+                    "0A000",
+                ),
+                (
+                    "unsupported_codec_mysql_bit_table",
+                    "COPY public.wire_copy_out19_mysql_bit TO STDOUT WITH (FORMAT binary)",
+                    "0A000",
+                ),
+                (
+                    "binary_delimiter_rejected",
+                    "COPY public.wire_copy_out19_empty TO STDOUT WITH (FORMAT binary, DELIMITER ',')",
+                    "0A000",
+                ),
+                (
+                    "binary_null_rejected",
+                    "COPY public.wire_copy_out19_empty TO STDOUT WITH (FORMAT binary, NULL '')",
+                    "0A000",
+                ),
+                (
+                    "binary_header_rejected",
+                    "COPY public.wire_copy_out19_empty TO STDOUT WITH (FORMAT binary, HEADER true)",
+                    "0A000",
+                ),
+                (
+                    "binary_quote_rejected",
+                    "COPY public.wire_copy_out19_empty TO STDOUT WITH (FORMAT binary, QUOTE '\"')",
+                    "0A000",
+                ),
+                (
+                    "binary_force_quote_rejected",
+                    "COPY public.wire_copy_out19_empty TO STDOUT WITH (FORMAT binary, FORCE_QUOTE *)",
+                    "0A000",
+                ),
+                (
+                    "binary_encoding_latin1",
+                    "COPY public.wire_copy_out19_empty TO STDOUT WITH (FORMAT binary, ENCODING 'LATIN1')",
+                    "0A000",
+                ),
+                (
+                    "binary_encoding_invalid",
+                    "COPY public.wire_copy_out19_empty TO STDOUT WITH (FORMAT binary, ENCODING 'NO_SUCH_ENC')",
+                    "22023",
+                ),
+            ] {
+                assert_binary_copy_out_rejected_pre_h(
+                    &mut conn_a,
+                    sql,
+                    expected_state,
+                    b'I',
+                    &format!("{proto_label}/2g/{name}"),
+                );
+            }
+
+            // Extended Query unsupported binary codec rejects pre-H at Execute (zero H/d/c/C).
+            parse(
+                &mut conn_a,
+                "bad_bin_codec",
+                "COPY (SELECT proargmodes FROM pg_catalog.pg_proc LIMIT 0) TO STDOUT WITH (FORMAT binary)",
+                &[],
+            );
+            bind(&mut conn_a, "bad_bin_p", "bad_bin_codec", &[], &[], &[]);
+            execute(&mut conn_a, "bad_bin_p");
+            send(&mut conn_a, b'S', b"");
+            assert_eq!(read(&mut conn_a), (b'1', vec![]));
+            assert_eq!(read(&mut conn_a), (b'2', vec![]));
+            let (e_tag, e_body) = read(&mut conn_a);
+            assert_eq!(e_tag, b'E', "{proto_label}/2g/ext_bad_codec must emit E pre-H");
+            assert_eq!(error_state(&e_body), Some("0A000"));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+            send(&mut conn_a, b'C', b"Sbad_bin_codec\0");
+            send(&mut conn_a, b'S', b"");
+            assert_eq!(read(&mut conn_a), (b'3', vec![]));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+            // Aborted transaction: T -> pre-H codec error -> E -> 25P02 pre-H -> ROLLBACK -> I recovery.
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            assert_binary_copy_out_rejected_pre_h(
+                &mut conn_a,
+                "COPY (SELECT proargmodes FROM pg_catalog.pg_proc LIMIT 0) TO STDOUT WITH (FORMAT binary)",
+                "0A000",
+                b'E',
+                &format!("{proto_label}/2g/txn_enters_e"),
+            );
+            assert_binary_copy_out_rejected_pre_h(
+                &mut conn_a,
+                "COPY public.wire_copy_out19_empty TO STDOUT WITH (FORMAT binary)",
+                "25P02",
+                b'E',
+                &format!("{proto_label}/2g/aborted_txn_25p02"),
+            );
+            pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+            let (_, rec_rows, rec_cnt) = run_simple_binary_copy_out_ok(
+                &mut conn_a,
+                "COPY (SELECT 1::int4) TO STDOUT WITH (FORMAT binary)",
+                1,
+                b'I',
+                &format!("{proto_label}/2g/recovered_after_rollback"),
+            );
+            assert_eq!(rec_cnt, 1);
+            assert_eq!(rec_rows, vec![vec![Some(1i32.to_be_bytes().to_vec())]]);
+        }
+
+        send(&mut conn_a, b'X', b"");
+        assert_eq!(conn_a.read(&mut eof).unwrap(), 0);
+        send(&mut conn_b, b'X', b"");
+        assert_eq!(conn_b.read(&mut eof).unwrap(), 0);
+    }
+
+    // =========================================================================
+    // 3. Teardown fixtures outside transactions & confirm resource convergence.
+    // =========================================================================
+    mysql_query(
+        &mut conn_mysql,
+        "DROP TABLE test.wire_copy_out19_mysql_bit",
+    );
+    drop(conn_mysql);
+    {
+        let mut cleanup = connect_pg(196610);
+        for sql in [
+            "DROP TABLE public.wire_copy_out19_types",
+            "DROP TABLE public.wire_copy_out19_types_mirror",
+            "DROP TABLE public.wire_copy_out19_json",
+            "DROP TABLE public.wire_copy_out19_json_mirror",
+            "DROP TABLE public.wire_copy_out19_empty",
+        ] {
+            pg10_ok(&mut cleanup, sql, b'I');
+        }
+        send(&mut cleanup, b'X', b"");
+        assert_eq!(cleanup.read(&mut eof).unwrap(), 0);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pg_service.resource_counts().1 != 0 {
+        assert!(Instant::now() < deadline, "pg_copy_19 cleanup timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server.0.close();
+    assert_eq!(pg_service.resource_counts(), (0, 0, 0));
+}
+
+#[test]
+fn pg_copy_21() {
+    use crate::conn::{NativeType, Value};
+    use crate::pg_client_integration_test::{mysql_handshake, mysql_query};
+    use crate::pg_copy::{
+        COPY_BINARY_FIXED_HEADER_LEN, COPY_BINARY_SIGNATURE, CopyBinaryDecoder, CopyOutFaultKind,
+        CopyOutFaultPoint, copy_out_open_query_guards_for_test,
+        copy_out_open_table_guards_for_test, encode_copy_out_response, install_copy_out_fault,
+        sanitize_copy_out_error_message,
+    };
+    use crate::pg_result::{encode_copy_binary_cell, encode_copy_text_cell, encoding_sqlstate};
+    use std::time::Instant;
+
+    struct CopyOut21Driver;
+    impl crate::server::ServerDriver for CopyOut21Driver {
+        fn name(&self) -> &str {
+            "tidb"
+        }
+    }
+    struct CopyOut21Domain;
+    impl crate::server::Domain for CopyOut21Domain {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            1
+        }
+    }
+
+    fn native_type(code: u8) -> NativeType {
+        NativeType {
+            code,
+            flags: 0,
+            length: -1,
+            decimal: -1,
+            postgresql_text_oid: None,
+            postgresql_array_element: None,
+            postgresql_record_fields: None,
+        }
+    }
+
+    fn expected_binary_header() -> [u8; COPY_BINARY_FIXED_HEADER_LEN] {
+        let mut hdr = [0u8; COPY_BINARY_FIXED_HEADER_LEN];
+        hdr[..11].copy_from_slice(&COPY_BINARY_SIGNATURE);
+        hdr
+    }
+
+    fn error_field<'a>(body: &'a [u8], tag: u8) -> Option<&'a str> {
+        body.split(|byte| *byte == 0)
+            .find_map(|field| field.strip_prefix(&[tag]))
+            .and_then(|value| std::str::from_utf8(value).ok())
+    }
+
+    #[track_caller]
+    fn assert_error_response_complete(body: &[u8], expected_state: &str, ctx: &str) {
+        assert_eq!(
+            error_field(body, b'S'),
+            Some("ERROR"),
+            "{ctx}: ErrorResponse missing S=ERROR: {:?}",
+            String::from_utf8_lossy(body)
+        );
+        assert_eq!(
+            error_field(body, b'V'),
+            Some("ERROR"),
+            "{ctx}: ErrorResponse missing V=ERROR: {:?}",
+            String::from_utf8_lossy(body)
+        );
+        assert_eq!(
+            error_field(body, b'C'),
+            Some(expected_state),
+            "{ctx}: ErrorResponse SQLSTATE mismatch: {:?}",
+            String::from_utf8_lossy(body)
+        );
+        let msg = error_field(body, b'M').unwrap_or_else(|| {
+            panic!(
+                "{ctx}: ErrorResponse missing M field: {:?}",
+                String::from_utf8_lossy(body)
+            )
+        });
+        assert!(!msg.is_empty(), "{ctx}: ErrorResponse M must be non-empty");
+        assert!(
+            msg.len() <= 515,
+            "{ctx}: ErrorResponse M must remain bounded (got {} bytes)",
+            msg.len()
+        );
+        assert!(
+            !msg.contains("SCRAM-SHA-256$") && !msg.contains("postgresql_scram_sha256"),
+            "{ctx}: ErrorResponse M leaked SCRAM credential material: {msg:?}"
+        );
+    }
+
+    fn decode_text_rows(messages: &[(u8, Vec<u8>)]) -> Vec<Vec<Option<String>>> {
+        messages
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| {
+                let body = &m.1;
+                let count = i16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+                let mut offset = 2;
+                let mut cols = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let len = i32::from_be_bytes(body[offset..offset + 4].try_into().unwrap());
+                    offset += 4;
+                    if len == -1 {
+                        cols.push(None);
+                    } else {
+                        let len = len as usize;
+                        cols.push(Some(
+                            String::from_utf8(body[offset..offset + len].to_vec()).unwrap(),
+                        ));
+                        offset += len;
+                    }
+                }
+                assert_eq!(offset, body.len());
+                cols
+            })
+            .collect()
+    }
+
+    fn s0_rows() -> Vec<Vec<Option<String>>> {
+        vec![
+            vec![Some("1".to_owned()), None],
+            vec![Some("2".to_owned()), Some(String::new())],
+            vec![Some("3".to_owned()), Some("é".to_owned())],
+            vec![
+                Some("4".to_owned()),
+                Some("a\tb,c\"d\\e\rf\ng".to_owned()),
+            ],
+            vec![Some("5".to_owned()), Some("\\N".to_owned())],
+        ]
+    }
+
+    fn fetch_probe_rows(sock: &mut TcpStream) -> Vec<Vec<Option<String>>> {
+        let msgs = pg10_ok(
+            sock,
+            "SELECT id, v FROM public.wire_copy_out21_probe ORDER BY id",
+            b'I',
+        );
+        decode_text_rows(&msgs)
+    }
+
+    #[track_caller]
+    fn read_copy_out_pre_h_failure(
+        sock: &mut TcpStream,
+        expected_state: &str,
+        expected_z: Option<u8>,
+        ctx: &str,
+    ) -> Vec<u8> {
+        let mut error_body = None;
+        loop {
+            let (tag, body) = read(sock);
+            assert!(
+                !matches!(tag, b'H' | b'd' | b'c' | b'C' | b'T' | b'D' | b's'),
+                "{ctx}: pre-H failure must never emit `{}`: {:?}",
+                tag as char,
+                String::from_utf8_lossy(&body)
+            );
+            match tag {
+                b'N' => {}
+                b'E' => {
+                    assert!(
+                        error_body.is_none(),
+                        "{ctx}: duplicate ErrorResponse before Z"
+                    );
+                    assert_error_response_complete(&body, expected_state, ctx);
+                    error_body = Some(body);
+                    if expected_z.is_none() {
+                        return error_body.unwrap();
+                    }
+                }
+                b'Z' => {
+                    let expected = expected_z.unwrap_or_else(|| {
+                        panic!("{ctx}: unexpected Z({body:?}) before Extended Sync")
+                    });
+                    assert_eq!(body, vec![expected], "{ctx}: unexpected Z status");
+                    return error_body.unwrap_or_else(|| {
+                        panic!("{ctx}: received Z without ErrorResponse E")
+                    });
+                }
+                other => panic!(
+                    "{ctx}: unexpected tag `{}` ({other:#x}) during pre-H failure: {body:?}",
+                    other as char
+                ),
+            }
+        }
+    }
+
+    #[track_caller]
+    fn read_copy_out_post_h_failure(
+        sock: &mut TcpStream,
+        expected_cols: usize,
+        is_binary: bool,
+        min_d_frames: usize,
+        expected_state: &str,
+        expected_z: Option<u8>,
+        ctx: &str,
+    ) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let (h_tag, h_body) = loop {
+            let (tag, body) = read(sock);
+            if tag == b'N' {
+                continue;
+            }
+            break (tag, body);
+        };
+        assert_eq!(
+            h_tag,
+            b'H',
+            "{ctx}: expected CopyOutResponse H, got `{}` ({:?})",
+            h_tag as char,
+            String::from_utf8_lossy(&h_body)
+        );
+        let want_h = encode_copy_out_response(expected_cols, is_binary).unwrap();
+        assert_eq!(h_body, want_h, "{ctx}: CopyOutResponse H mismatch");
+
+        let mut d_frames = Vec::new();
+        let err_body = loop {
+            let (tag, body) = read(sock);
+            assert!(
+                !matches!(tag, b'c' | b'C' | b'T' | b'D' | b's'),
+                "{ctx}: post-H failure must never emit `{}` (c/C/T/D/s): {:?}",
+                tag as char,
+                String::from_utf8_lossy(&body)
+            );
+            match tag {
+                b'd' => d_frames.push(body),
+                b'E' => {
+                    assert_error_response_complete(&body, expected_state, ctx);
+                    break body;
+                }
+                b'Z' => panic!("{ctx}: received Z before ErrorResponse E after H"),
+                other => panic!(
+                    "{ctx}: unexpected tag `{}` ({other:#x}) during post-H failure: {body:?}",
+                    other as char
+                ),
+            }
+        };
+
+        assert!(
+            d_frames.len() >= min_d_frames,
+            "{ctx}: expected at least {min_d_frames} partial d frames before E, got {}",
+            d_frames.len()
+        );
+        if is_binary && !d_frames.is_empty() {
+            let hdr = expected_binary_header();
+            assert!(
+                d_frames[0].len() > COPY_BINARY_FIXED_HEADER_LEN,
+                "{ctx}: binary prefix first d frame must contain header + row"
+            );
+            assert_eq!(
+                &d_frames[0][..COPY_BINARY_FIXED_HEADER_LEN],
+                &hdr,
+                "{ctx}: binary prefix must start with exact 19-byte header"
+            );
+            assert_ne!(
+                d_frames.last().unwrap().as_slice(),
+                &(-1i16).to_be_bytes(),
+                "{ctx}: failed binary COPY OUT must NEVER emit -1 trailer d frame"
+            );
+            // Prefix must be flagged incomplete/failed (no -1 trailer seen).
+            let mut dec = CopyBinaryDecoder::new(expected_cols);
+            for frame in &d_frames {
+                dec.feed(frame)
+                    .unwrap_or_else(|e| panic!("{ctx}: binary prefix decode failed: {e:?}"));
+            }
+            assert!(
+                !dec.trailer_seen(),
+                "{ctx}: failed binary COPY OUT prefix must not carry -1 trailer"
+            );
+        }
+
+        if let Some(expected_status) = expected_z {
+            let (z_tag, z_body) = read(sock);
+            assert_eq!(z_tag, b'Z', "{ctx}: expected ReadyForQuery Z after E");
+            assert_eq!(
+                z_body,
+                vec![expected_status],
+                "{ctx}: unexpected ReadyForQuery Z status after post-H failure"
+            );
+        }
+
+        (d_frames, err_body)
+    }
+
+    #[track_caller]
+    fn read_copy_out_success(
+        sock: &mut TcpStream,
+        expected_cols: usize,
+        is_binary: bool,
+        expected_z: Option<u8>,
+        ctx: &str,
+    ) -> (Vec<Vec<u8>>, u64) {
+        let (h_tag, h_body) = read(sock);
+        assert_eq!(
+            h_tag,
+            b'H',
+            "{ctx}: expected CopyOutResponse H, got `{}` ({:?})",
+            h_tag as char,
+            String::from_utf8_lossy(&h_body)
+        );
+        assert_eq!(
+            h_body,
+            encode_copy_out_response(expected_cols, is_binary).unwrap(),
+            "{ctx}: CopyOutResponse H mismatch"
+        );
+        let mut frames = Vec::new();
+        loop {
+            let (tag, body) = read(sock);
+            match tag {
+                b'd' => frames.push(body),
+                b'c' => {
+                    assert!(body.is_empty(), "{ctx}: CopyDone body must be empty");
+                    break;
+                }
+                other => panic!(
+                    "{ctx}: unexpected tag `{}` during successful COPY OUT: {:?}",
+                    other as char,
+                    String::from_utf8_lossy(&body)
+                ),
+            }
+        }
+        let (c_tag, c_body) = read(sock);
+        assert_eq!(c_tag, b'C', "{ctx}: expected CommandComplete C after c");
+        let c_str = std::str::from_utf8(&c_body).unwrap();
+        let count: u64 = c_str
+            .strip_prefix("COPY ")
+            .and_then(|rest| rest.strip_suffix('\0'))
+            .unwrap_or_else(|| panic!("{ctx}: expected COPY <n>\\0, got {c_str:?}"))
+            .parse()
+            .unwrap();
+        if let Some(expected_status) = expected_z {
+            let (z_tag, z_body) = read(sock);
+            assert_eq!(z_tag, b'Z', "{ctx}: expected Z after C");
+            assert_eq!(z_body, vec![expected_status], "{ctx}: unexpected Z status");
+        }
+        (frames, count)
+    }
+
+    // =========================================================================
+    // 1. Unit tests: encoding SQLSTATEs (22021 / 22P02 / 0A000) and bounded
+    //    secret-safe diagnostic sanitization.
+    // =========================================================================
+    {
+        let nul_txt = encode_copy_text_cell(
+            &Value::Text("secret_row\0payload".to_owned()),
+            25,
+            &native_type(253),
+            Default::default(),
+        )
+        .expect_err("unit/1/text_nul must fail");
+        assert_eq!(encoding_sqlstate(&nul_txt), "22021", "unit/1/text_nul_state");
+        assert!(
+            !nul_txt.to_string().contains("secret_row"),
+            "unit/1/text_nul must not leak row text"
+        );
+
+        let nul_bin = encode_copy_binary_cell(
+            &Value::Text("secret_row\0payload".to_owned()),
+            25,
+            &native_type(253),
+        )
+        .expect_err("unit/1/bin_nul must fail");
+        assert_eq!(encoding_sqlstate(&nul_bin), "22021", "unit/1/bin_nul_state");
+
+        let bad_json = encode_copy_text_cell(
+            &Value::Text("{\"k\":\"a\0b\"}".to_owned()),
+            114,
+            &native_type(astersql_parser_mysql::r#type::TypePgJson),
+            Default::default(),
+        )
+        .expect_err("unit/1/json_nul must fail");
+        assert_eq!(encoding_sqlstate(&bad_json), "22021", "unit/1/json_nul_state");
+
+        let bad_jsonb = encode_copy_binary_cell(
+            &Value::Text("{\"k\":\"a\0b\"}".to_owned()),
+            3802,
+            &native_type(astersql_parser_mysql::r#type::TypePgJsonb),
+        )
+        .expect_err("unit/1/jsonb_nul must fail");
+        assert_eq!(
+            encoding_sqlstate(&bad_jsonb),
+            "22021",
+            "unit/1/jsonb_nul_state"
+        );
+
+        let bad_uuid = encode_copy_text_cell(
+            &Value::Text("not-a-uuid".to_owned()),
+            2950,
+            &native_type(astersql_parser_mysql::r#type::TypePgUuid),
+            Default::default(),
+        )
+        .expect_err("unit/1/uuid_bad must fail");
+        assert_eq!(encoding_sqlstate(&bad_uuid), "22P02", "unit/1/uuid_bad_state");
+
+        let ts_bridge = encode_copy_text_cell(
+            &Value::Text("2024-01-01 00:00:00".to_owned()),
+            1114,
+            &native_type(7),
+            Default::default(),
+        )
+        .expect_err("unit/1/ts_bridge must fail");
+        assert_eq!(
+            encoding_sqlstate(&ts_bridge),
+            "0A000",
+            "unit/1/ts_bridge_state"
+        );
+
+        // Diagnostic sanitization: short plain message preserved, SCRAM redacted, huge payload bounded.
+        assert_eq!(
+            sanitize_copy_out_error_message("division by zero").as_ref(),
+            "division by zero"
+        );
+        let scram_redacted = sanitize_copy_out_error_message(
+            "failed on SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy",
+        );
+        assert!(
+            !scram_redacted.contains("SCRAM-SHA-256$") && !scram_redacted.contains("c2FsdA=="),
+            "unit/1/scram_redacted: {scram_redacted}"
+        );
+        let huge = "x".repeat(2048);
+        let bounded = sanitize_copy_out_error_message(&huge);
+        assert!(
+            bounded.len() <= 515 && bounded.ends_with("..."),
+            "unit/1/bounded_len: {}",
+            bounded.len()
+        );
+    }
+
+    // =========================================================================
+    // 2. Live dual PG + MySQL server over shared ConcreteSessionDriver & storage.
+    // =========================================================================
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            postgres_port: Some(0),
+            status: crate::server::StatusConfig {
+                report_status: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(CopyOut21Driver),
+    );
+    server
+        .set_connection_runtime(driver, Arc::new(CanonicalConnectionDomain::new(domain)))
+        .unwrap();
+    server.run(Arc::new(CopyOut21Domain)).unwrap();
+
+    struct DualServerGuard(Arc<crate::server::Server>);
+    impl Drop for DualServerGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let server = DualServerGuard(server);
+    let pg_addr = server.0.postgres_listener_addr().unwrap();
+    let mysql_addr = server.0.listener_addr().unwrap();
+    let pg_service = server.0.postgres_service_for_test();
+
+    let connect_pg = |version: u32| -> (TcpStream, u32) {
+        let mut sock = TcpStream::connect(pg_addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let startup = [
+            version.to_be_bytes().as_slice(),
+            b"user\0root\0database\0test\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0",
+        ]
+        .concat();
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        assert_eq!(read(&mut sock).0, b'R');
+        let mut pid = 0u32;
+        loop {
+            let (tag, body) = read(&mut sock);
+            if tag == b'K' {
+                pid = u32::from_be_bytes(body[..4].try_into().unwrap());
+            } else if tag == b'Z' {
+                assert_eq!(body, b"I");
+                assert_ne!(pid, 0, "expected BackendKeyData pid during startup");
+                return (sock, pid);
+            }
+        }
+    };
+
+    let mut conn_mysql = TcpStream::connect(mysql_addr).unwrap();
+    conn_mysql
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    mysql_handshake(&mut conn_mysql);
+
+    // Setup fixtures outside transactions.
+    {
+        let (mut setup, _) = connect_pg(196610);
+        pg10_ok(
+            &mut setup,
+            "CREATE TABLE public.wire_copy_out21_probe (id integer PRIMARY KEY, v text)",
+            b'I',
+        );
+        pg10_ok(
+            &mut setup,
+            "CREATE TABLE public.wire_copy_out21_big (id integer PRIMARY KEY, v text)",
+            b'I',
+        );
+        // Seed baseline S0 via COPY FROM STDIN (exact special chars: NULL, '', é, TAB/comma/quote/bslash/CR/LF, \N).
+        let seed_s0 = "COPY public.wire_copy_out21_probe FROM STDIN";
+        send(&mut setup, b'Q', &[seed_s0.as_bytes(), b"\0"].concat());
+        assert_eq!(read(&mut setup).0, b'G');
+        send(
+            &mut setup,
+            b'd',
+            "1\t\\N\n2\t\n3\té\n4\ta\\tb,c\"d\\\\e\\rf\\ng\n5\t\\\\N\n".as_bytes(),
+        );
+        send(&mut setup, b'c', b"");
+        assert_eq!(read(&mut setup), (b'C', b"COPY 5\0".to_vec()));
+        assert_eq!(read(&mut setup), (b'Z', b"I".to_vec()));
+        assert_eq!(fetch_probe_rows(&mut setup), s0_rows());
+
+        // Seed 70 real rows into wire_copy_out21_big (spans >1 real COPY_OUT_BATCH_ROWS=64 batch).
+        let seed_big = "COPY public.wire_copy_out21_big FROM STDIN";
+        send(&mut setup, b'Q', &[seed_big.as_bytes(), b"\0"].concat());
+        assert_eq!(read(&mut setup).0, b'G');
+        let mut big_payload = String::new();
+        for i in 1..=70 {
+            big_payload.push_str(&format!("{i}\trow_{i:03}\n"));
+        }
+        send(&mut setup, b'd', big_payload.as_bytes());
+        send(&mut setup, b'c', b"");
+        assert_eq!(read(&mut setup), (b'C', b"COPY 70\0".to_vec()));
+        assert_eq!(read(&mut setup), (b'Z', b"I".to_vec()));
+
+        send(&mut setup, b'X', b"");
+        let mut eof = [0u8; 1];
+        assert_eq!(setup.read(&mut eof).unwrap(), 0);
+    }
+
+    // Create shared MySQL tables containing real rows that trigger mid-stream PG encoding failures
+    // after row 1 has already been streamed cleanly:
+    //  1) wire_copy_out21_nul: row 2 contains an embedded 0x00 NUL byte -> 22021
+    //  2) wire_copy_out21_ts:  row 1 is NULL (ok), row 2 is non-NULL MySQL native TIMESTAMP -> 0A000
+    mysql_query(
+        &mut conn_mysql,
+        "CREATE TABLE test.wire_copy_out21_nul (id INT PRIMARY KEY, v VARCHAR(32))",
+    );
+    mysql_query(
+        &mut conn_mysql,
+        "INSERT INTO test.wire_copy_out21_nul VALUES (1, 'prefix_ok'), (2, 'bad\\0nul'), (3, 'after_bad')",
+    );
+    let mysql_nul_check = mysql_query(
+        &mut conn_mysql,
+        "SELECT id, v FROM test.wire_copy_out21_nul ORDER BY id",
+    );
+    assert_eq!(
+        mysql_nul_check,
+        vec![
+            vec![Some(b"1".to_vec()), Some(b"prefix_ok".to_vec())],
+            vec![Some(b"2".to_vec()), Some(b"bad\0nul".to_vec())],
+            vec![Some(b"3".to_vec()), Some(b"after_bad".to_vec())],
+        ],
+        "mysql fixture wire_copy_out21_nul must hold real embedded NUL in row 2"
+    );
+
+    mysql_query(
+        &mut conn_mysql,
+        "CREATE TABLE test.wire_copy_out21_ts (id INT PRIMARY KEY, ts TIMESTAMP NULL)",
+    );
+    mysql_query(
+        &mut conn_mysql,
+        "INSERT INTO test.wire_copy_out21_ts VALUES (1, NULL), (2, '2024-01-01 00:00:00'), (3, NULL)",
+    );
+
+    let mut eof = [0u8; 1];
+    for (proto_label, version) in [("pg3.0", 196608u32), ("pg3.2", 196610u32)] {
+        let (mut conn_a, pid_a) = connect_pg(version);
+        let (mut conn_b, _) = connect_pg(version);
+        assert_eq!(fetch_probe_rows(&mut conn_b), s0_rows());
+
+        // =====================================================================
+        // 2a. Pre-H failures: ZERO H/d/c/C, complete ErrorResponse, guard cleanup,
+        //     both I and T starting states, Simple Q and Extended P/B/E/S.
+        // =====================================================================
+        {
+            // Real pre-H failures via Simple Q from I.
+            for (name, sql, expected_state) in [
+                (
+                    "missing_table",
+                    "COPY public.wire_copy_out21_no_such_table TO STDOUT",
+                    "42P01",
+                ),
+                (
+                    "missing_col",
+                    "COPY public.wire_copy_out21_probe (no_such_col) TO STDOUT",
+                    "42703",
+                ),
+                (
+                    "invalid_encoding",
+                    "COPY public.wire_copy_out21_probe TO STDOUT WITH (ENCODING 'INVALID_ENC')",
+                    "22023",
+                ),
+                (
+                    "query_div_zero",
+                    "COPY (SELECT id, 10::int4 / (id - 2::int4)::int4 FROM public.wire_copy_out21_probe ORDER BY id) TO STDOUT",
+                    "22012",
+                ),
+                (
+                    "unsupported_bin_codec",
+                    "COPY (SELECT proargmodes FROM pg_catalog.pg_proc LIMIT 0) TO STDOUT WITH (FORMAT binary)",
+                    "0A000",
+                ),
+            ] {
+                send(&mut conn_a, b'Q', &[sql.as_bytes(), b"\0"].concat());
+                read_copy_out_pre_h_failure(
+                    &mut conn_a,
+                    expected_state,
+                    Some(b'I'),
+                    &format!("{proto_label}/2a/simple_i/{name}"),
+                );
+                assert_eq!(copy_out_open_table_guards_for_test(), 0);
+                assert_eq!(copy_out_open_query_guards_for_test(), 0);
+            }
+
+            // Deterministic injected pre-H Read & Encode faults on table and query.
+            for (name, target, sql, kind, state) in [
+                (
+                    "inj_table_read_pre_h",
+                    Some("wire_copy_out21_probe"),
+                    "COPY public.wire_copy_out21_probe TO STDOUT",
+                    CopyOutFaultKind::Read {
+                        state: "58030",
+                        message: "injected COPY OUT pre-H storage read failure".into(),
+                    },
+                    "58030",
+                ),
+                (
+                    "inj_table_encode_pre_h",
+                    Some("wire_copy_out21_probe"),
+                    "COPY public.wire_copy_out21_probe TO STDOUT WITH (FORMAT csv, HEADER true)",
+                    CopyOutFaultKind::Encode {
+                        state: "22021",
+                        message: "injected COPY OUT pre-H encoder init failure".into(),
+                    },
+                    "22021",
+                ),
+                (
+                    "inj_query_read_pre_h",
+                    None,
+                    "COPY (SELECT id, v FROM public.wire_copy_out21_probe ORDER BY id) TO STDOUT",
+                    CopyOutFaultKind::Read {
+                        state: "58030",
+                        message: "injected COPY OUT query pre-H cursor failure".into(),
+                    },
+                    "58030",
+                ),
+                (
+                    "inj_query_encode_pre_h",
+                    None,
+                    "COPY (SELECT id, v FROM public.wire_copy_out21_probe ORDER BY id) TO STDOUT WITH (FORMAT binary)",
+                    CopyOutFaultKind::Encode {
+                        state: "22021",
+                        message: "injected COPY OUT query pre-H encoder failure".into(),
+                    },
+                    "22021",
+                ),
+            ] {
+                let _fault = install_copy_out_fault(target, CopyOutFaultPoint::BeforeH, kind);
+                send(&mut conn_a, b'Q', &[sql.as_bytes(), b"\0"].concat());
+                read_copy_out_pre_h_failure(
+                    &mut conn_a,
+                    state,
+                    Some(b'I'),
+                    &format!("{proto_label}/2a/{name}"),
+                );
+                assert_eq!(copy_out_open_table_guards_for_test(), 0);
+                assert_eq!(copy_out_open_query_guards_for_test(), 0);
+            }
+
+            // Pre-H failure in explicit transaction T after prior UPDATE via Extended P/B/E + pipelined INSERT + Sync.
+            pg10_ok(&mut conn_a, "BEGIN", b'T');
+            pg10_ok(
+                &mut conn_a,
+                "UPDATE public.wire_copy_out21_probe SET v = 'pre_h_tx_dirty' WHERE id = 1",
+                b'T',
+            );
+            assert_eq!(fetch_probe_rows(&mut conn_b), s0_rows());
+            {
+                let _fault = install_copy_out_fault(
+                    Some("wire_copy_out21_probe"),
+                    CopyOutFaultPoint::BeforeH,
+                    CopyOutFaultKind::Read {
+                        state: "58030",
+                        message: "injected pre-H extended read failure".into(),
+                    },
+                );
+                parse(
+                    &mut conn_a,
+                    "co21_pre_h",
+                    "COPY public.wire_copy_out21_probe TO STDOUT",
+                    &[],
+                );
+                bind(&mut conn_a, "co21_pre_h_p", "co21_pre_h", &[], &[], &[]);
+                execute(&mut conn_a, "co21_pre_h_p");
+                // Pipelined INSERT after failing COPY OUT must be completely discarded until Sync.
+                parse(
+                    &mut conn_a,
+                    "co21_skip_pre",
+                    "INSERT INTO public.wire_copy_out21_probe VALUES (91, 'must_skip')",
+                    &[],
+                );
+                bind(
+                    &mut conn_a,
+                    "co21_skip_pre_p",
+                    "co21_skip_pre",
+                    &[],
+                    &[],
+                    &[],
+                );
+                execute(&mut conn_a, "co21_skip_pre_p");
+                send(&mut conn_a, b'S', b"");
+
+                assert_eq!(read(&mut conn_a), (b'1', vec![]));
+                assert_eq!(read(&mut conn_a), (b'2', vec![]));
+                read_copy_out_pre_h_failure(
+                    &mut conn_a,
+                    "58030",
+                    None,
+                    &format!("{proto_label}/2a/ext_t_pre_h"),
+                );
+                // Next message MUST be Z('E') from Sync — zero messages from pipelined INSERT!
+                assert_eq!(read(&mut conn_a), (b'Z', b"E".to_vec()));
+            }
+            assert_eq!(copy_out_open_table_guards_for_test(), 0);
+            assert_eq!(fetch_probe_rows(&mut conn_b), s0_rows());
+            pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+            assert_eq!(fetch_probe_rows(&mut conn_a), s0_rows());
+            assert_eq!(fetch_probe_rows(&mut conn_b), s0_rows());
+            send(&mut conn_a, b'C', b"Sco21_pre_h\0");
+            send(&mut conn_a, b'S', b"");
+            assert_eq!(read(&mut conn_a), (b'3', vec![]));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+        }
+
+        // =====================================================================
+        // 2b. Post-H REAL (non-injected) mid-stream encoding failures:
+        //     - Embedded NUL (22021) on row 2 in text, CSV+HEADER, and binary
+        //       for BOTH table COPY OUT and query COPY OUT (with streaming Close check)
+        //     - Native MySQL TIMESTAMP bridge (0A000) on row 2 after NULL row 1
+        // =====================================================================
+        {
+            // Table COPY OUT on wire_copy_out21_nul: text, CSV+HEADER, binary.
+            {
+                let sql = "COPY public.wire_copy_out21_nul TO STDOUT";
+                send(&mut conn_a, b'Q', &[sql.as_bytes(), b"\0"].concat());
+                let (prefix, _) = read_copy_out_post_h_failure(
+                    &mut conn_a,
+                    2,
+                    false,
+                    1,
+                    "22021",
+                    Some(b'I'),
+                    &format!("{proto_label}/2b/real_nul_table_text"),
+                );
+                assert_eq!(
+                    prefix,
+                    vec![b"1\tprefix_ok\n".to_vec()],
+                    "{proto_label}/2b/real_nul_table_text: exact row-1 prefix before 22021"
+                );
+                assert_eq!(copy_out_open_table_guards_for_test(), 0);
+            }
+            {
+                let sql =
+                    "COPY public.wire_copy_out21_nul TO STDOUT WITH (FORMAT csv, HEADER true)";
+                send(&mut conn_a, b'Q', &[sql.as_bytes(), b"\0"].concat());
+                let (prefix, _) = read_copy_out_post_h_failure(
+                    &mut conn_a,
+                    2,
+                    false,
+                    2,
+                    "22021",
+                    Some(b'I'),
+                    &format!("{proto_label}/2b/real_nul_table_csv_hdr"),
+                );
+                assert_eq!(
+                    prefix,
+                    vec![b"id,v\n".to_vec(), b"1,prefix_ok\n".to_vec()],
+                    "{proto_label}/2b/real_nul_table_csv_hdr: header + row-1 prefix before 22021"
+                );
+                assert_eq!(copy_out_open_table_guards_for_test(), 0);
+            }
+            {
+                let sql = "COPY public.wire_copy_out21_nul TO STDOUT WITH (FORMAT binary)";
+                send(&mut conn_a, b'Q', &[sql.as_bytes(), b"\0"].concat());
+                let (prefix, _) = read_copy_out_post_h_failure(
+                    &mut conn_a,
+                    2,
+                    true,
+                    1,
+                    "22021",
+                    Some(b'I'),
+                    &format!("{proto_label}/2b/real_nul_table_binary"),
+                );
+                assert_eq!(prefix.len(), 1, "{proto_label}/2b/real_nul_table_binary: 1 prefix d frame");
+                let mut dec = CopyBinaryDecoder::new(2);
+                let decoded = dec.feed(&prefix[0]).unwrap();
+                assert_eq!(
+                    decoded,
+                    vec![vec![
+                        Some(1i32.to_be_bytes().to_vec()),
+                        Some(b"prefix_ok".to_vec()),
+                    ]],
+                    "{proto_label}/2b/real_nul_table_binary: decoded row-1 prefix"
+                );
+                assert_eq!(copy_out_open_table_guards_for_test(), 0);
+            }
+
+            // Query COPY OUT on wire_copy_out21_nul: text, CSV+HEADER, binary + streaming result set Close verification.
+            for (fmt_label, fmt_clause, is_bin, min_d) in [
+                ("text", "", false, 1usize),
+                ("csv_hdr", " WITH (FORMAT csv, HEADER true)", false, 2usize),
+                ("binary", " WITH (FORMAT binary)", true, 1usize),
+            ] {
+                let events_before = pg_service.result_events_for_test(pid_a).len();
+                let sql = format!(
+                    "COPY (SELECT id, v FROM public.wire_copy_out21_nul ORDER BY id) TO STDOUT{fmt_clause}"
+                );
+                send(&mut conn_a, b'Q', &[sql.as_bytes(), b"\0"].concat());
+                let (prefix, _) = read_copy_out_post_h_failure(
+                    &mut conn_a,
+                    2,
+                    is_bin,
+                    min_d,
+                    "22021",
+                    Some(b'I'),
+                    &format!("{proto_label}/2b/real_nul_query_{fmt_label}"),
+                );
+                assert_eq!(prefix.len(), min_d);
+                assert_eq!(copy_out_open_query_guards_for_test(), 0);
+                let all_events = pg_service.result_events_for_test(pid_a);
+                let new_events = &all_events[events_before..];
+                assert_eq!(
+                    new_events.last().map(String::as_str),
+                    Some("Close"),
+                    "{proto_label}/2b/real_nul_query_{fmt_label}: streaming cursor must Close on mid-stream error: {new_events:?}"
+                );
+                assert!(
+                    !new_events.iter().any(|ev| ev == "Finish"),
+                    "{proto_label}/2b/real_nul_query_{fmt_label}: failed stream must not Finish: {new_events:?}"
+                );
+            }
+
+            // Real MySQL native TIMESTAMP bridge error on row 2 after valid NULL row 1 (text & binary).
+            for (fmt_label, fmt_clause, is_bin) in [
+                ("text", "", false),
+                ("binary", " WITH (FORMAT binary)", true),
+            ] {
+                let sql = format!("COPY public.wire_copy_out21_ts TO STDOUT{fmt_clause}");
+                send(&mut conn_a, b'Q', &[sql.as_bytes(), b"\0"].concat());
+                let (prefix, _) = read_copy_out_post_h_failure(
+                    &mut conn_a,
+                    2,
+                    is_bin,
+                    1,
+                    "0A000",
+                    Some(b'I'),
+                    &format!("{proto_label}/2b/real_ts_table_{fmt_label}"),
+                );
+                assert_eq!(prefix.len(), 1);
+                if !is_bin {
+                    assert_eq!(prefix[0], b"1\t\\N\n");
+                }
+                assert_eq!(copy_out_open_table_guards_for_test(), 0);
+            }
+        }
+
+        // =====================================================================
+        // 2c. Deterministic post-H fault injection at real read & encode boundaries:
+        //     - Multi-batch real storage read boundary (after 64 real rows of 70-row table)
+        //     - Table & Query S0 read/encode boundaries after 2 real rows (text, CSV+HEADER, binary)
+        //     - Wire diagnostic safety (SCRAM redaction & bounded length)
+        // =====================================================================
+        {
+            // Multi-batch storage read failure right after batch 1 (64 real rows) before batch 2.
+            {
+                let _fault = install_copy_out_fault(
+                    Some("wire_copy_out21_big"),
+                    CopyOutFaultPoint::AfterRows(64),
+                    CopyOutFaultKind::Read {
+                        state: "58030",
+                        message: "injected multi-batch storage I/O read failure".into(),
+                    },
+                );
+                let sql = "COPY public.wire_copy_out21_big TO STDOUT";
+                send(&mut conn_a, b'Q', &[sql.as_bytes(), b"\0"].concat());
+                let (prefix, _) = read_copy_out_post_h_failure(
+                    &mut conn_a,
+                    2,
+                    false,
+                    64,
+                    "58030",
+                    Some(b'I'),
+                    &format!("{proto_label}/2c/multibatch_read_after_64"),
+                );
+                assert_eq!(
+                    prefix.len(),
+                    64,
+                    "{proto_label}/2c/multibatch_read_after_64: exact 64 real rows before batch-2 read error"
+                );
+                assert_eq!(copy_out_open_table_guards_for_test(), 0);
+            }
+
+            // S0 table & query post-H read & encode faults in text, CSV+HEADER, and binary.
+            for (src_label, target, base_sql) in [
+                (
+                    "table",
+                    Some("wire_copy_out21_probe"),
+                    "COPY public.wire_copy_out21_probe TO STDOUT",
+                ),
+                (
+                    "query",
+                    None,
+                    "COPY (SELECT id, v FROM public.wire_copy_out21_probe ORDER BY id) TO STDOUT",
+                ),
+            ] {
+                for (fmt_label, fmt_clause, is_bin, expected_d) in [
+                    ("text", "", false, 2usize),
+                    ("csv_hdr", " WITH (FORMAT csv, HEADER true)", false, 3usize),
+                    ("binary", " WITH (FORMAT binary)", true, 2usize),
+                ] {
+                    for (fault_label, kind, expected_state) in [
+                        (
+                            "read",
+                            CopyOutFaultKind::Read {
+                                state: "58030",
+                                message: "injected mid-stream COPY OUT read error".into(),
+                            },
+                            "58030",
+                        ),
+                        (
+                            "encode",
+                            CopyOutFaultKind::Encode {
+                                state: "22021",
+                                message: "injected mid-stream COPY OUT encode error".into(),
+                            },
+                            "22021",
+                        ),
+                    ] {
+                        let _fault = install_copy_out_fault(
+                            target,
+                            CopyOutFaultPoint::AfterRows(2),
+                            kind,
+                        );
+                        let sql = format!("{base_sql}{fmt_clause}");
+                        send(&mut conn_a, b'Q', &[sql.as_bytes(), b"\0"].concat());
+                        let (prefix, _) = read_copy_out_post_h_failure(
+                            &mut conn_a,
+                            2,
+                            is_bin,
+                            expected_d,
+                            expected_state,
+                            Some(b'I'),
+                            &format!("{proto_label}/2c/{src_label}_{fmt_label}_{fault_label}"),
+                        );
+                        assert_eq!(prefix.len(), expected_d);
+                        assert_eq!(copy_out_open_table_guards_for_test(), 0);
+                        assert_eq!(copy_out_open_query_guards_for_test(), 0);
+                    }
+                }
+            }
+
+            // Wire diagnostic safety: SCRAM verifier string redacted & oversized payload bounded.
+            {
+                let _fault = install_copy_out_fault(
+                    Some("wire_copy_out21_probe"),
+                    CopyOutFaultPoint::AfterRows(1),
+                    CopyOutFaultKind::Read {
+                        state: "58030",
+                        message: "read failed SCRAM-SHA-256$4096:c2VjcmV0$a2V5:c2VydmVy".into(),
+                    },
+                );
+                let sql = "COPY public.wire_copy_out21_probe TO STDOUT";
+                send(&mut conn_a, b'Q', &[sql.as_bytes(), b"\0"].concat());
+                let (_, err_body) = read_copy_out_post_h_failure(
+                    &mut conn_a,
+                    2,
+                    false,
+                    1,
+                    "58030",
+                    Some(b'I'),
+                    &format!("{proto_label}/2c/diag_scram_redacted"),
+                );
+                assert_eq!(
+                    error_field(&err_body, b'M'),
+                    Some("[SCRAM credential statement redacted]")
+                );
+            }
+            {
+                let _fault = install_copy_out_fault(
+                    Some("wire_copy_out21_probe"),
+                    CopyOutFaultPoint::AfterRows(1),
+                    CopyOutFaultKind::Encode {
+                        state: "22021",
+                        message: format!("row_payload={}", "Z".repeat(1500)),
+                    },
+                );
+                let sql = "COPY public.wire_copy_out21_probe TO STDOUT";
+                send(&mut conn_a, b'Q', &[sql.as_bytes(), b"\0"].concat());
+                let (_, err_body) = read_copy_out_post_h_failure(
+                    &mut conn_a,
+                    2,
+                    false,
+                    1,
+                    "22021",
+                    Some(b'I'),
+                    &format!("{proto_label}/2c/diag_bounded"),
+                );
+                let msg = error_field(&err_body, b'M').unwrap();
+                assert!(msg.len() <= 515 && msg.ends_with("..."));
+            }
+        }
+
+        // =====================================================================
+        // 2d. Recovery matrix:
+        //     - Simple Q from T (prior UPDATE must NOT commit; 25P02 until ROLLBACK;
+        //       COMMIT in E rolls back; ROLLBACK -> new COPY succeeds)
+        //     - Multi-statement Q from I & T (trailing INSERT skipped; prior UPDATE rolled back)
+        //     - Extended P/B/E/S from I (implicit-tx prior UPDATE rolled back on Sync;
+        //       pipelined INSERT discarded until Sync; new COPY succeeds)
+        //     - Extended P/B/E/S from T (prior UPDATE not committed; pipelined INSERT discarded;
+        //       Sync -> Z('E'); ROLLBACK -> Z('I'); new COPY succeeds)
+        // =====================================================================
+        {
+            // 2d-1. Simple Q from T (post-H read & real NUL encode failure, ROLLBACK & failed COMMIT).
+            for (end_cmd, fault_kind) in [
+                ("ROLLBACK", Some(CopyOutFaultKind::Read {
+                    state: "58030",
+                    message: "injected T-state Simple Q read failure".into(),
+                })),
+                ("COMMIT", None),
+            ] {
+                pg10_ok(&mut conn_a, "BEGIN", b'T');
+                pg10_ok(
+                    &mut conn_a,
+                    "UPDATE public.wire_copy_out21_probe SET v = 'simple_tx_dirty' WHERE id = 1",
+                    b'T',
+                );
+                // Connection B must still see unmodified S0 while A is in uncommitted T.
+                assert_eq!(fetch_probe_rows(&mut conn_b), s0_rows());
+
+                if let Some(kind) = fault_kind {
+                    let _fault = install_copy_out_fault(
+                        Some("wire_copy_out21_probe"),
+                        CopyOutFaultPoint::AfterRows(2),
+                        kind,
+                    );
+                    let sql = "COPY public.wire_copy_out21_probe TO STDOUT";
+                    send(&mut conn_a, b'Q', &[sql.as_bytes(), b"\0"].concat());
+                    let (prefix, _) = read_copy_out_post_h_failure(
+                        &mut conn_a,
+                        2,
+                        false,
+                        2,
+                        "58030",
+                        Some(b'E'),
+                        &format!("{proto_label}/2d1/simple_t_{end_cmd}"),
+                    );
+                    // Prefix saw our uncommitted UPDATE on row 1, yet prefix must be discarded as failed!
+                    assert!(
+                        prefix.iter().any(|f| f == b"1\tsimple_tx_dirty\n"),
+                        "{proto_label}/2d1/simple_t_{end_cmd}: prefix should reflect uncommitted T snapshot"
+                    );
+                } else {
+                    let sql = "COPY public.wire_copy_out21_nul TO STDOUT WITH (FORMAT binary)";
+                    send(&mut conn_a, b'Q', &[sql.as_bytes(), b"\0"].concat());
+                    read_copy_out_post_h_failure(
+                        &mut conn_a,
+                        2,
+                        true,
+                        1,
+                        "22021",
+                        Some(b'E'),
+                        &format!("{proto_label}/2d1/simple_t_real_nul_{end_cmd}"),
+                    );
+                }
+
+                // In E state: another COPY OUT rejects pre-H with 25P02, and B still sees S0.
+                let retry_sql = "COPY public.wire_copy_out21_probe TO STDOUT";
+                send(&mut conn_a, b'Q', &[retry_sql.as_bytes(), b"\0"].concat());
+                read_copy_out_pre_h_failure(
+                    &mut conn_a,
+                    "25P02",
+                    Some(b'E'),
+                    &format!("{proto_label}/2d1/aborted_25p02_{end_cmd}"),
+                );
+                assert_eq!(fetch_probe_rows(&mut conn_b), s0_rows());
+
+                // ROLLBACK (or COMMIT in aborted E -> ROLLBACK) clears E -> I without committing prior UPDATE.
+                let end_msgs = pg10_ok(&mut conn_a, end_cmd, b'I');
+                assert_eq!(
+                    end_msgs,
+                    vec![(b'C', b"ROLLBACK\0".to_vec()), (b'Z', b"I".to_vec())],
+                    "{proto_label}/2d1/{end_cmd}_in_e_must_rollback"
+                );
+                assert_eq!(fetch_probe_rows(&mut conn_a), s0_rows());
+                assert_eq!(fetch_probe_rows(&mut conn_b), s0_rows());
+
+                // Fresh COPY OUT succeeds after recovery!
+                let ok_sql = "COPY (SELECT id, v FROM public.wire_copy_out21_probe ORDER BY id) TO STDOUT";
+                send(&mut conn_a, b'Q', &[ok_sql.as_bytes(), b"\0"].concat());
+                let (ok_frames, ok_cnt) = read_copy_out_success(
+                    &mut conn_a,
+                    2,
+                    false,
+                    Some(b'I'),
+                    &format!("{proto_label}/2d1/recovered_copy_{end_cmd}"),
+                );
+                assert_eq!(ok_cnt, 5);
+                assert_eq!(ok_frames.len(), 5);
+                assert_eq!(copy_out_open_table_guards_for_test(), 0);
+                assert_eq!(copy_out_open_query_guards_for_test(), 0);
+            }
+
+            // 2d-2. Multi-statement Simple Q from I and from T:
+            //       UPDATE; COPY OUT (fails post-H); INSERT (must be skipped!)
+            for explicit_tx in [false, true] {
+                if explicit_tx {
+                    pg10_ok(&mut conn_a, "BEGIN", b'T');
+                }
+                let _fault = install_copy_out_fault(
+                    Some("wire_copy_out21_probe"),
+                    CopyOutFaultPoint::AfterRows(2),
+                    CopyOutFaultKind::Encode {
+                        state: "22021",
+                        message: "injected multi-stmt COPY OUT mid-stream encode error".into(),
+                    },
+                );
+                let multi_sql = "UPDATE public.wire_copy_out21_probe SET v = 'multi_upd' WHERE id = 1; \
+                    COPY public.wire_copy_out21_probe TO STDOUT; \
+                    INSERT INTO public.wire_copy_out21_probe VALUES (92, 'trailing_must_skip')";
+                send(&mut conn_a, b'Q', &[multi_sql.as_bytes(), b"\0"].concat());
+                // First statement emits C("UPDATE 1\0").
+                assert_eq!(
+                    read(&mut conn_a),
+                    (b'C', b"UPDATE 1\0".to_vec()),
+                    "{proto_label}/2d2(tx={explicit_tx}): first UPDATE C"
+                );
+                // Second statement emits H -> 2 d frames -> E(22021), skips trailing INSERT, emits single Z(I/E).
+                let (prefix, _) = read_copy_out_post_h_failure(
+                    &mut conn_a,
+                    2,
+                    false,
+                    2,
+                    "22021",
+                    Some(if explicit_tx { b'E' } else { b'I' }),
+                    &format!("{proto_label}/2d2(tx={explicit_tx})"),
+                );
+                assert_eq!(prefix.len(), 2);
+                assert_eq!(copy_out_open_table_guards_for_test(), 0);
+
+                // Connection B never saw the UPDATE or the skipped trailing INSERT.
+                assert_eq!(fetch_probe_rows(&mut conn_b), s0_rows());
+                if explicit_tx {
+                    pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+                }
+                assert_eq!(fetch_probe_rows(&mut conn_a), s0_rows());
+                assert_eq!(fetch_probe_rows(&mut conn_b), s0_rows());
+
+                // Fresh COPY OUT succeeds after recovery!
+                let ok_sql = "COPY public.wire_copy_out21_probe TO STDOUT WITH (FORMAT binary)";
+                send(&mut conn_a, b'Q', &[ok_sql.as_bytes(), b"\0"].concat());
+                let (_, ok_cnt) = read_copy_out_success(
+                    &mut conn_a,
+                    2,
+                    true,
+                    Some(b'I'),
+                    &format!("{proto_label}/2d2(tx={explicit_tx})/recovered_copy"),
+                );
+                assert_eq!(ok_cnt, 5);
+            }
+
+            // 2d-3. Extended P/B/E/S from I (implicit-transaction Sync segment):
+            //       UPDATE -> COPY OUT (fails post-H in binary & text) -> pipelined INSERT (discarded) -> Sync (rolls back UPDATE, emits Z('I'))
+            for (case_label, copy_sql, target, is_bin, fault_opt, expected_state, min_d) in [
+                (
+                    "ext_i_table_binary_read",
+                    "COPY public.wire_copy_out21_probe TO STDOUT WITH (FORMAT binary)",
+                    Some("wire_copy_out21_probe"),
+                    true,
+                    Some(CopyOutFaultKind::Read {
+                        state: "58030",
+                        message: "injected extended implicit-tx binary read failure".into(),
+                    }),
+                    "58030",
+                    2usize,
+                ),
+                (
+                    "ext_i_query_text_real_nul",
+                    "COPY (SELECT id, v FROM public.wire_copy_out21_nul ORDER BY id) TO STDOUT",
+                    None,
+                    false,
+                    None,
+                    "22021",
+                    1usize,
+                ),
+            ] {
+                let _fault = fault_opt.map(|kind| {
+                    install_copy_out_fault(target, CopyOutFaultPoint::AfterRows(2), kind)
+                });
+                // 1) UPDATE inside same Sync segment starts implicit transaction.
+                parse(
+                    &mut conn_a,
+                    "co21_ext_upd",
+                    "UPDATE public.wire_copy_out21_probe SET v = 'ext_imp_dirty' WHERE id = 1",
+                    &[],
+                );
+                bind(&mut conn_a, "co21_ext_upd_p", "co21_ext_upd", &[], &[], &[]);
+                execute(&mut conn_a, "co21_ext_upd_p");
+                // 2) COPY OUT fails post-H mid-stream.
+                parse(&mut conn_a, "co21_ext_copy", copy_sql, &[]);
+                bind(
+                    &mut conn_a,
+                    "co21_ext_copy_p",
+                    "co21_ext_copy",
+                    &[],
+                    &[],
+                    &[],
+                );
+                execute(&mut conn_a, "co21_ext_copy_p");
+                // 3) Pipelined INSERT + Flush before Sync must be silently discarded!
+                parse(
+                    &mut conn_a,
+                    "co21_ext_skip",
+                    "INSERT INTO public.wire_copy_out21_probe VALUES (93, 'ext_pipelined_skip')",
+                    &[],
+                );
+                bind(
+                    &mut conn_a,
+                    "co21_ext_skip_p",
+                    "co21_ext_skip",
+                    &[],
+                    &[],
+                    &[],
+                );
+                execute(&mut conn_a, "co21_ext_skip_p");
+                send(&mut conn_a, b'H', b"");
+                send(&mut conn_a, b'S', b"");
+
+                assert_eq!(read(&mut conn_a), (b'1', vec![]));
+                assert_eq!(read(&mut conn_a), (b'2', vec![]));
+                assert_eq!(read(&mut conn_a), (b'C', b"UPDATE 1\0".to_vec()));
+                assert_eq!(read(&mut conn_a), (b'1', vec![]));
+                assert_eq!(read(&mut conn_a), (b'2', vec![]));
+                read_copy_out_post_h_failure(
+                    &mut conn_a,
+                    2,
+                    is_bin,
+                    min_d,
+                    expected_state,
+                    None,
+                    &format!("{proto_label}/2d3/{case_label}"),
+                );
+                // Pipelined INSERT & Flush emitted ZERO responses; next wire message is Z('I') from Sync!
+                assert_eq!(
+                    read(&mut conn_a),
+                    (b'Z', b"I".to_vec()),
+                    "{proto_label}/2d3/{case_label}: Sync must roll back implicit tx and emit Z('I')"
+                );
+                assert_eq!(copy_out_open_table_guards_for_test(), 0);
+                assert_eq!(copy_out_open_query_guards_for_test(), 0);
+                // Prior UPDATE rolled back, pipelined INSERT skipped!
+                assert_eq!(fetch_probe_rows(&mut conn_a), s0_rows());
+                assert_eq!(fetch_probe_rows(&mut conn_b), s0_rows());
+
+                // Close statements & verify a new Extended COPY OUT succeeds.
+                send(&mut conn_a, b'C', b"Sco21_ext_upd\0");
+                send(&mut conn_a, b'C', b"Sco21_ext_copy\0");
+                send(&mut conn_a, b'S', b"");
+                assert_eq!(read(&mut conn_a), (b'3', vec![]));
+                assert_eq!(read(&mut conn_a), (b'3', vec![]));
+                assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+                parse(
+                    &mut conn_a,
+                    "co21_ext_ok",
+                    "COPY public.wire_copy_out21_probe TO STDOUT",
+                    &[],
+                );
+                bind(&mut conn_a, "co21_ext_ok_p", "co21_ext_ok", &[], &[], &[]);
+                execute(&mut conn_a, "co21_ext_ok_p");
+                send(&mut conn_a, b'S', b"");
+                assert_eq!(read(&mut conn_a), (b'1', vec![]));
+                assert_eq!(read(&mut conn_a), (b'2', vec![]));
+                let (_, cnt) = read_copy_out_success(
+                    &mut conn_a,
+                    2,
+                    false,
+                    Some(b'I'),
+                    &format!("{proto_label}/2d3/{case_label}/recovered_ext_copy"),
+                );
+                assert_eq!(cnt, 5);
+                send(&mut conn_a, b'C', b"Sco21_ext_ok\0");
+                send(&mut conn_a, b'S', b"");
+                assert_eq!(read(&mut conn_a), (b'3', vec![]));
+                assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+            }
+
+            // 2d-4. Extended P/B/E/S from explicit T:
+            //       BEGIN -> UPDATE -> Extended COPY OUT fails post-H (table & query, CSV & binary)
+            //       -> pipelined INSERT discarded -> Sync emits Z('E') -> prior UPDATE NOT committed
+            //       -> 25P02 before ROLLBACK -> ROLLBACK -> Z('I') -> new Extended COPY OUT succeeds!
+            for (case_label, copy_sql, target, is_bin, min_d, fault_kind, expected_state) in [
+                (
+                    "ext_t_table_csv_encode",
+                    "COPY public.wire_copy_out21_probe TO STDOUT WITH (FORMAT csv, HEADER true)",
+                    Some("wire_copy_out21_probe"),
+                    false,
+                    3usize,
+                    CopyOutFaultKind::Encode {
+                        state: "22021",
+                        message: "injected extended T-state CSV encode failure".into(),
+                    },
+                    "22021",
+                ),
+                (
+                    "ext_t_query_binary_read",
+                    "COPY (SELECT id, v FROM public.wire_copy_out21_probe ORDER BY id) TO STDOUT WITH (FORMAT binary)",
+                    None,
+                    true,
+                    2usize,
+                    CopyOutFaultKind::Read {
+                        state: "58030",
+                        message: "injected extended T-state query binary read failure".into(),
+                    },
+                    "58030",
+                ),
+            ] {
+                pg10_ok(&mut conn_a, "BEGIN", b'T');
+                pg10_ok(
+                    &mut conn_a,
+                    "UPDATE public.wire_copy_out21_probe SET v = 'ext_t_dirty' WHERE id = 1",
+                    b'T',
+                );
+                assert_eq!(fetch_probe_rows(&mut conn_b), s0_rows());
+
+                {
+                    let _fault = install_copy_out_fault(
+                        target,
+                        CopyOutFaultPoint::AfterRows(2),
+                        fault_kind,
+                    );
+                    parse(&mut conn_a, "co21_t_copy", copy_sql, &[]);
+                    bind(&mut conn_a, "co21_t_copy_p", "co21_t_copy", &[], &[], &[]);
+                    execute(&mut conn_a, "co21_t_copy_p");
+                    // Pipelined INSERT before Sync must be discarded!
+                    parse(
+                        &mut conn_a,
+                        "co21_t_skip",
+                        "INSERT INTO public.wire_copy_out21_probe VALUES (94, 'ext_t_skip')",
+                        &[],
+                    );
+                    bind(&mut conn_a, "co21_t_skip_p", "co21_t_skip", &[], &[], &[]);
+                    execute(&mut conn_a, "co21_t_skip_p");
+                    send(&mut conn_a, b'S', b"");
+
+                    assert_eq!(read(&mut conn_a), (b'1', vec![]));
+                    assert_eq!(read(&mut conn_a), (b'2', vec![]));
+                    read_copy_out_post_h_failure(
+                        &mut conn_a,
+                        2,
+                        is_bin,
+                        min_d,
+                        expected_state,
+                        None,
+                        &format!("{proto_label}/2d4/{case_label}"),
+                    );
+                    // Pipelined INSERT produced zero responses; Sync emits Z('E')!
+                    assert_eq!(
+                        read(&mut conn_a),
+                        (b'Z', b"E".to_vec()),
+                        "{proto_label}/2d4/{case_label}: Sync in aborted explicit tx must emit Z('E')"
+                    );
+                }
+
+                assert_eq!(copy_out_open_table_guards_for_test(), 0);
+                assert_eq!(copy_out_open_query_guards_for_test(), 0);
+                assert_eq!(fetch_probe_rows(&mut conn_b), s0_rows());
+
+                // In E state, new Extended SELECT rejects with 25P02 until ROLLBACK.
+                parse(&mut conn_a, "co21_t_probe", "SELECT 1", &[]);
+                send(&mut conn_a, b'S', b"");
+                let (e_tag, e_body) = read(&mut conn_a);
+                assert_eq!(e_tag, b'E');
+                assert_error_response_complete(
+                    &e_body,
+                    "25P02",
+                    &format!("{proto_label}/2d4/{case_label}/aborted_25p02"),
+                );
+                assert_eq!(read(&mut conn_a), (b'Z', b"E".to_vec()));
+
+                // ROLLBACK discards prior UPDATE; both A and B see S0.
+                pg10_ok(&mut conn_a, "ROLLBACK", b'I');
+                assert_eq!(fetch_probe_rows(&mut conn_a), s0_rows());
+                assert_eq!(fetch_probe_rows(&mut conn_b), s0_rows());
+
+                // Reuse the exact same prepared statement `co21_t_copy` after ROLLBACK -> succeeds!
+                bind(&mut conn_a, "co21_t_ok_p", "co21_t_copy", &[], &[], &[]);
+                execute(&mut conn_a, "co21_t_ok_p");
+                send(&mut conn_a, b'S', b"");
+                assert_eq!(read(&mut conn_a), (b'2', vec![]));
+                let (_, ok_cnt) = read_copy_out_success(
+                    &mut conn_a,
+                    2,
+                    is_bin,
+                    Some(b'I'),
+                    &format!("{proto_label}/2d4/{case_label}/reused_stmt_after_rollback"),
+                );
+                assert_eq!(ok_cnt, 5);
+
+                send(&mut conn_a, b'C', b"Sco21_t_copy\0");
+                send(&mut conn_a, b'S', b"");
+                assert_eq!(read(&mut conn_a), (b'3', vec![]));
+                assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+            }
+        }
+
+        send(&mut conn_a, b'X', b"");
+        assert_eq!(conn_a.read(&mut eof).unwrap(), 0);
+        send(&mut conn_b, b'X', b"");
+        assert_eq!(conn_b.read(&mut eof).unwrap(), 0);
+    }
+
+    // =========================================================================
+    // 3. Teardown all fixture tables outside transactions & verify convergence.
+    // =========================================================================
+    mysql_query(&mut conn_mysql, "DROP TABLE test.wire_copy_out21_nul");
+    mysql_query(&mut conn_mysql, "DROP TABLE test.wire_copy_out21_ts");
+    drop(conn_mysql);
+    {
+        let (mut cleanup, _) = connect_pg(196610);
+        for sql in [
+            "DROP TABLE public.wire_copy_out21_probe",
+            "DROP TABLE public.wire_copy_out21_big",
+        ] {
+            pg10_ok(&mut cleanup, sql, b'I');
+        }
+        send(&mut cleanup, b'X', b"");
+        assert_eq!(cleanup.read(&mut eof).unwrap(), 0);
+    }
+
+    assert_eq!(copy_out_open_table_guards_for_test(), 0);
+    assert_eq!(copy_out_open_query_guards_for_test(), 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pg_service.resource_counts().1 != 0 {
+        assert!(Instant::now() < deadline, "pg_copy_21 cleanup timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server.0.close();
+    assert_eq!(pg_service.resource_counts(), (0, 0, 0));
+}

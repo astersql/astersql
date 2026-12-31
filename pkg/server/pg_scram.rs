@@ -131,7 +131,7 @@ impl PendingScram<'_> {
     }
 
     pub(crate) fn verify_final(
-        self,
+        mut self,
         response: &[u8],
     ) -> Result<(String, VerifiedScramIdentity), FinalError> {
         let response = std::str::from_utf8(response).map_err(|_| FinalError::Invalid)?;
@@ -158,8 +158,16 @@ impl PendingScram<'_> {
             decoded,
         )
         .ok_or(FinalError::InvalidPassword)?;
-        let identity = self.identity.ok_or(FinalError::InvalidPassword)?;
+        let identity = self.identity.take().ok_or(FinalError::InvalidPassword)?;
         Ok((format!("v={}", STANDARD.encode(signature)), identity))
+    }
+}
+
+impl Drop for PendingScram<'_> {
+    fn drop(&mut self) {
+        self.verifier.stored_key.fill(0);
+        self.verifier.server_key.fill(0);
+        self.verifier.salt.fill(0);
     }
 }
 
@@ -237,6 +245,7 @@ pub(crate) fn verify_proof(
         *byte ^= signature_byte;
     }
     let candidate_stored_key = digest::digest(&digest::SHA256, &client_key);
+    client_key.fill(0);
     constant_time::verify_slices_are_equal(candidate_stored_key.as_ref(), &verifier.stored_key)
         .ok()?;
 

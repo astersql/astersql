@@ -772,3 +772,15 @@ fn cat61_sql_function_ddl() {
     denied(&query(&mut second, call), "42883", b'I');
     ok(&mut owner, drop, "DROP FUNCTION");
 }
+
+#[test]
+fn show_transaction_isolation_and_current_setting() {
+    assert!(matches!(
+        SessionQuery::parse("SHOW transaction_isolation").unwrap(),
+        Some(SessionQuery::TransactionIsolationShow)
+    ));
+    let meta = SessionQuery::TransactionIsolationShow.metadata();
+    assert_eq!(meta.columns.len(), 1);
+    assert_eq!(meta.columns[0].name, "transaction_isolation");
+    assert_eq!(SessionQuery::TransactionIsolationShow.command(), "SHOW");
+}

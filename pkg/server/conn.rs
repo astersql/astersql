@@ -262,6 +262,12 @@ pub(crate) fn mysql_error_code_and_state(error: &ConnError) -> (u16, &'static [u
                 || lower.contains("query canceled")
             {
                 (1317, b"70100")
+            } else if lower.contains("unknown or incorrect time zone") {
+                (1298, b"HY000")
+            } else if lower.contains("variable 'sql_mode' can't be set") {
+                (1231, b"42000")
+            } else if lower.contains("prepared statement") && lower.contains("not found") {
+                (1243, b"HY000")
             } else if lower.contains("unbound parameter")
                 || lower.contains("incorrect arguments to")
             {
@@ -642,6 +648,13 @@ pub struct NativeType {
     pub postgresql_text_oid: Option<u32>,
     pub postgresql_array_element: Option<astersql_session::runtime::PostgreSQLArrayElement>,
     pub postgresql_record_fields: Option<Vec<astersql_session::runtime::PostgreSQLRecordField>>,
+}
+
+/// Column metadata returned when opening a PostgreSQL COPY OUT streaming handle.
+#[derive(Debug, Clone, Default)]
+pub struct PgCopyOutDescriptor {
+    pub columns: Vec<ColumnInfo>,
+    pub native_types: Vec<NativeType>,
 }
 
 /// Owned-value bridge to the session worker's result set. Iterators and chunks
@@ -1203,6 +1216,53 @@ pub trait TiDBContext: Send + Sync {
             "LOCAL INFILE is not supported by this session".into(),
         ))
     }
+    /// Open a PostgreSQL COPY IN write handle on the owning session worker.
+    /// Validates relation identity, columns, privileges, and column types before G.
+    fn pg_copy_in_begin(
+        &self,
+        _database: Option<String>,
+        _schema: Option<String>,
+        _table: String,
+        _columns: Option<Vec<(String, bool)>>,
+    ) -> ConnResult<astersql_session::runtime::PgCopyInTarget> {
+        Err(ConnError::UnsupportedCommand(0))
+    }
+    /// Stage decoded COPY IN text rows into the active handle without committing.
+    fn pg_copy_in_push_rows(&self, _rows: Vec<Vec<Option<String>>>) -> ConnResult<()> {
+        Err(ConnError::UnsupportedCommand(0))
+    }
+    /// Stage decoded COPY IN binary rows into the active handle without committing.
+    fn pg_copy_in_push_binary_rows(&self, _rows: Vec<Vec<Option<Vec<u8>>>>) -> ConnResult<()> {
+        Err(ConnError::UnsupportedCommand(0))
+    }
+    /// Atomically apply all staged COPY IN rows through the shared relational insert path.
+    fn pg_copy_in_finish(&self) -> ConnResult<u64> {
+        Err(ConnError::UnsupportedCommand(0))
+    }
+    /// Release any active COPY IN write handle without applying staged rows.
+    fn pg_copy_in_abort(&self) -> ConnResult<()> {
+        Ok(())
+    }
+    /// Open a PostgreSQL COPY OUT streaming read handle on the owning session
+    /// worker. Validates relation identity, columns, and SELECT privileges before H.
+    fn pg_copy_out_begin(
+        &self,
+        _database: Option<String>,
+        _schema: Option<String>,
+        _table: String,
+        _columns: Option<Vec<(String, bool)>>,
+    ) -> ConnResult<PgCopyOutDescriptor> {
+        Err(ConnError::UnsupportedCommand(0))
+    }
+    /// Fetch the next bounded chunk of real rows from the active COPY OUT handle.
+    /// Returns an empty Vec when the scan is exhausted.
+    fn pg_copy_out_next_batch(&self, _max_rows: usize) -> ConnResult<Vec<Vec<Value>>> {
+        Err(ConnError::UnsupportedCommand(0))
+    }
+    /// Release any active COPY OUT streaming read handle.
+    fn pg_copy_out_close(&self) -> ConnResult<()> {
+        Ok(())
+    }
     fn execute_query_streaming(
         &self,
         sql: &str,
@@ -1297,6 +1357,13 @@ pub trait TiDBContext: Send + Sync {
     fn record_command_duration(&self, _command: Command, _duration: Duration) {}
     /// Install the transport liveness probe used by SQLKiller checkpoints.
     fn set_connection_alive_probe(&self, _probe: Option<ConnectionAliveProbe>) {}
+    /// Attach the PostgreSQL result materialization tracker so canonical
+    /// record-set materialization accounts live scans and source rows symmetrically.
+    fn set_pg_result_tracker(
+        &self,
+        _tracker: Option<Arc<crate::pg_result::PgResultMaterializationTracker>>,
+    ) {
+    }
     #[cfg(test)]
     fn stmt_retry_fault_for_test(
         &self,

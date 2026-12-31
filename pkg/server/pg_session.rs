@@ -1,12 +1,272 @@
 // Copyright 2026 AsterSQL.
 //! Connection-private PostgreSQL search path; never changes the native SQL mode.
 use crate::conn::{
-    ColumnInfo, NativeType, PgSqlFunctionCommand, PreparedMetadata, QueryResult, TiDBContext, Value,
+    CancellationToken, ColumnInfo, NativeType, PgSqlFunctionCommand, PreparedMetadata, QueryResult,
+    TiDBContext, Value,
 };
 use crate::pg_catalog_query::{ParseResult, Token, lex};
 
+fn read_pg_transaction_isolation(context: &dyn TiDBContext) -> crate::conn::ConnResult<String> {
+    let cancel = CancellationToken::new();
+    let results = context.execute_query("SELECT @@transaction_isolation", false, &cancel)?;
+    let mut raw = None;
+    for result in &results {
+        if raw.is_none() {
+            if let Some(row) = result.rows.first() {
+                if let Some(cell) = row.first() {
+                    raw = match cell {
+                        Value::Text(s) => Some(s.clone()),
+                        Value::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                        _ => None,
+                    };
+                }
+            }
+        }
+        if let Some(lifecycle) = &result.response_lifecycle {
+            lifecycle.finish();
+        }
+    }
+    context.finish_protocol_response(std::time::Duration::ZERO);
+    let normalized = match raw
+        .unwrap_or_else(|| "REPEATABLE-READ".into())
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "READ-COMMITTED" | "READ COMMITTED" => "read committed",
+        "REPEATABLE-READ" | "REPEATABLE READ" => "repeatable read",
+        "SERIALIZABLE" => "serializable",
+        "READ-UNCOMMITTED" | "READ UNCOMMITTED" => "read uncommitted",
+        _ => "repeatable read",
+    };
+    Ok(normalized.into())
+}
+
+pub(crate) fn normalize_application_name(raw: &str) -> String {
+    raw.bytes()
+        .map(|byte| {
+            if (0x20..=0x7e).contains(&byte) {
+                byte as char
+            } else {
+                '?'
+            }
+        })
+        .take(63)
+        .collect()
+}
+
+pub(crate) fn parse_datestyle_value(
+    raw: &str,
+) -> Result<Option<astersql_types::pg_temporal::PgDateOrder>, (&'static str, String)> {
+    use astersql_types::pg_temporal::PgDateOrder;
+    if raw.trim().is_empty() {
+        return Err(("22023", "invalid value for parameter \"DateStyle\"".into()));
+    }
+    let mut order = None;
+    for part in raw.split(',').map(str::trim) {
+        match part.to_ascii_uppercase().as_str() {
+            "ISO" => {}
+            "MDY" => order = Some(PgDateOrder::Mdy),
+            "DMY" => order = Some(PgDateOrder::Dmy),
+            "YMD" => order = Some(PgDateOrder::Ymd),
+            "SQL" | "POSTGRES" | "GERMAN" => {
+                return Err((
+                    "0A000",
+                    "unsupported DateStyle; only ISO output is supported".into(),
+                ));
+            }
+            _ => {
+                return Err(("22023", "invalid value for parameter \"DateStyle\"".into()));
+            }
+        }
+    }
+    Ok(order)
+}
+
+pub(crate) fn validate_extra_float_digits(raw: &str) -> Result<i32, (&'static str, String)> {
+    let value = raw.trim().parse::<i32>().map_err(|_| {
+        (
+            "22023",
+            "invalid value for parameter \"extra_float_digits\"".into(),
+        )
+    })?;
+    if (1..=3).contains(&value) {
+        Ok(value)
+    } else if (-15..=0).contains(&value) {
+        Err(("0A000", "extra_float_digits <= 0 is not supported".into()))
+    } else {
+        Err((
+            "22023",
+            "extra_float_digits must be between -15 and 3".into(),
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PgEncodingResolution {
+    /// Encoding backed by an active shared AsterSQL codec.
+    Supported(&'static str),
+    /// Valid PostgreSQL 18 encoding that does not yet have a shared codec.
+    Unsupported(&'static str),
+    /// Not a valid PostgreSQL 18 encoding name.
+    Invalid,
+}
+
+/// Resolve a PostgreSQL 18 encoding name or official alias into supported,
+/// valid-but-unopened, or invalid classification.
+pub(crate) fn resolve_pg_encoding(raw: &str) -> PgEncodingResolution {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return PgEncodingResolution::Invalid;
+    }
+    let normalized: String = trimmed
+        .bytes()
+        .filter(|byte| byte.is_ascii_alphanumeric())
+        .map(|byte| byte.to_ascii_uppercase() as char)
+        .collect();
+    match normalized.as_str() {
+        "UTF8" | "UNICODE" => PgEncodingResolution::Supported("UTF8"),
+        "SQLASCII" => PgEncodingResolution::Unsupported("SQL_ASCII"),
+        "LATIN1" | "ISO88591" => PgEncodingResolution::Unsupported("LATIN1"),
+        "LATIN2" | "ISO88592" => PgEncodingResolution::Unsupported("LATIN2"),
+        "LATIN3" | "ISO88593" => PgEncodingResolution::Unsupported("LATIN3"),
+        "LATIN4" | "ISO88594" => PgEncodingResolution::Unsupported("LATIN4"),
+        "LATIN5" | "ISO88599" => PgEncodingResolution::Unsupported("LATIN5"),
+        "LATIN6" | "ISO885910" => PgEncodingResolution::Unsupported("LATIN6"),
+        "LATIN7" | "ISO885913" => PgEncodingResolution::Unsupported("LATIN7"),
+        "LATIN8" | "ISO885914" => PgEncodingResolution::Unsupported("LATIN8"),
+        "LATIN9" | "ISO885915" => PgEncodingResolution::Unsupported("LATIN9"),
+        "LATIN10" | "ISO885916" => PgEncodingResolution::Unsupported("LATIN10"),
+        "ISO88595" => PgEncodingResolution::Unsupported("ISO_8859_5"),
+        "ISO88596" => PgEncodingResolution::Unsupported("ISO_8859_6"),
+        "ISO88597" => PgEncodingResolution::Unsupported("ISO_8859_7"),
+        "ISO88598" => PgEncodingResolution::Unsupported("ISO_8859_8"),
+        "WIN866" | "ALT" | "CP866" => PgEncodingResolution::Unsupported("WIN866"),
+        "WIN874" | "CP874" => PgEncodingResolution::Unsupported("WIN874"),
+        "WIN1250" | "WINDOWS1250" | "CP1250" => PgEncodingResolution::Unsupported("WIN1250"),
+        "WIN1251" | "WINDOWS1251" | "CP1251" | "WIN" => {
+            PgEncodingResolution::Unsupported("WIN1251")
+        }
+        "WIN1252" | "WINDOWS1252" | "CP1252" => PgEncodingResolution::Unsupported("WIN1252"),
+        "WIN1253" | "WINDOWS1253" | "CP1253" => PgEncodingResolution::Unsupported("WIN1253"),
+        "WIN1254" | "WINDOWS1254" | "CP1254" => PgEncodingResolution::Unsupported("WIN1254"),
+        "WIN1255" | "WINDOWS1255" | "CP1255" => PgEncodingResolution::Unsupported("WIN1255"),
+        "WIN1256" | "WINDOWS1256" | "CP1256" => PgEncodingResolution::Unsupported("WIN1256"),
+        "WIN1257" | "WINDOWS1257" | "CP1257" => PgEncodingResolution::Unsupported("WIN1257"),
+        "WIN1258" | "WINDOWS1258" | "CP1258" | "TCVN" | "TCVN5712" | "VSCII" => {
+            PgEncodingResolution::Unsupported("WIN1258")
+        }
+        "GBK" | "WIN936" | "CP936" => PgEncodingResolution::Unsupported("GBK"),
+        "GB18030" => PgEncodingResolution::Unsupported("GB18030"),
+        "EUCCN" => PgEncodingResolution::Unsupported("EUC_CN"),
+        "EUCJP" => PgEncodingResolution::Unsupported("EUC_JP"),
+        "EUCJIS2004" => PgEncodingResolution::Unsupported("EUC_JIS_2004"),
+        "EUCKR" => PgEncodingResolution::Unsupported("EUC_KR"),
+        "EUCTW" => PgEncodingResolution::Unsupported("EUC_TW"),
+        "SJIS" | "SHIFTJIS" | "WIN932" | "CP932" => PgEncodingResolution::Unsupported("SJIS"),
+        "SHIFTJIS2004" | "SJIS2004" => PgEncodingResolution::Unsupported("SHIFT_JIS_2004"),
+        "MULEINTERNAL" => PgEncodingResolution::Unsupported("MULE_INTERNAL"),
+        "BIG5" | "WIN950" | "CP950" => PgEncodingResolution::Unsupported("BIG5"),
+        "KOI8R" | "KOI8" => PgEncodingResolution::Unsupported("KOI8R"),
+        "KOI8U" => PgEncodingResolution::Unsupported("KOI8U"),
+        "UHC" | "WIN949" | "CP949" => PgEncodingResolution::Unsupported("UHC"),
+        "JOHAB" => PgEncodingResolution::Unsupported("JOHAB"),
+        _ => PgEncodingResolution::Invalid,
+    }
+}
+
+pub(crate) fn validate_client_encoding(raw: &str) -> Result<&'static str, (&'static str, String)> {
+    match resolve_pg_encoding(raw) {
+        PgEncodingResolution::Supported(canonical) => Ok(canonical),
+        PgEncodingResolution::Unsupported(_) => Err((
+            "0A000",
+            "unsupported client_encoding; only UTF8 is supported".into(),
+        )),
+        PgEncodingResolution::Invalid => Err((
+            "22023",
+            "invalid value for parameter \"client_encoding\"".into(),
+        )),
+    }
+}
+
+pub(crate) fn validate_time_zone_chars(raw: &str) -> Result<(), (&'static str, String)> {
+    if !raw.is_empty()
+        && raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/_+-:.".contains(&byte))
+    {
+        Ok(())
+    } else {
+        Err(("0A000", "unsupported TimeZone value".into()))
+    }
+}
+
+fn parse_pg_transaction_modes(tokens: &[Token]) -> ParseResult<(Option<&'static str>, bool)> {
+    let word =
+        |i: usize, expected: &str| matches!(tokens.get(i), Some(Token::Word(w)) if w == expected);
+    let mut i = 0usize;
+    let mut isolation: Option<&'static str> = None;
+    let mut read_only = false;
+    let mut parsed_any = false;
+    while i < tokens.len() {
+        if parsed_any && tokens[i] == Token::Symbol(',') {
+            i += 1;
+            if i >= tokens.len() {
+                return Err(("42601", "syntax error in transaction mode".into()));
+            }
+        }
+        if word(i, "isolation") && word(i + 1, "level") {
+            if word(i + 2, "read") && word(i + 3, "committed") {
+                isolation = Some("READ COMMITTED");
+                i += 4;
+            } else if word(i + 2, "read") && word(i + 3, "uncommitted") {
+                isolation = Some("READ COMMITTED");
+                i += 4;
+            } else if word(i + 2, "repeatable") && word(i + 3, "read") {
+                isolation = Some("REPEATABLE READ");
+                i += 4;
+            } else if word(i + 2, "serializable") {
+                isolation = Some("SERIALIZABLE");
+                i += 3;
+            } else {
+                return Err(("42601", "invalid transaction isolation level".into()));
+            }
+            parsed_any = true;
+        } else if word(i, "read") && word(i + 1, "only") {
+            read_only = true;
+            i += 2;
+            parsed_any = true;
+        } else if word(i, "read") && word(i + 1, "write") {
+            read_only = false;
+            i += 2;
+            parsed_any = true;
+        } else if word(i, "deferrable") {
+            i += 1;
+            parsed_any = true;
+        } else if word(i, "not") && word(i + 1, "deferrable") {
+            i += 2;
+            parsed_any = true;
+        } else {
+            return Err(("42601", "syntax error in transaction mode".into()));
+        }
+    }
+    if !parsed_any {
+        return Err(("42601", "syntax error in transaction mode".into()));
+    }
+    Ok((isolation, read_only))
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum SessionQuery {
+    BeginTransaction {
+        isolation: Option<&'static str>,
+        read_only: bool,
+    },
     SqlFunction {
         schema: Option<String>,
         name: String,
@@ -21,11 +281,30 @@ pub(crate) enum SessionQuery {
     LcTimeShow,
     LcTimeSet(String, bool),
     LcTimeReset,
+    ApplicationNameShow,
+    ApplicationNameSet(Option<String>, bool),
+    ApplicationNameReset,
+    ClientEncodingShow,
+    ClientEncodingSet(bool),
+    ClientEncodingReset,
+    TimeZoneShow,
+    TimeZoneSet(Option<String>, bool),
+    TimeZoneReset,
+    TransactionIsolationShow,
+    ExtraFloatDigitsShow,
+    ExtraFloatDigitsSet(Option<i32>, bool),
+    ExtraFloatDigitsReset,
+    CurrentSetting {
+        name: String,
+        missing_ok: bool,
+        alias: Option<String>,
+    },
     Show,
     IntervalStyleShow,
     IntervalStyleSet(astersql_types::pg_temporal::PgIntervalSetting),
     DateStyleShow,
-    DateStyleSet(Option<astersql_types::pg_temporal::PgDateOrder>),
+    DateStyleSet(Option<astersql_types::pg_temporal::PgDateOrder>, bool),
+    DateStyleDefault(bool),
     DateStyleReset,
     Set(Vec<String>),
     LocalPath(Option<Vec<String>>),
@@ -43,7 +322,25 @@ pub(crate) struct PgSession {
     // Value to retain on commit after a LOCAL override; transaction_path
     // independently retains the value to restore on rollback.
     local_path_restore: Option<Vec<String>>,
+    application_name: String,
+    default_application_name: String,
+    transaction_application_name: Option<String>,
+    local_application_name_restore: Option<String>,
+    time_zone: String,
+    default_time_zone: String,
+    transaction_time_zone: Option<String>,
+    local_time_zone_restore: Option<String>,
+    date_order: astersql_types::pg_temporal::PgDateOrder,
+    default_date_order: astersql_types::pg_temporal::PgDateOrder,
+    transaction_date_order: Option<astersql_types::pg_temporal::PgDateOrder>,
+    local_date_order_restore: Option<astersql_types::pg_temporal::PgDateOrder>,
+    extra_float_digits: i32,
+    default_extra_float_digits: i32,
+    transaction_extra_float_digits: Option<i32>,
+    local_extra_float_digits_restore: Option<i32>,
+    pending_parameter_statuses: Vec<(u8, Vec<u8>)>,
     failed_transaction: bool,
+    transaction_read_only: bool,
     // Original relation cursor from name adaptation, consumed by this request's
     // Q/Parse error response and reset before the next frontend command.
     pub(crate) relation_error_position: Option<usize>,
@@ -58,7 +355,25 @@ impl Default for PgSession {
             default_path: vec!["public".into()],
             transaction_path: None,
             local_path_restore: None,
+            application_name: String::new(),
+            default_application_name: String::new(),
+            transaction_application_name: None,
+            local_application_name_restore: None,
+            time_zone: "UTC".into(),
+            default_time_zone: "UTC".into(),
+            transaction_time_zone: None,
+            local_time_zone_restore: None,
+            date_order: Default::default(),
+            default_date_order: Default::default(),
+            transaction_date_order: None,
+            local_date_order_restore: None,
+            extra_float_digits: 1,
+            default_extra_float_digits: 1,
+            transaction_extra_float_digits: None,
+            local_extra_float_digits_restore: None,
+            pending_parameter_statuses: Vec::new(),
             failed_transaction: false,
+            transaction_read_only: false,
             relation_error_position: None,
             function_error_hint: None,
             error_detail: None,
@@ -140,12 +455,21 @@ impl PgSession {
     pub(crate) fn transaction_status(&mut self, context: &dyn TiDBContext) -> u8 {
         if !context.in_transaction() {
             self.failed_transaction = false;
+            self.transaction_read_only = false;
             b'I'
         } else if self.failed_transaction {
             b'E'
         } else {
             b'T'
         }
+    }
+
+    pub(crate) fn is_transaction_read_only(&self, context: &dyn TiDBContext) -> bool {
+        context.in_transaction() && self.transaction_read_only
+    }
+
+    pub(crate) fn set_transaction_read_only(&mut self, read_only: bool) {
+        self.transaction_read_only = read_only;
     }
 
     pub(crate) fn check_session_transaction_command(
@@ -174,6 +498,7 @@ impl PgSession {
     ) -> Result<(), (&'static str, String)> {
         if !context.in_transaction() {
             self.failed_transaction = false;
+            self.transaction_read_only = false;
             return Ok(());
         }
         if self.failed_transaction && !matches!(command, Some("ROLLBACK" | "COMMIT")) {
@@ -217,6 +542,14 @@ impl PgSession {
             return Err((
                 "0A000",
                 "DDL inside a PostgreSQL transaction is unsupported".into(),
+            ));
+        }
+        if self.transaction_read_only
+            && let Some(cmd @ ("INSERT" | "UPDATE" | "DELETE")) = command
+        {
+            return Err((
+                "25006",
+                format!("cannot execute {cmd} in a read-only transaction"),
             ));
         }
         Ok(())
@@ -276,6 +609,75 @@ impl PgSession {
         }
     }
 
+    pub(crate) fn set_startup_settings(
+        &mut self,
+        application_name: String,
+        time_zone: String,
+        date_order: astersql_types::pg_temporal::PgDateOrder,
+        extra_float_digits: i32,
+    ) {
+        self.application_name.clone_from(&application_name);
+        self.default_application_name = application_name;
+        self.time_zone.clone_from(&time_zone);
+        self.default_time_zone = time_zone;
+        self.date_order = date_order;
+        self.default_date_order = date_order;
+        self.extra_float_digits = extra_float_digits;
+        self.default_extra_float_digits = extra_float_digits;
+    }
+
+    pub(crate) fn client_encoding(&self) -> &'static str {
+        "UTF8"
+    }
+
+    pub(crate) fn application_name(&self) -> &str {
+        &self.application_name
+    }
+
+    pub(crate) fn time_zone(&self) -> &str {
+        &self.time_zone
+    }
+
+    pub(crate) fn date_style_display(&self) -> String {
+        format!("ISO, {}", self.date_order.name())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn extra_float_digits(&self) -> i32 {
+        self.extra_float_digits
+    }
+
+    pub(crate) fn take_parameter_statuses(&mut self) -> Vec<(u8, Vec<u8>)> {
+        std::mem::take(&mut self.pending_parameter_statuses)
+    }
+
+    fn push_parameter_status(&mut self, name: &str, value: &str) {
+        self.pending_parameter_statuses
+            .push((b'S', format!("{name}\0{value}\0").into_bytes()));
+    }
+
+    fn search_path_display(&self) -> String {
+        if self.path.is_empty() {
+            "\"\"".into()
+        } else {
+            self.path
+                .iter()
+                .map(|name| {
+                    if name == "$user"
+                        || name
+                            .chars()
+                            .any(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+                    {
+                        format!("\"{}\"", name.replace('"', "\"\""))
+                    } else {
+                        name.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    }
+
     pub(crate) fn record_success(&mut self, command: Option<&str>, context: &dyn TiDBContext) {
         // Capture only after the shared engine confirms an active transaction.
         // Repeated BEGIN must retain the original value. End commands take effect
@@ -283,7 +685,15 @@ impl PgSession {
         if context.in_transaction() {
             self.transaction_path
                 .get_or_insert_with(|| self.path.clone());
+            self.transaction_application_name
+                .get_or_insert_with(|| self.application_name.clone());
+            self.transaction_time_zone
+                .get_or_insert_with(|| self.time_zone.clone());
+            self.transaction_date_order.get_or_insert(self.date_order);
+            self.transaction_extra_float_digits
+                .get_or_insert(self.extra_float_digits);
         } else {
+            let prev_path = self.path.clone();
             if let Some(path) = self.local_path_restore.take() {
                 self.path = path;
             }
@@ -292,7 +702,69 @@ impl PgSession {
                     self.path = path;
                 }
             }
+            if self.path != prev_path {
+                let _ = context.pg_schema_path(self.path.clone(), None);
+            }
+
+            let prev_app = self.application_name.clone();
+            if let Some(app) = self.local_application_name_restore.take() {
+                self.application_name = app;
+            }
+            if let Some(app) = self.transaction_application_name.take() {
+                if command == Some("ROLLBACK") {
+                    self.application_name = app;
+                }
+            }
+            if self.application_name != prev_app {
+                let value = self.application_name.clone();
+                self.push_parameter_status("application_name", &value);
+            }
+
+            let prev_tz = self.time_zone.clone();
+            if let Some(tz) = self.local_time_zone_restore.take() {
+                self.time_zone = tz;
+            }
+            if let Some(tz) = self.transaction_time_zone.take() {
+                if command == Some("ROLLBACK") {
+                    self.time_zone = tz;
+                }
+            }
+            if self.time_zone != prev_tz {
+                let _ = context.execute_query(
+                    &format!("SET time_zone = '{}'", self.time_zone),
+                    false,
+                    &CancellationToken::new(),
+                );
+                let value = self.time_zone.clone();
+                self.push_parameter_status("TimeZone", &value);
+            }
+
+            let prev_order = self.date_order;
+            if let Some(order) = self.local_date_order_restore.take() {
+                self.date_order = order;
+            }
+            if let Some(order) = self.transaction_date_order.take() {
+                if command == Some("ROLLBACK") {
+                    self.date_order = order;
+                }
+            }
+            if self.date_order != prev_order {
+                let _ = context.pg_date_context(Some(self.date_order));
+                let display = self.date_style_display();
+                self.push_parameter_status("DateStyle", &display);
+            }
+
+            if let Some(digits) = self.local_extra_float_digits_restore.take() {
+                self.extra_float_digits = digits;
+            }
+            if let Some(digits) = self.transaction_extra_float_digits.take() {
+                if command == Some("ROLLBACK") {
+                    self.extra_float_digits = digits;
+                }
+            }
+
             self.failed_transaction = false;
+            self.transaction_read_only = false;
         }
     }
 
@@ -339,6 +811,37 @@ impl PgSession {
     ) -> crate::conn::ConnResult<QueryResult> {
         self.database_notices.clear();
         let value = match query {
+            SessionQuery::BeginTransaction {
+                isolation,
+                read_only,
+            } => {
+                if !context.in_transaction() {
+                    let cancel = CancellationToken::new();
+                    if let Some(level) = isolation {
+                        let results = context.execute_query(
+                            &format!("SET TRANSACTION ISOLATION LEVEL {level}"),
+                            false,
+                            &cancel,
+                        )?;
+                        for result in &results {
+                            if let Some(lifecycle) = &result.response_lifecycle {
+                                lifecycle.finish();
+                            }
+                        }
+                        context.finish_protocol_response(std::time::Duration::ZERO);
+                    }
+                    let results = context.execute_query("BEGIN", false, &cancel)?;
+                    for result in &results {
+                        if let Some(lifecycle) = &result.response_lifecycle {
+                            lifecycle.finish();
+                        }
+                    }
+                    context.finish_protocol_response(std::time::Duration::ZERO);
+                    self.transaction_read_only = *read_only;
+                    self.record_success(Some("BEGIN"), context);
+                }
+                None
+            }
             SessionQuery::SqlFunction {
                 schema,
                 name,
@@ -383,6 +886,208 @@ impl PgSession {
                 context.pg_lc_time(Some(("C".into(), false)))?;
                 None
             }
+            SessionQuery::ApplicationNameShow => Some(Value::Text(self.application_name.clone())),
+            SessionQuery::ApplicationNameSet(value, local) => {
+                let next = value
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or_else(|| self.default_application_name.clone());
+                if *local {
+                    if context.in_transaction() {
+                        let prev = self.application_name.clone();
+                        self.local_application_name_restore
+                            .get_or_insert_with(|| prev.clone());
+                        self.application_name = next;
+                        if self.application_name != prev {
+                            let reported = self.application_name.clone();
+                            self.push_parameter_status("application_name", &reported);
+                        }
+                    }
+                } else {
+                    let prev = self.application_name.clone();
+                    self.local_application_name_restore = None;
+                    self.application_name = next;
+                    if self.application_name != prev {
+                        let reported = self.application_name.clone();
+                        self.push_parameter_status("application_name", &reported);
+                    }
+                }
+                None
+            }
+            SessionQuery::ApplicationNameReset => {
+                let prev = self.application_name.clone();
+                self.local_application_name_restore = None;
+                self.application_name
+                    .clone_from(&self.default_application_name);
+                if self.application_name != prev {
+                    let reported = self.application_name.clone();
+                    self.push_parameter_status("application_name", &reported);
+                }
+                None
+            }
+            SessionQuery::ClientEncodingShow => Some(Value::Text("UTF8".into())),
+            SessionQuery::ClientEncodingSet(_) | SessionQuery::ClientEncodingReset => None,
+            SessionQuery::TimeZoneShow => Some(Value::Text(self.time_zone.clone())),
+            SessionQuery::TransactionIsolationShow => {
+                Some(Value::Text(read_pg_transaction_isolation(context)?))
+            }
+            SessionQuery::TimeZoneSet(tz, local) => {
+                let target = tz
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or_else(|| self.default_time_zone.clone());
+                if let Err((state, message)) = validate_time_zone_chars(&target) {
+                    return Err(crate::conn::ConnError::PgFunction(
+                        astersql_session::runtime::PgFunctionError {
+                            state,
+                            message,
+                            detail: None,
+                            hint: None,
+                            position: None,
+                        },
+                    ));
+                }
+                if context
+                    .execute_query(
+                        &format!("SET time_zone = '{target}'"),
+                        false,
+                        &CancellationToken::new(),
+                    )
+                    .is_err()
+                {
+                    return Err(crate::conn::ConnError::PgFunction(
+                        astersql_session::runtime::PgFunctionError {
+                            state: "22023",
+                            message: format!(
+                                "invalid value for parameter \"TimeZone\": \"{target}\""
+                            ),
+                            detail: None,
+                            hint: None,
+                            position: None,
+                        },
+                    ));
+                }
+                if *local {
+                    if context.in_transaction() {
+                        let prev = self.time_zone.clone();
+                        self.local_time_zone_restore
+                            .get_or_insert_with(|| prev.clone());
+                        self.time_zone = target;
+                        if self.time_zone != prev {
+                            let reported = self.time_zone.clone();
+                            self.push_parameter_status("TimeZone", &reported);
+                        }
+                    } else if target != self.time_zone {
+                        let _ = context.execute_query(
+                            &format!("SET time_zone = '{}'", self.time_zone),
+                            false,
+                            &CancellationToken::new(),
+                        );
+                    }
+                } else {
+                    let prev = self.time_zone.clone();
+                    self.local_time_zone_restore = None;
+                    self.time_zone = target;
+                    if self.time_zone != prev {
+                        let reported = self.time_zone.clone();
+                        self.push_parameter_status("TimeZone", &reported);
+                    }
+                }
+                None
+            }
+            SessionQuery::TimeZoneReset => {
+                let target = self.default_time_zone.clone();
+                if context
+                    .execute_query(
+                        &format!("SET time_zone = '{target}'"),
+                        false,
+                        &CancellationToken::new(),
+                    )
+                    .is_err()
+                {
+                    return Err(crate::conn::ConnError::PgFunction(
+                        astersql_session::runtime::PgFunctionError {
+                            state: "22023",
+                            message: format!(
+                                "invalid value for parameter \"TimeZone\": \"{target}\""
+                            ),
+                            detail: None,
+                            hint: None,
+                            position: None,
+                        },
+                    ));
+                }
+                let prev = self.time_zone.clone();
+                self.local_time_zone_restore = None;
+                self.time_zone = target;
+                if self.time_zone != prev {
+                    let reported = self.time_zone.clone();
+                    self.push_parameter_status("TimeZone", &reported);
+                }
+                None
+            }
+            SessionQuery::ExtraFloatDigitsShow => {
+                Some(Value::Text(self.extra_float_digits.to_string()))
+            }
+            SessionQuery::ExtraFloatDigitsSet(digits, local) => {
+                let next = digits.unwrap_or(self.default_extra_float_digits);
+                if *local {
+                    if context.in_transaction() {
+                        self.local_extra_float_digits_restore
+                            .get_or_insert(self.extra_float_digits);
+                        self.extra_float_digits = next;
+                    }
+                } else {
+                    self.local_extra_float_digits_restore = None;
+                    self.extra_float_digits = next;
+                }
+                None
+            }
+            SessionQuery::ExtraFloatDigitsReset => {
+                self.local_extra_float_digits_restore = None;
+                self.extra_float_digits = self.default_extra_float_digits;
+                None
+            }
+            SessionQuery::CurrentSetting {
+                name, missing_ok, ..
+            } => match name.to_ascii_lowercase().as_str() {
+                "application_name" => Some(Value::Text(self.application_name.clone())),
+                "client_encoding" => Some(Value::Text("UTF8".into())),
+                "datestyle" => Some(Value::Text(format!(
+                    "ISO, {}",
+                    context.pg_date_context(None)?.order.name()
+                ))),
+                "timezone" => Some(Value::Text(self.time_zone.clone())),
+                "transaction_isolation" => {
+                    Some(Value::Text(read_pg_transaction_isolation(context)?))
+                }
+                "extra_float_digits" => Some(Value::Text(self.extra_float_digits.to_string())),
+                "search_path" => Some(Value::Text(self.search_path_display())),
+                "intervalstyle" => {
+                    Some(Value::Text(context.pg_interval_style(None)?.name().into()))
+                }
+                "lc_numeric" => Some(Value::Text(context.pg_numeric_locale(false, None)?)),
+                "lc_monetary" => Some(Value::Text(context.pg_numeric_locale(true, None)?)),
+                "lc_time" => Some(Value::Text(context.pg_lc_time(None)?)),
+                "server_encoding" => Some(Value::Text("UTF8".into())),
+                "standard_conforming_strings" => Some(Value::Text("on".into())),
+                "server_version" => Some(Value::Text(
+                    astersql_expression::pg_server_version().into(),
+                )),
+                "server_version_num" => Some(Value::Text("180000".into())),
+                _ if *missing_ok => Some(Value::Null),
+                _ => {
+                    return Err(crate::conn::ConnError::PgFunction(
+                        astersql_session::runtime::PgFunctionError {
+                            state: "42704",
+                            message: format!("unrecognized configuration parameter \"{name}\""),
+                            detail: None,
+                            hint: None,
+                            position: None,
+                        },
+                    ));
+                }
+            },
             SessionQuery::IntervalStyleShow => {
                 Some(Value::Text(context.pg_interval_style(None)?.name().into()))
             }
@@ -394,34 +1099,71 @@ impl PgSession {
                 "ISO, {}",
                 context.pg_date_context(None)?.order.name()
             ))),
-            SessionQuery::DateStyleSet(order) => {
-                context.pg_date_context(*order)?;
+            SessionQuery::DateStyleSet(order, local) => {
+                let next = order.unwrap_or(self.date_order);
+                if *local {
+                    if context.in_transaction() {
+                        let prev = self.date_order;
+                        self.local_date_order_restore.get_or_insert(prev);
+                        context.pg_date_context(Some(next))?;
+                        self.date_order = next;
+                        if self.date_order != prev {
+                            let display = self.date_style_display();
+                            self.push_parameter_status("DateStyle", &display);
+                        }
+                    }
+                } else {
+                    let prev = self.date_order;
+                    self.local_date_order_restore = None;
+                    context.pg_date_context(Some(next))?;
+                    self.date_order = next;
+                    if self.date_order != prev {
+                        let display = self.date_style_display();
+                        self.push_parameter_status("DateStyle", &display);
+                    }
+                }
+                None
+            }
+            SessionQuery::DateStyleDefault(local) => {
+                let next = self.default_date_order;
+                if *local {
+                    if context.in_transaction() {
+                        let prev = self.date_order;
+                        self.local_date_order_restore.get_or_insert(prev);
+                        context.pg_date_context(Some(next))?;
+                        self.date_order = next;
+                        if self.date_order != prev {
+                            let display = self.date_style_display();
+                            self.push_parameter_status("DateStyle", &display);
+                        }
+                    }
+                } else {
+                    let prev = self.date_order;
+                    self.local_date_order_restore = None;
+                    context.pg_date_context(Some(next))?;
+                    self.date_order = next;
+                    if self.date_order != prev {
+                        let display = self.date_style_display();
+                        self.push_parameter_status("DateStyle", &display);
+                    }
+                }
                 None
             }
             SessionQuery::DateStyleReset => {
-                context.pg_date_context(Some(Default::default()))?;
+                let prev = self.date_order;
+                let next = self.default_date_order;
+                self.local_date_order_restore = None;
+                context.pg_date_context(Some(next))?;
+                self.date_order = next;
+                if self.date_order != prev {
+                    let display = self.date_style_display();
+                    self.push_parameter_status("DateStyle", &display);
+                }
                 None
             }
             // PostgreSQL canonicalizes the empty string list item as a quoted
             // empty identifier. It has no effective namespace, but SHOW is not NULL.
-            SessionQuery::Show if self.path.is_empty() => Some(Value::Text("\"\"".into())),
-            SessionQuery::Show => Some(Value::Text(
-                self.path
-                    .iter()
-                    .map(|name| {
-                        if name == "$user"
-                            || name.chars().any(|c| {
-                                !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-                            })
-                        {
-                            format!("\"{}\"", name.replace('"', "\"\""))
-                        } else {
-                            name.clone()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )),
+            SessionQuery::Show => Some(Value::Text(self.search_path_display())),
             SessionQuery::LocalPath(path) => {
                 if context.in_transaction() {
                     self.local_path_restore
@@ -509,6 +1251,13 @@ impl PgSession {
 impl SessionQuery {
     pub(crate) fn notices(&self, context: &dyn TiDBContext) -> Vec<(u8, Vec<u8>)> {
         use astersql_types::pg_temporal::PgIntervalSetting;
+        if matches!(self, Self::BeginTransaction { .. }) && context.in_transaction() {
+            return vec![(
+                b'N',
+                b"SWARNING\0VWARNING\0C25001\0Mthere is already a transaction in progress\0\0"
+                    .to_vec(),
+            )];
+        }
         if !context.in_transaction()
             && matches!(
                 self,
@@ -516,6 +1265,12 @@ impl SessionQuery {
                     PgIntervalSetting::Set { local: true, .. } | PgIntervalSetting::ResetLocal
                 ) | Self::LcTimeSet(_, true)
                     | Self::NumericLocaleSet(_, _, true)
+                    | Self::ApplicationNameSet(_, true)
+                    | Self::ClientEncodingSet(true)
+                    | Self::TimeZoneSet(_, true)
+                    | Self::ExtraFloatDigitsSet(_, true)
+                    | Self::DateStyleSet(_, true)
+                    | Self::DateStyleDefault(true)
                     | Self::LocalPath(_)
             )
         {
@@ -526,6 +1281,7 @@ impl SessionQuery {
     }
     pub(crate) fn command(&self) -> &'static str {
         match self {
+            Self::BeginTransaction { .. } => "BEGIN",
             Self::SqlFunction { command, .. } => match command {
                 PgSqlFunctionCommand::Create(_) => "CREATE FUNCTION",
                 PgSqlFunctionCommand::Drop { .. } => "DROP FUNCTION",
@@ -545,13 +1301,29 @@ impl SessionQuery {
                 astersql_session::runtime::PgSequenceCommand::Value { .. }
                 | astersql_session::runtime::PgSequenceCommand::Set { .. } => "SELECT",
             },
+            Self::CurrentSetting { .. } => "SELECT",
             Self::Show
             | Self::DateStyleShow
             | Self::IntervalStyleShow
             | Self::LcTimeShow
-            | Self::NumericLocaleShow(_) => "SHOW",
-            Self::LcTimeSet(..) | Self::NumericLocaleSet(..) => "SET",
-            Self::LcTimeReset | Self::NumericLocaleReset(_) => "RESET",
+            | Self::NumericLocaleShow(_)
+            | Self::ApplicationNameShow
+            | Self::ClientEncodingShow
+            | Self::TimeZoneShow
+            | Self::TransactionIsolationShow
+            | Self::ExtraFloatDigitsShow => "SHOW",
+            Self::LcTimeSet(..)
+            | Self::NumericLocaleSet(..)
+            | Self::ApplicationNameSet(..)
+            | Self::ClientEncodingSet(_)
+            | Self::TimeZoneSet(..)
+            | Self::ExtraFloatDigitsSet(..) => "SET",
+            Self::LcTimeReset
+            | Self::NumericLocaleReset(_)
+            | Self::ApplicationNameReset
+            | Self::ClientEncodingReset
+            | Self::TimeZoneReset
+            | Self::ExtraFloatDigitsReset => "RESET",
             Self::IntervalStyleSet(astersql_types::pg_temporal::PgIntervalSetting::Reset) => {
                 "RESET"
             }
@@ -644,7 +1416,8 @@ impl SessionQuery {
             Self::Set(_)
             | Self::DefaultPath
             | Self::LocalPath(_)
-            | Self::DateStyleSet(_)
+            | Self::DateStyleSet(..)
+            | Self::DateStyleDefault(_)
             | Self::IntervalStyleSet(_) => "SET",
             Self::Reset | Self::DateStyleReset => "RESET",
         }
@@ -661,6 +1434,12 @@ impl SessionQuery {
                 "lc_numeric"
             }),
             Self::IntervalStyleShow => Some("IntervalStyle"),
+            Self::ApplicationNameShow => Some("application_name"),
+            Self::ClientEncodingShow => Some("client_encoding"),
+            Self::TimeZoneShow => Some("TimeZone"),
+            Self::TransactionIsolationShow => Some("transaction_isolation"),
+            Self::ExtraFloatDigitsShow => Some("extra_float_digits"),
+            Self::CurrentSetting { alias, .. } => Some(alias.as_deref().unwrap_or("current_setting")),
             _ => None,
         };
         let mut result = PreparedMetadata {
@@ -719,6 +1498,51 @@ impl SessionQuery {
         // comments, and column names inside parentheses are not clauses.
         let word_at =
             |i: usize, value: &str| matches!(tokens.get(i), Some(Token::Word(w)) if w == value);
+        if word_at(0, "begin") {
+            let mut idx = 1;
+            let has_work_or_tx = word_at(idx, "work") || word_at(idx, "transaction");
+            if has_work_or_tx {
+                idx += 1;
+            }
+            let rest = &tokens[idx..];
+            if rest.is_empty() {
+                if has_work_or_tx {
+                    return Ok(Some(Self::BeginTransaction {
+                        isolation: None,
+                        read_only: false,
+                    }));
+                }
+            } else if word_at(idx, "isolation")
+                || word_at(idx, "read")
+                || word_at(idx, "deferrable")
+                || word_at(idx, "not")
+            {
+                let (isolation, read_only) = parse_pg_transaction_modes(rest)?;
+                return Ok(Some(Self::BeginTransaction {
+                    isolation,
+                    read_only,
+                }));
+            }
+        }
+        if word_at(0, "start") && word_at(1, "transaction") {
+            let rest = &tokens[2..];
+            let has_as_of = rest.windows(2).any(|w| {
+                matches!(w, [Token::Word(a), Token::Word(b)] if a == "as" && b == "of")
+            });
+            if !rest.is_empty()
+                && !has_as_of
+                && (word_at(2, "isolation")
+                    || word_at(2, "read")
+                    || word_at(2, "deferrable")
+                    || word_at(2, "not"))
+            {
+                let (isolation, read_only) = parse_pg_transaction_modes(rest)?;
+                return Ok(Some(Self::BeginTransaction {
+                    isolation,
+                    read_only,
+                }));
+            }
+        }
         if word_at(0, "create") || word_at(0, "alter") || word_at(0, "drop") {
             // No PG user trigger can be installed or enabled. Reuse this
             // capability gate before native parsing or metadata publication.
@@ -1807,8 +2631,248 @@ impl SessionQuery {
         {
             return Err(("0A000", "unsupported PostgreSQL schema utility form".into()));
         }
+        if word(tokens.first(), "select") {
+            let mut cur = 1;
+            if word(tokens.get(cur), "pg_catalog")
+                && tokens.get(cur + 1) == Some(&Token::Symbol('.'))
+            {
+                cur += 2;
+            }
+            if word(tokens.get(cur), "current_setting")
+                && tokens.get(cur + 1) == Some(&Token::Symbol('('))
+                && let Some(Token::String(name)) = tokens.get(cur + 2)
+            {
+                let parsed = if tokens.get(cur + 3) == Some(&Token::Symbol(')')) {
+                    Some((false, cur + 4))
+                } else if tokens.get(cur + 3) == Some(&Token::Symbol(','))
+                    && tokens.get(cur + 5) == Some(&Token::Symbol(')'))
+                {
+                    let flag = match tokens.get(cur + 4) {
+                        Some(Token::Word(w)) if w == "true" => Some(true),
+                        Some(Token::Word(w)) if w == "false" => Some(false),
+                        Some(Token::String(s))
+                            if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("t") =>
+                        {
+                            Some(true)
+                        }
+                        Some(Token::String(s))
+                            if s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("f") =>
+                        {
+                            Some(false)
+                        }
+                        _ => None,
+                    };
+                    flag.map(|missing_ok| (missing_ok, cur + 6))
+                } else {
+                    None
+                };
+                if let Some((missing_ok, after_paren)) = parsed {
+                    let alias = match &tokens[after_paren..] {
+                        [] => Some(None),
+                        [Token::Word(as_kw), alias_tok] if as_kw == "as" => {
+                            identifier(alias_tok).map(Some)
+                        }
+                        [alias_tok]
+                            if !matches!(
+                                alias_tok,
+                                Token::Word(w)
+                                    if matches!(
+                                        w.as_str(),
+                                        "from"
+                                            | "where"
+                                            | "union"
+                                            | "order"
+                                            | "limit"
+                                            | "offset"
+                                            | "group"
+                                            | "having"
+                                            | "as"
+                                    )
+                            ) =>
+                        {
+                            identifier(alias_tok).map(Some)
+                        }
+                        _ => None,
+                    };
+                    if let Some(alias) = alias {
+                        return Ok(Some(Self::CurrentSetting {
+                            name: name.clone(),
+                            missing_ok,
+                            alias,
+                        }));
+                    }
+                }
+            }
+        }
         let scoped = word(tokens.get(1), "local") || word(tokens.get(1), "session");
         let index = if scoped { 2 } else { 1 };
+        if word(tokens.get(index), "application_name") {
+            if !scoped && word(tokens.first(), "show") && tokens.len() == 2 {
+                return Ok(Some(Self::ApplicationNameShow));
+            }
+            if !scoped && word(tokens.first(), "reset") && tokens.len() == 2 {
+                return Ok(Some(Self::ApplicationNameReset));
+            }
+            if word(tokens.first(), "set")
+                && tokens.len() == index + 3
+                && (word(tokens.get(index + 1), "to")
+                    || tokens.get(index + 1) == Some(&Token::Symbol('=')))
+            {
+                let local = word(tokens.get(1), "local");
+                if word(tokens.get(index + 2), "default") {
+                    return Ok(Some(Self::ApplicationNameSet(None, local)));
+                }
+                if word(tokens.get(index + 2), "null") {
+                    return Err(("42601", "syntax error at or near NULL".into()));
+                }
+                let raw = match &tokens[index + 2] {
+                    Token::String(v) | Token::Word(v) | Token::Quoted(v) | Token::Number(v) => {
+                        v.as_str()
+                    }
+                    _ => return Err(("42601", "invalid application_name".into())),
+                };
+                return Ok(Some(Self::ApplicationNameSet(
+                    Some(normalize_application_name(raw)),
+                    local,
+                )));
+            }
+            return Err(("42601", "invalid application_name command".into()));
+        }
+        if word(tokens.get(index), "client_encoding") {
+            if !scoped && word(tokens.first(), "show") && tokens.len() == 2 {
+                return Ok(Some(Self::ClientEncodingShow));
+            }
+            if !scoped && word(tokens.first(), "reset") && tokens.len() == 2 {
+                return Ok(Some(Self::ClientEncodingReset));
+            }
+            if word(tokens.first(), "set")
+                && tokens.len() == index + 3
+                && (word(tokens.get(index + 1), "to")
+                    || tokens.get(index + 1) == Some(&Token::Symbol('=')))
+            {
+                let local = word(tokens.get(1), "local");
+                if word(tokens.get(index + 2), "default") {
+                    return Ok(Some(Self::ClientEncodingSet(local)));
+                }
+                if word(tokens.get(index + 2), "null") {
+                    return Err(("42601", "syntax error at or near NULL".into()));
+                }
+                let raw = match &tokens[index + 2] {
+                    Token::String(v) | Token::Word(v) | Token::Quoted(v) => v.as_str(),
+                    _ => return Err(("42601", "invalid client_encoding".into())),
+                };
+                validate_client_encoding(raw)?;
+                return Ok(Some(Self::ClientEncodingSet(local)));
+            }
+            return Err(("42601", "invalid client_encoding command".into()));
+        }
+        if word(tokens.get(index), "transaction_isolation") {
+            if !scoped && word(tokens.first(), "show") && tokens.len() == 2 {
+                return Ok(Some(Self::TransactionIsolationShow));
+            }
+            return Ok(None);
+        }
+        if word(tokens.get(index), "timezone") {
+            if !scoped && word(tokens.first(), "show") && tokens.len() == 2 {
+                return Ok(Some(Self::TimeZoneShow));
+            }
+            if !scoped && word(tokens.first(), "reset") && tokens.len() == 2 {
+                return Ok(Some(Self::TimeZoneReset));
+            }
+            if word(tokens.first(), "set")
+                && tokens.len() == index + 3
+                && (word(tokens.get(index + 1), "to")
+                    || tokens.get(index + 1) == Some(&Token::Symbol('=')))
+            {
+                let local = word(tokens.get(1), "local");
+                if word(tokens.get(index + 2), "default") {
+                    return Ok(Some(Self::TimeZoneSet(None, local)));
+                }
+                if word(tokens.get(index + 2), "null") {
+                    return Err(("42601", "syntax error at or near NULL".into()));
+                }
+                let tz = match &tokens[index + 2] {
+                    Token::String(v) | Token::Quoted(v) => v.clone(),
+                    Token::Word(v) => {
+                        if v.eq_ignore_ascii_case("utc") {
+                            "UTC".into()
+                        } else {
+                            v.clone()
+                        }
+                    }
+                    _ => return Err(("42601", "invalid TimeZone".into())),
+                };
+                return Ok(Some(Self::TimeZoneSet(Some(tz), local)));
+            }
+            return Err(("42601", "invalid TimeZone command".into()));
+        }
+        if word(tokens.get(index), "time") && word(tokens.get(index + 1), "zone") {
+            if !scoped && word(tokens.first(), "show") && tokens.len() == 3 {
+                return Ok(Some(Self::TimeZoneShow));
+            }
+            if !scoped && word(tokens.first(), "reset") && tokens.len() == 3 {
+                return Ok(Some(Self::TimeZoneReset));
+            }
+            if word(tokens.first(), "set") {
+                let local = word(tokens.get(1), "local");
+                let mut val_idx = index + 2;
+                if word(tokens.get(val_idx), "to")
+                    || tokens.get(val_idx) == Some(&Token::Symbol('='))
+                {
+                    val_idx += 1;
+                }
+                if tokens.len() == val_idx + 1 {
+                    if word(tokens.get(val_idx), "default") || word(tokens.get(val_idx), "local") {
+                        return Ok(Some(Self::TimeZoneSet(None, local)));
+                    }
+                    if word(tokens.get(val_idx), "null") {
+                        return Err(("42601", "syntax error at or near NULL".into()));
+                    }
+                    let tz = match &tokens[val_idx] {
+                        Token::String(v) | Token::Quoted(v) => v.clone(),
+                        Token::Word(v) => {
+                            if v.eq_ignore_ascii_case("utc") {
+                                "UTC".into()
+                            } else {
+                                v.clone()
+                            }
+                        }
+                        _ => return Err(("42601", "invalid TimeZone".into())),
+                    };
+                    return Ok(Some(Self::TimeZoneSet(Some(tz), local)));
+                }
+            }
+            return Err(("42601", "invalid TimeZone command".into()));
+        }
+        if word(tokens.get(index), "extra_float_digits") {
+            if !scoped && word(tokens.first(), "show") && tokens.len() == 2 {
+                return Ok(Some(Self::ExtraFloatDigitsShow));
+            }
+            if !scoped && word(tokens.first(), "reset") && tokens.len() == 2 {
+                return Ok(Some(Self::ExtraFloatDigitsReset));
+            }
+            if word(tokens.first(), "set")
+                && (word(tokens.get(index + 1), "to")
+                    || tokens.get(index + 1) == Some(&Token::Symbol('=')))
+            {
+                let local = word(tokens.get(1), "local");
+                let rest = &tokens[index + 2..];
+                if rest.len() == 1 && word(rest.first(), "default") {
+                    return Ok(Some(Self::ExtraFloatDigitsSet(None, local)));
+                }
+                if rest.len() == 1 && word(rest.first(), "null") {
+                    return Err(("42601", "syntax error at or near NULL".into()));
+                }
+                let raw = match rest {
+                    [Token::Number(n)] | [Token::String(n)] | [Token::Word(n)] => n.clone(),
+                    [Token::Symbol(sign @ ('-' | '+')), Token::Number(n)] => format!("{sign}{n}"),
+                    _ => return Err(("42601", "invalid extra_float_digits".into())),
+                };
+                let digits = validate_extra_float_digits(&raw)?;
+                return Ok(Some(Self::ExtraFloatDigitsSet(Some(digits), local)));
+            }
+            return Err(("42601", "invalid extra_float_digits command".into()));
+        }
         if word(tokens.get(index), "lc_numeric") || word(tokens.get(index), "lc_monetary") {
             let monetary = word(tokens.get(index), "lc_monetary");
             let name = if monetary {
@@ -1909,23 +2973,28 @@ impl SessionQuery {
             }
             return Err(("42601", "invalid IntervalStyle command".into()));
         }
-        if word(tokens.get(1), "datestyle") {
-            use astersql_types::pg_temporal::PgDateOrder;
-            if word(tokens.first(), "show") && tokens.len() == 2 {
+        if word(tokens.get(index), "datestyle") {
+            if !scoped && word(tokens.first(), "show") && tokens.len() == 2 {
                 return Ok(Some(Self::DateStyleShow));
             }
-            if word(tokens.first(), "reset") && tokens.len() == 2 {
+            if !scoped && word(tokens.first(), "reset") && tokens.len() == 2 {
                 return Ok(Some(Self::DateStyleReset));
             }
             if word(tokens.first(), "set")
-                && (word(tokens.get(2), "to") || tokens.get(2) == Some(&Token::Symbol('=')))
+                && (word(tokens.get(index + 1), "to")
+                    || tokens.get(index + 1) == Some(&Token::Symbol('=')))
             {
-                if tokens.len() == 4 && word(tokens.get(3), "default") {
-                    return Ok(Some(Self::DateStyleReset));
+                let local = word(tokens.get(1), "local");
+                let rest = &tokens[index + 2..];
+                if rest.len() == 1 && word(rest.first(), "default") {
+                    return Ok(Some(Self::DateStyleDefault(local)));
+                }
+                if rest.len() == 1 && word(rest.first(), "null") {
+                    return Err(("42601", "syntax error at or near NULL".into()));
                 }
                 let mut order = None;
                 let mut expect_value = true;
-                for token in &tokens[3..] {
+                for token in rest {
                     if token == &Token::Symbol(',') {
                         if expect_value {
                             return Err(("42601", "expected DateStyle value".into()));
@@ -1941,25 +3010,14 @@ impl SessionQuery {
                         Token::String(text) | Token::Word(text) => text.as_str(),
                         _ => return Err(("42601", "invalid DateStyle".into())),
                     };
-                    for part in text.split(',').map(str::trim) {
-                        match part.to_ascii_uppercase().as_str() {
-                            "ISO" => {}
-                            "MDY" => order = Some(PgDateOrder::Mdy),
-                            "DMY" => order = Some(PgDateOrder::Dmy),
-                            "YMD" => order = Some(PgDateOrder::Ymd),
-                            _ => {
-                                return Err((
-                                    "22023",
-                                    "unsupported DateStyle; use ISO with MDY, DMY or YMD".into(),
-                                ));
-                            }
-                        }
+                    if let Some(parsed_order) = parse_datestyle_value(text)? {
+                        order = Some(parsed_order);
                     }
                 }
                 if expect_value {
                     return Err(("42601", "expected DateStyle value".into()));
                 }
-                return Ok(Some(Self::DateStyleSet(order)));
+                return Ok(Some(Self::DateStyleSet(order, local)));
             }
             return Err(("42601", "invalid DateStyle command".into()));
         }

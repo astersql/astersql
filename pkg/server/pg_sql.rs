@@ -434,11 +434,29 @@ fn native_literal_sql(sql: &str, tokens: &[Token]) -> ParseResult<String> {
     apply(sql, edits)
 }
 
+pub(crate) fn parse_copy_directive(
+    sql: &str,
+) -> Result<Option<crate::pg_copy::CopyDirective>, crate::pg_copy::CopyError> {
+    crate::pg_copy::parse_copy_directive(sql)
+}
+
+pub(crate) fn split_copy_multi_statements(
+    sql: &str,
+) -> Result<Option<Vec<crate::pg_copy::CopySplitStatement<'_>>>, crate::pg_copy::CopyError> {
+    crate::pg_copy::split_copy_multi_statements(sql)
+}
+
 fn adapt_internal(
     sql: &str,
     context: Option<&dyn TiDBContext>,
     session: Option<&crate::pg_session::PgSession>,
 ) -> ParseResult<String> {
+    if let Some(directive) =
+        parse_copy_directive(sql).map_err(crate::pg_copy::CopyError::into_parse_error)?
+    {
+        crate::pg_copy::reject_copy_execution(&directive)
+            .map_err(crate::pg_copy::CopyError::into_parse_error)?;
+    }
     let normalized = native_literal_sql(sql, &tokens(sql)?)?;
     let sql = normalized.as_str();
     let tokens = tokens(sql)?;

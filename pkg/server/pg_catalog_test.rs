@@ -828,6 +828,828 @@ fn cat60_row_xmin_wire() {
     }
 }
 
+#[test]
+fn pg12_catalog_row_xid() {
+    use astersql_parser_ast::SqlDialect;
+    use astersql_session::runtime::ConcreteSession;
+
+    struct CloseService(Arc<PgService>);
+    impl Drop for CloseService {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+
+    fn describe_fields(body: &[u8]) -> Vec<(String, u32, i16, u32, i16, i32, i16)> {
+        let count = i16::from_be_bytes(body[..2].try_into().unwrap());
+        let mut offset = 2;
+        (0..count)
+            .map(|_| {
+                let end = offset + body[offset..].iter().position(|b| *b == 0).unwrap();
+                let name = String::from_utf8(body[offset..end].to_vec()).unwrap();
+                offset = end + 1;
+                let table_oid = u32::from_be_bytes(body[offset..offset + 4].try_into().unwrap());
+                let attnum = i16::from_be_bytes(body[offset + 4..offset + 6].try_into().unwrap());
+                let type_oid =
+                    u32::from_be_bytes(body[offset + 6..offset + 10].try_into().unwrap());
+                let type_size =
+                    i16::from_be_bytes(body[offset + 10..offset + 12].try_into().unwrap());
+                let typmod =
+                    i32::from_be_bytes(body[offset + 12..offset + 16].try_into().unwrap());
+                let format =
+                    i16::from_be_bytes(body[offset + 16..offset + 18].try_into().unwrap());
+                offset += 18;
+                (name, table_oid, attnum, type_oid, type_size, typmod, format)
+            })
+            .collect()
+    }
+
+    fn connect_role(address: std::net::SocketAddr, role: &str) -> TcpStream {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let body = [
+            196608u32.to_be_bytes().as_slice(),
+            format!("user\0{role}\0database\0test\0\0").as_bytes(),
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let startup = until_ready(&mut socket);
+        assert!(startup.iter().all(|m| m.0 != b'E'), "{startup:?}");
+        socket
+    }
+
+    fn start_service(
+        domain: Arc<astersql_domain::Domain>,
+    ) -> (std::net::SocketAddr, CloseService) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let service = CloseService(
+            PgService::start(
+                listener,
+                Arc::new(ConcreteSessionDriver::new_for_test(
+                    domain.clone(),
+                    BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+                )),
+                Arc::new(CanonicalConnectionDomain::new(domain)),
+                false,
+            )
+            .unwrap(),
+        );
+        (address, service)
+    }
+
+    fn assert_xmin_wire(socket: &mut TcpStream, sql: &str, origin_table: u32, expected_xid: u32) {
+        assert!(expected_xid >= 3, "normal PG XID must be >= 3: {sql}");
+        let simple = refresh_query_ok(socket, sql, b'I');
+        assert_eq!(
+            describe_fields(&simple[0].1),
+            vec![("xmin".into(), origin_table, -2, 28, 4, -1, 0)],
+            "simple RowDescription mismatch for {sql}"
+        );
+        assert_eq!(
+            simple[1],
+            (b'D', row(&[Some(&expected_xid.to_string())])),
+            "simple text xmin mismatch for {sql}"
+        );
+        assert_eq!(
+            simple.iter().filter(|m| m.0 == b'D').count(),
+            1,
+            "expected exactly one row for {sql}"
+        );
+
+        send(
+            socket,
+            b'P',
+            &[b"pg12_xmin\0".as_slice(), sql.as_bytes(), b"\0\0\0"].concat(),
+        );
+        send(socket, b'S', b"");
+        assert_eq!(
+            until_ready(socket).iter().map(|m| m.0).collect::<Vec<_>>(),
+            b"1Z",
+            "Parse failed for {sql}"
+        );
+        for format in [0i16, 1] {
+            send(
+                socket,
+                b'B',
+                &[
+                    b"\0pg12_xmin\0\0\0\0\0\0\x01".as_slice(),
+                    &format.to_be_bytes(),
+                ]
+                .concat(),
+            );
+            send(socket, b'D', b"P\0");
+            send(socket, b'E', b"\0\0\0\0\0");
+            send(socket, b'S', b"");
+            let bound = until_ready(socket);
+            assert_eq!(
+                bound.iter().map(|m| m.0).collect::<Vec<_>>(),
+                b"2TDCZ",
+                "extended format={format} failed for {sql}: {bound:?}"
+            );
+            assert_eq!(
+                describe_fields(&bound[1].1),
+                vec![("xmin".into(), origin_table, -2, 28, 4, -1, format)],
+                "extended RowDescription mismatch (format={format}) for {sql}"
+            );
+            let expected_row = if format == 0 {
+                row(&[Some(&expected_xid.to_string())])
+            } else {
+                [
+                    &1i16.to_be_bytes()[..],
+                    &4i32.to_be_bytes(),
+                    &expected_xid.to_be_bytes(),
+                ]
+                .concat()
+            };
+            assert_eq!(
+                bound[2],
+                (b'D', expected_row),
+                "extended DataRow mismatch (format={format}) for {sql}"
+            );
+        }
+        send(socket, b'C', b"Spg12_xmin\0");
+        send(socket, b'S', b"");
+        assert_eq!(
+            until_ready(socket).iter().map(|m| m.0).collect::<Vec<_>>(),
+            b"3Z"
+        );
+    }
+
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let mut active_domain = Some(domain);
+    let mut active_native = Some(native);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let domain = active_domain.as_ref().unwrap().clone();
+        let writer = ConcreteSession::new_with_dialect(domain.clone(), SqlDialect::PostgreSQL);
+        writer
+            .pg_initialize_standard_schema_with_types(&crate::pg_catalog::builtin_type_identities())
+            .unwrap();
+
+        let (address, service) = start_service(domain.clone());
+        let mut admin = connect_role(address, "root");
+        refresh_query_ok(&mut admin, "CREATE ROLE pg12_xid_reader LOGIN", b'I');
+        refresh_query_ok(
+            &mut admin,
+            "GRANT CONNECT ON DATABASE test TO pg12_xid_reader",
+            b'I',
+        );
+        let mut reader = connect_role(address, "pg12_xid_reader");
+
+        // 1. Transactional CREATE TABLE: two tables in one explicit transaction share one XID;
+        //    other connections stay isolated until COMMIT, while the creator sees pending rows.
+        writer.execute("BEGIN").unwrap();
+        let tx_xid = writer.pg_transaction_xid().unwrap();
+        assert!(tx_xid >= 3);
+        writer
+            .execute(
+                "CREATE TABLE pg12_xid_t1 (a integer, b integer, c integer, CONSTRAINT pg12_xid_t1_pk PRIMARY KEY (a, b), CONSTRAINT pg12_xid_t1_uq UNIQUE (b, c), CONSTRAINT pg12_xid_t1_chk CHECK (c > 0))",
+            )
+            .unwrap();
+        assert_eq!(writer.pg_transaction_xid().unwrap(), tx_xid);
+        writer
+            .execute("CREATE TABLE pg12_xid_t2 (id integer PRIMARY KEY, label integer)")
+            .unwrap();
+        assert_eq!(writer.pg_transaction_xid().unwrap(), tx_xid);
+
+        // Two-connection reader isolation before COMMIT: neither reader nor admin sees uncommitted tables.
+        for conn in [&mut reader, &mut admin] {
+            let hidden = refresh_query_ok(
+                conn,
+                "SELECT relname FROM pg_class WHERE relname IN ('pg12_xid_t1', 'pg12_xid_t2')",
+                b'I',
+            );
+            assert_eq!(
+                hidden.iter().filter(|m| m.0 == b'D').count(),
+                0,
+                "uncommitted tables must not be visible to other connections: {hidden:?}"
+            );
+        }
+        // Creator sees staged tables and their versions through its private snapshot.
+        writer.execute("SELECT a, b, c FROM pg12_xid_t1").unwrap();
+        writer.execute("SELECT id, label FROM pg12_xid_t2").unwrap();
+        {
+            let staged = writer
+                .catalog_schema_snapshot()
+                .ModelTableInfoByExactName(&astersql_infoschema::CiString::new("test"), "pg12_xid_t1")
+                .unwrap();
+            assert_eq!(staged.PostgreSQLCatalogRowVersions["r"], (1, tx_xid));
+        }
+
+        writer.execute("COMMIT").unwrap();
+        assert_eq!(writer.pg_current_xid(), None);
+
+        let t1 = domain.table_by_name("test", "pg12_xid_t1").unwrap();
+        let t2 = domain.table_by_name("test", "pg12_xid_t2").unwrap();
+        let t1_oid = crate::pg_oid::table_oid(t1.ID).unwrap();
+        let t2_oid = crate::pg_oid::table_oid(t2.ID).unwrap();
+        let t2_pk_name = t2
+            .PostgreSQLPrimaryConstraint
+            .as_deref()
+            .unwrap_or("pg12_xid_t2_pkey")
+            .to_owned();
+
+        // Initial publication: all relation, attribute, index-relation (including virtual handle PK),
+        // and constraint rows of both tables share tx_xid with full PG18 wire description + binary parity.
+        let initial_checks = [
+            (
+                "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t1'".to_owned(),
+                1259u32,
+            ),
+            (
+                "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t2'".to_owned(),
+                1259,
+            ),
+            (
+                "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t1_pk'".to_owned(),
+                1259,
+            ),
+            (
+                "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t1_uq'".to_owned(),
+                1259,
+            ),
+            (
+                format!("SELECT xmin FROM pg_class WHERE relname='{t2_pk_name}'"),
+                1259,
+            ),
+            (
+                format!("SELECT xmin FROM pg_attribute WHERE attrelid={t1_oid} AND attname='a'"),
+                1249,
+            ),
+            (
+                format!("SELECT xmin FROM pg_attribute WHERE attrelid={t1_oid} AND attname='b'"),
+                1249,
+            ),
+            (
+                format!("SELECT xmin FROM pg_attribute WHERE attrelid={t1_oid} AND attname='c'"),
+                1249,
+            ),
+            (
+                format!("SELECT xmin FROM pg_attribute WHERE attrelid={t2_oid} AND attname='id'"),
+                1249,
+            ),
+            (
+                "SELECT xmin FROM pg_constraint WHERE conname='pg12_xid_t1_pk'".to_owned(),
+                2606,
+            ),
+            (
+                "SELECT xmin FROM pg_constraint WHERE conname='pg12_xid_t1_uq'".to_owned(),
+                2606,
+            ),
+            (
+                "SELECT xmin FROM pg_constraint WHERE conname='pg12_xid_t1_chk'".to_owned(),
+                2606,
+            ),
+            (
+                format!("SELECT xmin FROM pg_constraint WHERE conname='{t2_pk_name}'"),
+                2606,
+            ),
+        ];
+        for (sql, origin) in &initial_checks {
+            assert_xmin_wire(&mut reader, sql, *origin, tx_xid);
+        }
+
+        // Composite constraints: verify conkey, xmin, xmin::varchar::bigint, and xmin::bigint.
+        let composite_sql = "SELECT C.conname, C.conkey, C.xmin, C.xmin::varchar::bigint AS con_state_id, C.xmin::bigint AS con_state_bigint FROM pg_catalog.pg_constraint C JOIN pg_catalog.pg_class T ON C.conrelid = T.oid WHERE T.relname = 'pg12_xid_t1' AND C.conname IN ('pg12_xid_t1_pk', 'pg12_xid_t1_uq') ORDER BY C.conname";
+        let composite = refresh_query_ok(&mut reader, composite_sql, b'I');
+        assert_eq!(
+            describe_fields(&composite[0].1),
+            vec![
+                ("conname".into(), 2606, 2, 19, 64, -1, 0),
+                ("conkey".into(), 2606, 21, 1005, -1, -1, 0),
+                ("xmin".into(), 2606, -2, 28, 4, -1, 0),
+                ("con_state_id".into(), 0, 0, 20, 8, -1, 0),
+                ("con_state_bigint".into(), 0, 0, 20, 8, -1, 0),
+            ]
+        );
+        let tx_text = tx_xid.to_string();
+        assert_eq!(
+            composite[1],
+            (
+                b'D',
+                row(&[
+                    Some("pg12_xid_t1_pk"),
+                    Some("{1,2}"),
+                    Some(&tx_text),
+                    Some(&tx_text),
+                    Some(&tx_text),
+                ])
+            )
+        );
+        assert_eq!(
+            composite[2],
+            (
+                b'D',
+                row(&[
+                    Some("pg12_xid_t1_uq"),
+                    Some("{2,3}"),
+                    Some(&tx_text),
+                    Some(&tx_text),
+                    Some(&tx_text),
+                ])
+            )
+        );
+        // Binary format check on composite constraint bigint cast (8-byte signed big-endian).
+        let cast_sql =
+            "SELECT C.xmin::varchar::bigint FROM pg_catalog.pg_constraint C WHERE C.conname='pg12_xid_t1_uq'";
+        send(
+            &mut reader,
+            b'P',
+            &[b"cast_bin\0".as_slice(), cast_sql.as_bytes(), b"\0\0\0"].concat(),
+        );
+        send(&mut reader, b'B', b"\0cast_bin\0\0\0\0\0\0\x01\0\x01");
+        send(&mut reader, b'D', b"P\0");
+        send(&mut reader, b'E', b"\0\0\0\0\0");
+        send(&mut reader, b'S', b"");
+        let cast_bin = until_ready(&mut reader);
+        assert_eq!(
+            cast_bin.iter().map(|m| m.0).collect::<Vec<_>>(),
+            b"12TDCZ",
+            "{cast_bin:?}"
+        );
+        assert_eq!(
+            describe_fields(&cast_bin[2].1),
+            vec![("xmin".into(), 0, 0, 20, 8, -1, 1)]
+        );
+        assert_eq!(
+            cast_bin[3],
+            (
+                b'D',
+                [
+                    &1i16.to_be_bytes()[..],
+                    &8i32.to_be_bytes(),
+                    &i64::from(tx_xid).to_be_bytes(),
+                ]
+                .concat()
+            )
+        );
+        send(&mut reader, b'C', b"Scast_bin\0");
+        send(&mut reader, b'S', b"");
+        assert_eq!(
+            until_ready(&mut reader).iter().map(|m| m.0).collect::<Vec<_>>(),
+            b"3Z"
+        );
+
+        // 2. Rollback & failure recovery: rolled-back or failed commits publish nothing,
+        //    allow XID holes, and leave existing objects untouched.
+        writer.execute("BEGIN").unwrap();
+        let rolled_back_xid = writer.pg_transaction_xid().unwrap();
+        assert!(rolled_back_xid > tx_xid);
+        writer
+            .execute("CREATE TABLE pg12_xid_aborted (x integer PRIMARY KEY)")
+            .unwrap();
+        writer.execute("ROLLBACK").unwrap();
+        assert_eq!(
+            refresh_query_ok(
+                &mut reader,
+                "SELECT relname FROM pg_class WHERE relname='pg12_xid_aborted'",
+                b'I'
+            )
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .count(),
+            0
+        );
+
+        writer.execute("BEGIN").unwrap();
+        assert!(
+            writer
+                .execute("CREATE TABLE pg12_xid_t1 (x integer)")
+                .is_err()
+        );
+        writer.execute("ROLLBACK").unwrap();
+        assert_xmin_wire(
+            &mut reader,
+            "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t1'",
+            1259,
+            tx_xid,
+        );
+
+        writer.execute("BEGIN").unwrap();
+        let failed_commit_xid = writer.pg_transaction_xid().unwrap();
+        assert!(failed_commit_xid > rolled_back_xid);
+        writer
+            .execute("CREATE TABLE pg12_xid_commit_fail (x integer PRIMARY KEY)")
+            .unwrap();
+        writer.InjectNextDmlCommitError("pg12_catalog_row_xid deterministic commit failure");
+        assert!(writer.execute("COMMIT").is_err());
+        assert_eq!(writer.pg_current_xid(), None);
+        assert_eq!(
+            refresh_query_ok(
+                &mut reader,
+                "SELECT relname FROM pg_class WHERE relname='pg12_xid_commit_fail'",
+                b'I'
+            )
+            .iter()
+            .filter(|m| m.0 == b'D')
+            .count(),
+            0
+        );
+
+        // Recovery after failed commit: next transaction gets a strictly greater XID and publishes cleanly.
+        writer.execute("BEGIN").unwrap();
+        let recovered_xid = writer.pg_transaction_xid().unwrap();
+        assert!(recovered_xid > failed_commit_xid);
+        writer
+            .execute("CREATE TABLE pg12_xid_recovered (x integer PRIMARY KEY)")
+            .unwrap();
+        writer.execute("COMMIT").unwrap();
+        assert_xmin_wire(
+            &mut reader,
+            "SELECT xmin FROM pg_class WHERE relname='pg12_xid_recovered'",
+            1259,
+            recovered_xid,
+        );
+
+        // 3. Cross-commit per-row update granularity (matching PG 18.4 / 18.6 reference probe):
+        //    3a. Table-level GRANT updates ONLY pg_class.xmin of pg12_xid_t1.
+        refresh_query_ok(
+            &mut admin,
+            "GRANT SELECT ON pg12_xid_t1 TO pg12_xid_reader",
+            b'I',
+        );
+        let grant_xid = writer.pg_xid_current_count().unwrap();
+        assert!(grant_xid > recovered_xid);
+        assert_xmin_wire(
+            &mut reader,
+            "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t1'",
+            1259,
+            grant_xid,
+        );
+        for (sql, origin) in [
+            (
+                "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t1_pk'".to_owned(),
+                1259,
+            ),
+            (
+                "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t1_uq'".to_owned(),
+                1259,
+            ),
+            (
+                "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t2'".to_owned(),
+                1259,
+            ),
+            (
+                format!("SELECT xmin FROM pg_attribute WHERE attrelid={t1_oid} AND attname='a'"),
+                1249,
+            ),
+            (
+                format!("SELECT xmin FROM pg_attribute WHERE attrelid={t1_oid} AND attname='b'"),
+                1249,
+            ),
+            (
+                format!("SELECT xmin FROM pg_attribute WHERE attrelid={t1_oid} AND attname='c'"),
+                1249,
+            ),
+            (
+                "SELECT xmin FROM pg_constraint WHERE conname='pg12_xid_t1_pk'".to_owned(),
+                2606,
+            ),
+            (
+                "SELECT xmin FROM pg_constraint WHERE conname='pg12_xid_t1_uq'".to_owned(),
+                2606,
+            ),
+            (
+                "SELECT xmin FROM pg_constraint WHERE conname='pg12_xid_t1_chk'".to_owned(),
+                2606,
+            ),
+        ] {
+            assert_xmin_wire(&mut reader, &sql, origin, tx_xid);
+        }
+
+        //    3b. ALTER TABLE RENAME COLUMN updates ONLY that attribute's pg_attribute.xmin.
+        refresh_query_ok(
+            &mut admin,
+            "ALTER TABLE pg12_xid_t1 RENAME COLUMN c TO c_renamed",
+            b'I',
+        );
+        let rename_xid = writer.pg_xid_current_count().unwrap();
+        assert!(rename_xid > grant_xid);
+        assert_xmin_wire(
+            &mut reader,
+            &format!(
+                "SELECT xmin FROM pg_attribute WHERE attrelid={t1_oid} AND attname='c_renamed'"
+            ),
+            1249,
+            rename_xid,
+        );
+        assert_xmin_wire(
+            &mut reader,
+            "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t1'",
+            1259,
+            grant_xid,
+        );
+        for (sql, origin) in [
+            (
+                format!("SELECT xmin FROM pg_attribute WHERE attrelid={t1_oid} AND attname='a'"),
+                1249,
+            ),
+            (
+                format!("SELECT xmin FROM pg_attribute WHERE attrelid={t1_oid} AND attname='b'"),
+                1249,
+            ),
+            (
+                "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t1_uq'".to_owned(),
+                1259,
+            ),
+            (
+                "SELECT xmin FROM pg_constraint WHERE conname='pg12_xid_t1_uq'".to_owned(),
+                2606,
+            ),
+            (
+                "SELECT xmin FROM pg_constraint WHERE conname='pg12_xid_t1_chk'".to_owned(),
+                2606,
+            ),
+        ] {
+            assert_xmin_wire(&mut reader, &sql, origin, tx_xid);
+        }
+
+        //    3c. No-op CREATE TABLE IF NOT EXISTS & invalid RENAME COLUMN preserve all row versions.
+        let versions_before_noop = domain
+            .table_by_name("test", "pg12_xid_t1")
+            .unwrap()
+            .PostgreSQLCatalogRowVersions
+            .clone();
+        writer
+            .execute("CREATE TABLE IF NOT EXISTS pg12_xid_t1 (a integer)")
+            .unwrap();
+        assert!(
+            query(
+                &mut admin,
+                "ALTER TABLE pg12_xid_t1 RENAME COLUMN missing_col TO nope"
+            )
+            .iter()
+            .any(|m| m.0 == b'E')
+        );
+        assert_eq!(
+            domain
+                .table_by_name("test", "pg12_xid_t1")
+                .unwrap()
+                .PostgreSQLCatalogRowVersions,
+            versions_before_noop
+        );
+
+        //    3d. Synchronous CREATE INDEX certifies ONLY the new index row's xmin.
+        refresh_query_ok(
+            &mut admin,
+            "CREATE INDEX pg12_xid_t1_c_idx ON pg12_xid_t1 (c_renamed)",
+            b'I',
+        );
+        let index_xid = writer.pg_xid_current_count().unwrap();
+        assert!(index_xid > rename_xid);
+        assert_xmin_wire(
+            &mut reader,
+            "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t1_c_idx'",
+            1259,
+            index_xid,
+        );
+        assert_xmin_wire(
+            &mut reader,
+            "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t1'",
+            1259,
+            grant_xid,
+        );
+        assert_xmin_wire(
+            &mut reader,
+            &format!(
+                "SELECT xmin FROM pg_attribute WHERE attrelid={t1_oid} AND attname='c_renamed'"
+            ),
+            1249,
+            rename_xid,
+        );
+
+        //    3e. Column-level GRANT updates ONLY the targeted attribute row's xmin.
+        refresh_query_ok(
+            &mut admin,
+            "GRANT SELECT(b) ON pg12_xid_t1 TO pg12_xid_reader",
+            b'I',
+        );
+        let col_grant_xid = writer.pg_xid_current_count().unwrap();
+        assert!(col_grant_xid > index_xid);
+        assert_xmin_wire(
+            &mut reader,
+            &format!("SELECT xmin FROM pg_attribute WHERE attrelid={t1_oid} AND attname='b'"),
+            1249,
+            col_grant_xid,
+        );
+        assert_xmin_wire(
+            &mut reader,
+            "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t1'",
+            1259,
+            grant_xid,
+        );
+        assert_xmin_wire(
+            &mut reader,
+            &format!("SELECT xmin FROM pg_attribute WHERE attrelid={t1_oid} AND attname='a'"),
+            1249,
+            tx_xid,
+        );
+        assert_xmin_wire(
+            &mut reader,
+            &format!(
+                "SELECT xmin FROM pg_attribute WHERE attrelid={t1_oid} AND attname='c_renamed'"
+            ),
+            1249,
+            rename_xid,
+        );
+
+        //    3f. Legacy native relation without row version stays unknown (0A000), never backfilled;
+        //        unmatched LEFT JOIN produces SQL NULL.
+        active_native
+            .as_ref()
+            .unwrap()
+            .execute("CREATE TABLE pg12_xid_legacy (a INT)")
+            .unwrap();
+        let legacy_err = query(
+            &mut reader,
+            "SELECT xmin FROM pg_class WHERE relname='pg12_xid_legacy'",
+        );
+        assert!(
+            legacy_err
+                .iter()
+                .any(|m| m.0 == b'E' && m.1.windows(5).any(|w| w == b"0A000")),
+            "legacy table without PG XID must stay unknown: {legacy_err:?}"
+        );
+        let unmatched = refresh_query_ok(
+            &mut reader,
+            "SELECT c.xmin FROM pg_class t LEFT JOIN pg_class c ON c.oid=0 WHERE t.relname='pg12_xid_t1'",
+            b'I',
+        );
+        assert_eq!(unmatched[1], (b'D', row(&[None])));
+        active_native
+            .as_ref()
+            .unwrap()
+            .execute("DROP TABLE pg12_xid_legacy")
+            .unwrap();
+
+        let count_before_reload = writer.pg_xid_current_count().unwrap();
+        let storage = domain.storage_handle();
+        drop(reader);
+        drop(admin);
+        drop(service);
+        assert!(TcpStream::connect(address).is_err(), "listener leaked");
+        drop(writer);
+        drop(active_native.take());
+        drop(domain);
+        active_domain.take().unwrap().close();
+
+        // 4. Domain & Service reload persistence: versions survive reload and XIDs are never reused.
+        let reloaded_domain = Arc::new(astersql_domain::Domain::new_with_storage_handle(
+            storage,
+            Arc::new(astersql_domain::KvInfoSchemaLoader::new()),
+            astersql_domain::DomainConfig::default(),
+        ));
+        reloaded_domain.reload().unwrap();
+        active_domain = Some(reloaded_domain.clone());
+        let reloaded_session =
+            ConcreteSession::new_with_dialect(reloaded_domain.clone(), SqlDialect::PostgreSQL);
+        assert_eq!(
+            reloaded_session.pg_xid_current_count().unwrap(),
+            count_before_reload
+        );
+        let (reloaded_addr, reloaded_service) = start_service(reloaded_domain.clone());
+        let mut admin = connect_role(reloaded_addr, "root");
+        let mut reader = connect_role(reloaded_addr, "pg12_xid_reader");
+
+        assert_xmin_wire(
+            &mut reader,
+            "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t1'",
+            1259,
+            grant_xid,
+        );
+        assert_xmin_wire(
+            &mut reader,
+            &format!("SELECT xmin FROM pg_attribute WHERE attrelid={t1_oid} AND attname='a'"),
+            1249,
+            tx_xid,
+        );
+        assert_xmin_wire(
+            &mut reader,
+            &format!("SELECT xmin FROM pg_attribute WHERE attrelid={t1_oid} AND attname='b'"),
+            1249,
+            col_grant_xid,
+        );
+        assert_xmin_wire(
+            &mut reader,
+            &format!(
+                "SELECT xmin FROM pg_attribute WHERE attrelid={t1_oid} AND attname='c_renamed'"
+            ),
+            1249,
+            rename_xid,
+        );
+        assert_xmin_wire(
+            &mut reader,
+            "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t1_c_idx'",
+            1259,
+            index_xid,
+        );
+        assert_xmin_wire(
+            &mut reader,
+            "SELECT xmin FROM pg_constraint WHERE conname='pg12_xid_t1_uq'",
+            2606,
+            tx_xid,
+        );
+
+        refresh_query_ok(
+            &mut admin,
+            "CREATE TABLE pg12_xid_after_reload (k integer PRIMARY KEY)",
+            b'I',
+        );
+        let after_reload_xid = reloaded_session.pg_xid_current_count().unwrap();
+        assert!(after_reload_xid > count_before_reload);
+        assert_xmin_wire(
+            &mut reader,
+            "SELECT xmin FROM pg_class WHERE relname='pg12_xid_after_reload'",
+            1259,
+            after_reload_xid,
+        );
+
+        // 5. 32-bit exhaustion boundary via allocator fixture:
+        //    u32::MAX succeeds with unsigned 4-byte binary + bigint parity;
+        //    exhaustion rejects all mutations before catalog changes with zero side effects.
+        reloaded_session
+            .pg_seed_xid_counter_for_test(u32::MAX - 1)
+            .unwrap();
+        refresh_query_ok(&mut admin, "GRANT SELECT ON pg12_xid_t1 TO PUBLIC", b'I');
+        assert_xmin_wire(
+            &mut reader,
+            "SELECT xmin FROM pg_class WHERE relname='pg12_xid_t1'",
+            1259,
+            u32::MAX,
+        );
+        let max_cast = refresh_query_ok(
+            &mut reader,
+            "SELECT xmin::varchar::bigint, xmin::bigint FROM pg_class WHERE relname='pg12_xid_t1'",
+            b'I',
+        );
+        let max_str = u32::MAX.to_string();
+        assert_eq!(max_cast[1], (b'D', row(&[Some(&max_str), Some(&max_str)])));
+
+        let boundary_table = reloaded_domain.table_by_name("test", "pg12_xid_t1").unwrap();
+        let boundary_versions = boundary_table.PostgreSQLCatalogRowVersions.clone();
+        let boundary_index_count = boundary_table.Indices.len();
+        let boundary_schema_version = reloaded_domain.info_schema().SchemaMetaVersion();
+
+        for sql in [
+            "CREATE TABLE pg12_xid_exhausted (a integer PRIMARY KEY)",
+            "GRANT SELECT ON pg12_xid_t1 TO PUBLIC",
+            "ALTER TABLE pg12_xid_t1 RENAME COLUMN a TO a_exhausted",
+            "CREATE INDEX pg12_xid_exhausted_idx ON pg12_xid_t1 (a)",
+        ] {
+            let exhausted = query(&mut admin, sql);
+            assert!(
+                exhausted
+                    .iter()
+                    .any(|m| m.0 == b'E' && m.1.windows(5).any(|w| w == b"54000")),
+                "expected SQLSTATE 54000 on XID exhaustion for `{sql}`: {exhausted:?}"
+            );
+        }
+
+        assert!(reloaded_domain.table_by_name("test", "pg12_xid_exhausted").is_err());
+        let after_exhaustion = reloaded_domain.table_by_name("test", "pg12_xid_t1").unwrap();
+        assert_eq!(
+            after_exhaustion.PostgreSQLCatalogRowVersions,
+            boundary_versions
+        );
+        assert_eq!(after_exhaustion.Indices.len(), boundary_index_count);
+        assert!(after_exhaustion.Columns.iter().any(|c| c.Name.O == "a"));
+        assert!(!after_exhaustion
+            .Columns
+            .iter()
+            .any(|c| c.Name.O == "a_exhausted"));
+        assert!(reloaded_domain.pending_add_index_jobs().unwrap().is_empty());
+        assert_eq!(
+            reloaded_domain.info_schema().SchemaMetaVersion(),
+            boundary_schema_version
+        );
+        assert_eq!(
+            reloaded_session.pg_xid_current_count().unwrap(),
+            u32::MAX
+        );
+
+        drop(reader);
+        drop(admin);
+        drop(reloaded_service);
+        assert!(
+            TcpStream::connect(reloaded_addr).is_err(),
+            "reloaded listener leaked"
+        );
+        drop(reloaded_session);
+    }));
+    drop(active_native);
+    if let Some(domain) = active_domain {
+        domain.close();
+    }
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
 fn read(socket: &mut TcpStream) -> (u8, Vec<u8>) {
     let mut header = [0; 5];
     socket.read_exact(&mut header).unwrap();
@@ -34956,6 +35778,609 @@ fn cat60_reloptions() {
         send(&mut reader, b'X', &[]);
         refresh_query_ok(&mut owner, "DROP ROLE cat60_options_reader", b'I');
         send(&mut owner, b'X', &[]);
+    }));
+    service.close();
+    domain.close();
+    drop(native);
+    assert!(TcpStream::connect(addr).is_err());
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[test]
+fn pg13_registered_index_key_facts() {
+    struct CollationMode(bool);
+    impl Drop for CollationMode {
+        fn drop(&mut self) {
+            astersql_tablecodec::collate::SetNewCollationEnabledForTest(self.0);
+        }
+    }
+    let _mode = CollationMode(astersql_tablecodec::collate::NewCollationEnabled());
+
+    fn error_state(messages: &[(u8, Vec<u8>)]) -> String {
+        messages
+            .iter()
+            .find(|m| m.0 == b'E')
+            .and_then(|m| m.1.split(|b| *b == 0).find(|v| v.first() == Some(&b'C')))
+            .map(|v| String::from_utf8_lossy(&v[1..]).into_owned())
+            .unwrap_or_else(|| "success".into())
+    }
+    fn ready_state(messages: &[(u8, Vec<u8>)]) -> Option<u8> {
+        messages
+            .iter()
+            .rev()
+            .find(|m| m.0 == b'Z')
+            .and_then(|m| m.1.first().copied())
+    }
+    fn data_rows(socket: &mut TcpStream, sql: &str) -> Vec<Vec<u8>> {
+        refresh_query_ok(socket, sql, b'I')
+            .into_iter()
+            .filter(|m| m.0 == b'D')
+            .map(|m| m.1)
+            .collect()
+    }
+    fn expect_rows(socket: &mut TcpStream, sql: &str, expected: Vec<Vec<u8>>) {
+        assert_eq!(data_rows(socket, sql), expected, "{sql}");
+    }
+    fn expect_denied(socket: &mut TcpStream, sql: &str, expected_state: &str, expected_ready: u8) {
+        let got = query(socket, sql);
+        assert_eq!(error_state(&got), expected_state, "{sql}: {got:?}");
+        assert_eq!(ready_state(&got), Some(expected_ready), "{sql}: {got:?}");
+    }
+    fn expect_rejected_with_recovery(socket: &mut TcpStream, sql: &str) {
+        expect_denied(socket, sql, "0A000", b'I');
+        refresh_query_ok(socket, "BEGIN", b'T');
+        expect_denied(socket, sql, "0A000", b'E');
+        expect_denied(socket, "SELECT 1", "25P02", b'E');
+        refresh_query_ok(socket, "ROLLBACK", b'I');
+        expect_rows(socket, "SELECT 1", vec![row(&[Some("1")])]);
+    }
+    fn index_handles(
+        domain: &astersql_domain::Domain,
+        database: &str,
+        table_name: &str,
+        index_name: &str,
+    ) -> Vec<i64> {
+        let table = domain.table_by_name(database, table_name).unwrap();
+        let index = table
+            .Indices
+            .iter()
+            .find(|index| index.Name.O == index_name)
+            .unwrap();
+        let prefix = astersql_tablecodec::EncodeTableIndexPrefix(table.ID, index.ID).0;
+        domain.storage_handle().with_storage(|store| {
+            let mut txn = store.Begin(&[]).unwrap();
+            let mut iter = txn
+                .Iter(
+                    astersql_kv::Key(prefix.clone()),
+                    Some(astersql_kv::Key(prefix).PrefixNext()),
+                )
+                .unwrap();
+            let mut handles = Vec::new();
+            while iter.Valid() {
+                handles.push(
+                    astersql_tablecodec::DecodeIndexHandle(
+                        iter.Key().0,
+                        iter.Value(),
+                        index.Columns.len(),
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .IntValue(),
+                );
+                iter.Next().unwrap();
+            }
+            iter.Close();
+            txn.Rollback().unwrap();
+            handles
+        })
+    }
+
+    const REGISTRY: &str = "SELECT c.oid,c.opcname,c.opcmethod,c.opcintype,c.opckeytype,c.opcdefault,c.opcfamily,c.opcnamespace,f.opfname,f.opfmethod,f.opfnamespace,a.amname,pg_indexam_has_property(a.oid,'can_order'),c.opcowner=f.opfowner,c.opcowner=n.nspowner FROM pg_opclass c JOIN pg_opfamily f ON c.opcfamily=f.oid JOIN pg_am a ON c.opcmethod=a.oid JOIN pg_namespace n ON c.opcnamespace=n.oid WHERE c.oid IN (1978,1979,3124,3126) ORDER BY c.oid";
+    const INDEX_VECTORS: &str = "SELECT c.relname,i.indkey,i.indclass,i.indcollation,c.relam FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE i.indrelid='public.pg13_idx_facts'::regclass::oid ORDER BY c.relname";
+    const FROZEN50_JOIN: &str = "SELECT ind_stor.relname,k,k<=ind_head.indnkeyatts,ind_head.indkey[k-1],ind_head.indoption[k-1],ind_head.indcollation[k-1],colln.nspname,pg_collation.collname,ind_head.indclass[k-1],CASE WHEN pg_opclass.opcdefault THEN NULL ELSE opcn.nspname END,CASE WHEN pg_opclass.opcdefault THEN NULL ELSE pg_opclass.opcname END,amcanorder FROM pg_catalog.pg_index ind_head JOIN pg_catalog.pg_class ind_stor ON ind_stor.oid=ind_head.indexrelid CROSS JOIN unnest(ind_head.indkey) WITH ORDINALITY u(u,k) LEFT JOIN pg_catalog.pg_collation ON pg_collation.oid=ind_head.indcollation[k-1] LEFT JOIN pg_catalog.pg_namespace colln ON pg_collation.collnamespace=colln.oid CROSS JOIN pg_catalog.pg_indexam_has_property(ind_stor.relam,'can_order') amcanorder LEFT JOIN pg_catalog.pg_opclass ON pg_opclass.oid=ind_head.indclass[k-1] LEFT JOIN pg_catalog.pg_namespace opcn ON pg_opclass.opcnamespace=opcn.oid WHERE ind_head.indrelid='public.pg13_idx_facts'::regclass::oid ORDER BY ind_stor.relname,k";
+    const FROZEN49_ANY: &str = "SELECT tab.relname,ind_stor.relname,pg_opclass.oid,pg_opclass.opcmethod FROM pg_catalog.pg_class tab JOIN pg_catalog.pg_index ind_head ON ind_head.indrelid=tab.oid JOIN pg_catalog.pg_class ind_stor ON tab.relnamespace=ind_stor.relnamespace AND ind_stor.oid=ind_head.indexrelid LEFT JOIN pg_catalog.pg_opclass ON pg_opclass.oid=ANY(ind_head.indclass) WHERE tab.relname='pg13_idx_facts' AND ind_stor.relname='pg13_idx_facts_key' ORDER BY pg_opclass.oid";
+
+    fn assert_registered_indexes(socket: &mut TcpStream) {
+        expect_rows(
+            socket,
+            INDEX_VECTORS,
+            vec![
+                row(&[
+                    Some("pg13_idx_facts_key"),
+                    Some("2 1"),
+                    Some("3126 1978"),
+                    Some("100 0"),
+                    Some("403"),
+                ]),
+                row(&[
+                    Some("pg13_idx_facts_note"),
+                    Some("2"),
+                    Some("3126"),
+                    Some("100"),
+                    Some("403"),
+                ]),
+                row(&[
+                    Some("pg13_idx_facts_pkey"),
+                    Some("1"),
+                    Some("1978"),
+                    Some("0"),
+                    Some("403"),
+                ]),
+                row(&[
+                    Some("pg13_idx_facts_widths"),
+                    Some("3 4"),
+                    Some("1979 3124"),
+                    Some("0 0"),
+                    Some("403"),
+                ]),
+            ],
+        );
+        expect_rows(
+            socket,
+            FROZEN50_JOIN,
+            vec![
+                row(&[
+                    Some("pg13_idx_facts_key"),
+                    Some("1"),
+                    Some("t"),
+                    Some("2"),
+                    Some("0"),
+                    Some("100"),
+                    Some("pg_catalog"),
+                    Some("default"),
+                    Some("3126"),
+                    None,
+                    None,
+                    Some("t"),
+                ]),
+                row(&[
+                    Some("pg13_idx_facts_key"),
+                    Some("2"),
+                    Some("t"),
+                    Some("1"),
+                    Some("0"),
+                    Some("0"),
+                    None,
+                    None,
+                    Some("1978"),
+                    None,
+                    None,
+                    Some("t"),
+                ]),
+                row(&[
+                    Some("pg13_idx_facts_note"),
+                    Some("1"),
+                    Some("t"),
+                    Some("2"),
+                    Some("0"),
+                    Some("100"),
+                    Some("pg_catalog"),
+                    Some("default"),
+                    Some("3126"),
+                    None,
+                    None,
+                    Some("t"),
+                ]),
+                row(&[
+                    Some("pg13_idx_facts_pkey"),
+                    Some("1"),
+                    Some("t"),
+                    Some("1"),
+                    Some("0"),
+                    Some("0"),
+                    None,
+                    None,
+                    Some("1978"),
+                    None,
+                    None,
+                    Some("t"),
+                ]),
+                row(&[
+                    Some("pg13_idx_facts_widths"),
+                    Some("1"),
+                    Some("t"),
+                    Some("3"),
+                    Some("0"),
+                    Some("0"),
+                    None,
+                    None,
+                    Some("1979"),
+                    None,
+                    None,
+                    Some("t"),
+                ]),
+                row(&[
+                    Some("pg13_idx_facts_widths"),
+                    Some("2"),
+                    Some("t"),
+                    Some("4"),
+                    Some("0"),
+                    Some("0"),
+                    None,
+                    None,
+                    Some("3124"),
+                    None,
+                    None,
+                    Some("t"),
+                ]),
+            ],
+        );
+        expect_rows(
+            socket,
+            FROZEN49_ANY,
+            vec![
+                row(&[
+                    Some("pg13_idx_facts"),
+                    Some("pg13_idx_facts_key"),
+                    Some("1978"),
+                    Some("403"),
+                ]),
+                row(&[
+                    Some("pg13_idx_facts"),
+                    Some("pg13_idx_facts_key"),
+                    Some("3126"),
+                    Some("403"),
+                ]),
+            ],
+        );
+    }
+
+    let (domain, native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = PgService::start(
+        listener,
+        Arc::new(ConcreteSessionDriver::new_for_test(
+            domain.clone(),
+            BootstrapAuthMode::BootstrapRootAndNativeAccounts,
+        )),
+        Arc::new(CanonicalConnectionDomain::new(domain.clone())),
+        false,
+    )
+    .unwrap();
+    let connect = |user: &str, db: &str| {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let body = [
+            196608u32.to_be_bytes().as_slice(),
+            format!("user\0{user}\0database\0{db}\0\0").as_bytes(),
+        ]
+        .concat();
+        socket
+            .write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&body).unwrap();
+        let startup = until_ready(&mut socket);
+        assert!(!startup.iter().any(|m| m.0 == b'E'), "{startup:?}");
+        socket
+    };
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut boot = connect("root", "test");
+        refresh_query_ok(&mut boot, "CREATE ROLE pg13_idx_reader LOGIN", b'I');
+
+        for enabled in [true, false] {
+            astersql_tablecodec::collate::SetNewCollationEnabledForTest(enabled);
+            let db = if enabled {
+                "pg13_idx_new"
+            } else {
+                "pg13_idx_old"
+            };
+            refresh_query_ok(&mut boot, &format!("CREATE DATABASE {db}"), b'I');
+            let mut owner = connect("root", db);
+            refresh_query_ok(
+                &mut owner,
+                &format!("GRANT CONNECT ON DATABASE {db} TO pg13_idx_reader"),
+                b'I',
+            );
+            refresh_query_ok(
+                &mut owner,
+                "GRANT USAGE ON SCHEMA public TO pg13_idx_reader",
+                b'I',
+            );
+            let mut reader = connect("pg13_idx_reader", db);
+
+            expect_rows(
+                &mut reader,
+                REGISTRY,
+                [
+                    ("1978", "int4_ops", "23", "1976", "integer_ops"),
+                    ("1979", "int2_ops", "21", "1976", "integer_ops"),
+                    ("3124", "int8_ops", "20", "1976", "integer_ops"),
+                    ("3126", "text_ops", "25", "1994", "text_ops"),
+                ]
+                .iter()
+                .map(|(oid, name, typ, fam, fname)| {
+                    row(&[
+                        Some(oid),
+                        Some(name),
+                        Some("403"),
+                        Some(typ),
+                        Some("0"),
+                        Some("t"),
+                        Some(fam),
+                        Some("11"),
+                        Some(fname),
+                        Some("403"),
+                        Some("11"),
+                        Some("btree"),
+                        Some("t"),
+                        Some("t"),
+                        Some("t"),
+                    ])
+                })
+                .collect(),
+            );
+            expect_rows(
+                &mut reader,
+                "SELECT oid,amname,amtype,pg_indexam_has_property(oid,'can_order') FROM pg_am ORDER BY oid",
+                vec![
+                    row(&[Some("2"), Some("heap"), Some("t"), None]),
+                    row(&[Some("403"), Some("btree"), Some("i"), Some("t")]),
+                ],
+            );
+
+            refresh_query_ok(
+                &mut owner,
+                "CREATE TABLE public.pg13_idx_facts (id integer PRIMARY KEY,note varchar(30),small smallint,big bigint,CONSTRAINT pg13_idx_facts_key UNIQUE(note,id))",
+                b'I',
+            );
+            refresh_query_ok(
+                &mut owner,
+                "INSERT INTO pg13_idx_facts VALUES (1,'A',1,100),(2,'a',2,200),(3,'a ',3,300),(4,'é',4,400),(5,NULL,5,500)",
+                b'I',
+            );
+            refresh_query_ok(
+                &mut owner,
+                "CREATE UNIQUE INDEX pg13_idx_facts_note ON pg13_idx_facts(note)",
+                b'I',
+            );
+            refresh_query_ok(
+                &mut owner,
+                "CREATE INDEX pg13_idx_facts_widths ON pg13_idx_facts(small,big)",
+                b'I',
+            );
+            refresh_query_ok(
+                &mut owner,
+                "GRANT SELECT ON pg13_idx_facts TO pg13_idx_reader",
+                b'I',
+            );
+
+            assert_eq!(
+                domain
+                    .table_by_name(db, "pg13_idx_facts")
+                    .unwrap()
+                    .Columns[1]
+                    .GetCollate(),
+                "utf8mb4_0900_bin"
+            );
+            assert_eq!(
+                index_handles(&domain, db, "pg13_idx_facts", "pg13_idx_facts_key"),
+                vec![5, 1, 2, 3, 4]
+            );
+            assert_eq!(
+                index_handles(&domain, db, "pg13_idx_facts", "pg13_idx_facts_note"),
+                vec![5, 1, 2, 3, 4]
+            );
+
+            // Verify PG UTF8/C comparison order: 'A','a','a ','é',NULL (NULLS LAST).
+            expect_rows(
+                &mut reader,
+                "SELECT note FROM pg13_idx_facts ORDER BY note",
+                vec![
+                    row(&[Some("A")]),
+                    row(&[Some("a")]),
+                    row(&[Some("a ")]),
+                    row(&[Some("é")]),
+                    row(&[None]),
+                ],
+            );
+            expect_rows(
+                &mut reader,
+                "SELECT note FROM pg13_idx_facts ORDER BY note LIMIT 4",
+                vec![
+                    row(&[Some("A")]),
+                    row(&[Some("a")]),
+                    row(&[Some("a ")]),
+                    row(&[Some("é")]),
+                ],
+            );
+            expect_rows(
+                &mut reader,
+                "SELECT note FROM pg13_idx_facts ORDER BY note DESC LIMIT 4",
+                vec![
+                    row(&[None]),
+                    row(&[Some("é")]),
+                    row(&[Some("a ")]),
+                    row(&[Some("a")]),
+                ],
+            );
+            expect_rows(
+                &mut reader,
+                "SELECT note FROM pg13_idx_facts ORDER BY note ASC NULLS FIRST LIMIT 4",
+                vec![
+                    row(&[None]),
+                    row(&[Some("A")]),
+                    row(&[Some("a")]),
+                    row(&[Some("a ")]),
+                ],
+            );
+            expect_rows(
+                &mut reader,
+                "SELECT id FROM pg13_idx_facts WHERE note='a'",
+                vec![row(&[Some("2")])],
+            );
+            expect_rows(
+                &mut reader,
+                "SELECT id FROM pg13_idx_facts WHERE note='a '",
+                vec![row(&[Some("3")])],
+            );
+            expect_rows(
+                &mut reader,
+                "SELECT id FROM pg13_idx_facts WHERE note < 'é' ORDER BY note LIMIT 4",
+                vec![row(&[Some("1")]), row(&[Some("2")]), row(&[Some("3")])],
+            );
+            expect_rows(
+                &mut reader,
+                "SELECT id FROM pg13_idx_facts WHERE note >= 'a' AND note <= 'é' ORDER BY note LIMIT 4",
+                vec![row(&[Some("2")]), row(&[Some("3")]), row(&[Some("4")])],
+            );
+
+            // Unique constraint distinguishes 'a' and 'a ' while rejecting duplicates.
+            expect_denied(
+                &mut owner,
+                "INSERT INTO pg13_idx_facts VALUES (90,'a',9,900)",
+                "23505",
+                b'I',
+            );
+            expect_denied(
+                &mut owner,
+                "INSERT INTO pg13_idx_facts VALUES (91,'a ',9,900)",
+                "23505",
+                b'I',
+            );
+
+            // Backfill unique validation uses the same C/UTF8 comparison and rejects duplicates cleanly.
+            refresh_query_ok(
+                &mut owner,
+                "CREATE TABLE public.pg13_dup_backfill (id integer PRIMARY KEY,note varchar(30))",
+                b'I',
+            );
+            refresh_query_ok(
+                &mut owner,
+                "INSERT INTO pg13_dup_backfill VALUES (1,'a'),(2,'a '),(3,'a '),(4,NULL),(5,NULL)",
+                b'I',
+            );
+            expect_denied(
+                &mut owner,
+                "CREATE UNIQUE INDEX pg13_dup_uq ON pg13_dup_backfill(note)",
+                "23505",
+                b'I',
+            );
+            assert!(
+                !domain
+                    .table_by_name(db, "pg13_dup_backfill")
+                    .unwrap()
+                    .Indices
+                    .iter()
+                    .any(|i| i.Name.O == "pg13_dup_uq")
+            );
+            refresh_query_ok(
+                &mut owner,
+                "DELETE FROM pg13_dup_backfill WHERE id=3",
+                b'I',
+            );
+            refresh_query_ok(
+                &mut owner,
+                "CREATE UNIQUE INDEX pg13_dup_uq ON pg13_dup_backfill(note)",
+                b'I',
+            );
+            refresh_query_ok(&mut owner, "DROP TABLE pg13_dup_backfill", b'I');
+
+            assert_registered_indexes(&mut reader);
+
+            // RENAME COLUMN + Domain reload preserves slot vectors, joins, and indexed reads.
+            refresh_query_ok(
+                &mut owner,
+                "ALTER TABLE pg13_idx_facts RENAME COLUMN note TO label",
+                b'I',
+            );
+            domain.reload().unwrap();
+            assert_registered_indexes(&mut reader);
+            expect_rows(
+                &mut reader,
+                "SELECT id FROM pg13_idx_facts WHERE label='a '",
+                vec![row(&[Some("3")])],
+            );
+            expect_rows(
+                &mut reader,
+                "SELECT label FROM pg13_idx_facts ORDER BY label LIMIT 4",
+                vec![
+                    row(&[Some("A")]),
+                    row(&[Some("a")]),
+                    row(&[Some("a ")]),
+                    row(&[Some("é")]),
+                ],
+            );
+
+            // DROP/CREATE INDEX + Domain reload preserves registration and KV ordering.
+            refresh_query_ok(&mut owner, "DROP INDEX pg13_idx_facts_note", b'I');
+            refresh_query_ok(
+                &mut owner,
+                "CREATE UNIQUE INDEX pg13_idx_facts_note ON pg13_idx_facts(label)",
+                b'I',
+            );
+            domain.reload().unwrap();
+            assert_registered_indexes(&mut reader);
+            assert_eq!(
+                index_handles(&domain, db, "pg13_idx_facts", "pg13_idx_facts_note"),
+                vec![5, 1, 2, 3, 4]
+            );
+            expect_rows(
+                &mut reader,
+                "SELECT id FROM pg13_idx_facts WHERE label >= 'a' AND label < 'é' ORDER BY label LIMIT 4",
+                vec![row(&[Some("2")]), row(&[Some("3")])],
+            );
+
+            // Unsupported method, collation, prefix, expression, INCLUDE, and ordering stay 0A000 with txn recovery.
+            for sql in [
+                "CREATE INDEX bad_method ON pg13_idx_facts USING hash(id)",
+                "CREATE INDEX bad_collate ON pg13_idx_facts (label COLLATE \"en_US\")",
+                "CREATE TABLE bad_table_collate (id integer,v varchar(30) COLLATE \"en_US\")",
+                "CREATE INDEX bad_prefix ON pg13_idx_facts (label(3))",
+                "CREATE INDEX bad_expr ON pg13_idx_facts ((lower(label)))",
+                "CREATE INDEX bad_include ON pg13_idx_facts(id) INCLUDE(label)",
+                "CREATE INDEX bad_order ON pg13_idx_facts(label DESC NULLS FIRST)",
+            ] {
+                expect_rejected_with_recovery(&mut owner, sql);
+            }
+            assert_registered_indexes(&mut reader);
+
+            // Native varchar index without PG declaration remains gated in verified DB.
+            native.execute(&format!("USE {db}")).unwrap();
+            native
+                .execute("CREATE TABLE pg13_native_idx (v varchar(30), INDEX idx(v))")
+                .unwrap();
+            expect_rejected_with_recovery(&mut reader, "SELECT indclass FROM pg_index");
+            expect_rejected_with_recovery(&mut reader, "SELECT indcollation FROM pg_index");
+            native.execute("DROP TABLE pg13_native_idx").unwrap();
+            native.execute("USE test").unwrap();
+
+            refresh_query_ok(&mut owner, "DROP TABLE pg13_idx_facts", b'I');
+            send(&mut reader, b'X', &[]);
+            send(&mut owner, b'X', &[]);
+            refresh_query_ok(&mut boot, &format!("DROP DATABASE {db}"), b'I');
+        }
+
+        // Unverified locale database refuses varchar registration and pg_opclass with txn recovery.
+        refresh_query_ok(
+            &mut boot,
+            "CREATE TABLE pg13_unverified_locale (id integer PRIMARY KEY,v varchar(30),UNIQUE(v))",
+            b'I',
+        );
+        assert_eq!(
+            domain
+                .table_by_name("test", "pg13_unverified_locale")
+                .unwrap()
+                .Columns[1]
+                .GetCollate(),
+            "utf8mb4_bin"
+        );
+        for sql in [
+            "SELECT indclass FROM pg_index",
+            "SELECT indcollation FROM pg_index",
+            "SELECT oid FROM pg_opclass WHERE oid=3126",
+            "SELECT oid FROM pg_opfamily WHERE opfname='text_ops'",
+        ] {
+            expect_rejected_with_recovery(&mut boot, sql);
+        }
+        refresh_query_ok(&mut boot, "DROP TABLE pg13_unverified_locale", b'I');
+        refresh_query_ok(&mut boot, "DROP ROLE pg13_idx_reader", b'I');
+        send(&mut boot, b'X', &[]);
     }));
     service.close();
     domain.close();

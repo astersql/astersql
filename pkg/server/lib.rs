@@ -193,6 +193,7 @@ mod pg_dml_test;
 #[path = "pg_transaction_test.rs"]
 mod pg_transaction_test;
 
+mod pg_copy;
 mod pg_extended;
 mod pg_sequence;
 mod pg_session;
@@ -220,3 +221,27 @@ mod pg_datagrip_test;
 #[cfg(test)]
 #[path = "pg_temporal_test.rs"]
 mod pg_temporal_test;
+
+#[cfg(test)]
+#[path = "pg_client19_support_test.rs"]
+mod pg_client19_support_test;
+
+#[cfg(test)]
+#[path = "pg_client19_libpq_test.rs"]
+mod pg_client19_libpq_test;
+
+#[cfg(test)]
+#[path = "pg_client19_psql_test.rs"]
+mod pg_client19_psql_test;
+
+#[cfg(test)]
+#[path = "pg_client19_jdbc_test.rs"]
+mod pg_client19_jdbc_test;
+
+#[cfg(test)]
+#[path = "pg_client19_datagrip_test.rs"]
+mod pg_client19_datagrip_test;
+
+#[cfg(test)]
+#[path = "pg_client19_gorm_test.rs"]
+mod pg_client19_gorm_test;

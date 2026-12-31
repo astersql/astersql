@@ -40,8 +40,8 @@ use astersql_util_sqlkiller::sqlkiller::{QueryInterrupted, SQLKiller};
 use crate::conn::{
     AUTH_NATIVE_PASSWORD, AuthRequest, CancellationToken, ColumnInfo, Command,
     CompressionAlgorithm, ConnError, ConnResult, ConnectionAliveProbe, ConnectionDomain, PacketIo,
-    PgSqlFunctionCommand, PreparedMetadata, QueryResult, ResponseLifecycle, SessionDriver,
-    SessionProcessSnapshot, SessionState, TiDBContext, TlsState, Value,
+    PgCopyOutDescriptor, PgSqlFunctionCommand, PreparedMetadata, QueryResult, ResponseLifecycle,
+    SessionDriver, SessionProcessSnapshot, SessionState, TiDBContext, TlsState, Value,
 };
 use crate::server::{Domain as ServerDomain, ServerDriver};
 
@@ -800,6 +800,10 @@ impl SessionDriver for ConcreteSessionDriver {
         #[cfg(test)]
         let function_registry = self.function_registry.clone();
         let result_sender = Arc::downgrade(&request_tx);
+        let pg_result_tracker: Arc<
+            Mutex<Option<Arc<crate::pg_result::PgResultMaterializationTracker>>>,
+        > = Arc::new(Mutex::new(None));
+        let worker_pg_result_tracker = Arc::clone(&pg_result_tracker);
         let worker = thread::Builder::new()
             .name(format!("sql-session-{connection_id}"))
             .spawn(move || {
@@ -815,6 +819,7 @@ impl SessionDriver for ConcreteSessionDriver {
                         init_tx,
                         request_rx,
                         result_sender,
+                        worker_pg_result_tracker,
                     )
                 };
                 #[cfg(test)]
@@ -856,6 +861,7 @@ impl SessionDriver for ConcreteSessionDriver {
             last_statement: Mutex::new(String::new()),
             cancellation,
             transaction_mdl,
+            pg_result_tracker,
             cancel_requested: AtomicBool::new(false),
             in_multi_statements: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -890,6 +896,7 @@ struct ConcreteTiDBContext {
     last_statement: Mutex<String>,
     cancellation: Arc<SQLKiller>,
     transaction_mdl: Arc<astersql_session_sessmgr::TransactionMDL>,
+    pg_result_tracker: Arc<Mutex<Option<Arc<crate::pg_result::PgResultMaterializationTracker>>>>,
     cancel_requested: AtomicBool,
     in_multi_statements: AtomicBool,
     closed: AtomicBool,
@@ -1023,6 +1030,41 @@ pub(crate) enum SessionRequest {
         create: bool,
         response: mpsc::SyncSender<ConnResult<String>>,
     },
+    PgCopyInBegin {
+        database: Option<String>,
+        schema: Option<String>,
+        table: String,
+        columns: Option<Vec<(String, bool)>>,
+        response: mpsc::SyncSender<ConnResult<astersql_session::runtime::PgCopyInTarget>>,
+    },
+    PgCopyInPushRows {
+        rows: Vec<Vec<Option<String>>>,
+        response: mpsc::SyncSender<ConnResult<()>>,
+    },
+    PgCopyInPushBinaryRows {
+        rows: Vec<Vec<Option<Vec<u8>>>>,
+        response: mpsc::SyncSender<ConnResult<()>>,
+    },
+    PgCopyInFinish {
+        response: mpsc::SyncSender<(ConnResult<u64>, ConcreteProtocolState)>,
+    },
+    PgCopyInAbort {
+        response: mpsc::SyncSender<ConnResult<()>>,
+    },
+    PgCopyOutBegin {
+        database: Option<String>,
+        schema: Option<String>,
+        table: String,
+        columns: Option<Vec<(String, bool)>>,
+        response: mpsc::SyncSender<ConnResult<PgCopyOutDescriptor>>,
+    },
+    PgCopyOutNextBatch {
+        max_rows: usize,
+        response: mpsc::SyncSender<ConnResult<Vec<Vec<Value>>>>,
+    },
+    PgCopyOutClose {
+        response: mpsc::SyncSender<ConnResult<()>>,
+    },
 
     PgSchemaPath {
         path: Vec<String>,
@@ -1155,6 +1197,7 @@ pub(crate) enum SessionRequest {
     Shutdown,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_session_worker(
     domain: Arc<Domain>,
     dialect: astersql_parser_ast::SqlDialect,
@@ -1171,6 +1214,7 @@ fn run_session_worker(
     >,
     requests: mpsc::Receiver<SessionRequest>,
     result_sender: Weak<mpsc::Sender<SessionRequest>>,
+    pg_result_tracker: Arc<Mutex<Option<Arc<crate::pg_result::PgResultMaterializationTracker>>>>,
 ) {
     let setup = (|| {
         let mut session = ConcreteSession::new_with_dialect(domain, dialect);
@@ -1211,6 +1255,7 @@ fn run_session_worker(
     let mut results = super::protocol_result::WorkerResults::new(result_sender);
     let mut fallback_read_engines = None;
     let mut mysql_batch_warnings = Vec::new();
+    let mut execution_generation: u64 = 0;
     while let Ok(request) = requests.recv() {
         match request {
             SessionRequest::AllowsTiFlashFallback { response } => {
@@ -1463,6 +1508,118 @@ fn run_session_worker(
                         .map_err(session_protocol_error),
                 );
             }
+            SessionRequest::PgCopyInBegin {
+                database,
+                schema,
+                table,
+                columns,
+                response,
+            } => {
+                let result = session
+                    .pg_copy_in_begin(
+                        database.as_deref(),
+                        schema.as_deref(),
+                        &table,
+                        columns.as_deref(),
+                    )
+                    .map_err(session_protocol_error);
+                let _ = response.send(result);
+            }
+            SessionRequest::PgCopyInPushRows { rows, response } => {
+                let result = session
+                    .pg_copy_in_push_rows(&rows)
+                    .map_err(session_protocol_error);
+                let _ = response.send(result);
+            }
+            SessionRequest::PgCopyInPushBinaryRows { rows, response } => {
+                let result = session
+                    .pg_copy_in_push_binary_rows(&rows)
+                    .map_err(session_protocol_error);
+                let _ = response.send(result);
+            }
+            SessionRequest::PgCopyInFinish { response } => {
+                session.BeginProtocolResponse();
+                let result = session.pg_copy_in_finish().map_err(session_protocol_error);
+                cancellation.Reset();
+                let _ = response.send((result, session.protocol_state()));
+            }
+            SessionRequest::PgCopyInAbort { response } => {
+                session.pg_copy_in_abort();
+                cancellation.Reset();
+                let _ = response.send(Ok(()));
+            }
+            SessionRequest::PgCopyOutBegin {
+                database,
+                schema,
+                table,
+                columns,
+                response,
+            } => {
+                let result = session
+                    .pg_copy_out_begin(
+                        database.as_deref(),
+                        schema.as_deref(),
+                        &table,
+                        columns.as_deref(),
+                    )
+                    .map(|target| {
+                        let native_types = target
+                            .fields
+                            .iter()
+                            .map(|field| {
+                                let tp = &field.column.FieldType;
+                                crate::conn::NativeType {
+                                    code: tp.GetType(),
+                                    flags: tp.GetFlag(),
+                                    length: tp.GetFlen(),
+                                    decimal: tp.GetDecimal(),
+                                    postgresql_text_oid: tp.PostgreSQLTextOid(),
+                                    postgresql_array_element: tp.PostgreSQLArrayElement(),
+                                    postgresql_record_fields: tp
+                                        .PostgreSQLRecordFields()
+                                        .map(|fields| fields.to_vec()),
+                                }
+                            })
+                            .collect();
+                        let columns = target.fields.iter().map(protocol_result_column).collect();
+                        PgCopyOutDescriptor {
+                            columns,
+                            native_types,
+                        }
+                    })
+                    .map_err(session_protocol_error);
+                let _ = response.send(result);
+            }
+            SessionRequest::PgCopyOutNextBatch { max_rows, response } => {
+                let result = session
+                    .pg_copy_out_next_batch(max_rows)
+                    .map(|rows| {
+                        rows.into_iter()
+                            .map(|row| {
+                                row.into_iter()
+                                    .map(|cell| match cell {
+                                        astersql_session::runtime::PgCopyOutCell::Null => {
+                                            Value::Null
+                                        }
+                                        astersql_session::runtime::PgCopyOutCell::Text(s) => {
+                                            Value::Text(s)
+                                        }
+                                        astersql_session::runtime::PgCopyOutCell::Bytes(b) => {
+                                            Value::Bytes(b)
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .collect()
+                    })
+                    .map_err(session_protocol_error);
+                let _ = response.send(result);
+            }
+            SessionRequest::PgCopyOutClose { response } => {
+                session.pg_copy_out_close();
+                cancellation.Reset();
+                let _ = response.send(Ok(()));
+            }
             SessionRequest::PgSchemaPath {
                 path,
                 command,
@@ -1592,6 +1749,7 @@ fn run_session_worker(
                 fallback_batch_warnings,
                 response,
             } => {
+                execution_generation = execution_generation.saturating_add(1);
                 let fallback_warnings = fallback_batch_warnings.map(|include_batch| {
                     if include_batch {
                         mysql_batch_warnings.as_slice()
@@ -1599,13 +1757,19 @@ fn run_session_worker(
                         &[]
                     }
                 });
+                let tracker = pg_result_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 let _ = response.send(execute_on_session(
                     &session,
                     &cancellation,
                     u16::from(collation),
+                    execution_generation,
                     statements,
                     Some(&mut results),
                     fallback_warnings,
+                    tracker.as_ref(),
                 ));
             }
             SessionRequest::ExecutePreparedStreaming {
@@ -1613,14 +1777,21 @@ fn run_session_worker(
                 arguments,
                 response,
             } => {
+                execution_generation = execution_generation.saturating_add(1);
                 session.WithSessionVars(|vars| vars.ResetDurationParse());
+                let tracker = pg_result_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 let _ = response.send(execute_prepared_on_session(
                     &session,
                     &cancellation,
                     u16::from(collation),
+                    execution_generation,
                     statement_id,
                     &arguments,
                     Some(&mut results),
+                    tracker.as_ref(),
                 ));
             }
             SessionRequest::ResultOperation {
@@ -1663,13 +1834,20 @@ fn run_session_worker(
                 statements,
                 response,
             } => {
+                execution_generation = execution_generation.saturating_add(1);
+                let tracker = pg_result_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 let result = execute_on_session(
                     &session,
                     &cancellation,
                     u16::from(collation),
+                    execution_generation,
                     statements,
                     None,
                     None,
+                    tracker.as_ref(),
                 );
                 let _ = response.send((result, session.protocol_state()));
             }
@@ -1765,14 +1943,21 @@ fn run_session_worker(
                 arguments,
                 response,
             } => {
+                execution_generation = execution_generation.saturating_add(1);
                 session.WithSessionVars(|vars| vars.ResetDurationParse());
+                let tracker = pg_result_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 let result = execute_prepared_on_session(
                     &session,
                     &cancellation,
                     u16::from(collation),
+                    execution_generation,
                     statement_id,
                     &arguments,
                     None,
+                    tracker.as_ref(),
                 );
                 let _ = response.send(result);
             }
@@ -1866,6 +2051,211 @@ fn field_list_on_session(
 #[cfg(test)]
 pub(crate) static DIALECT_EXECUTIONS: Mutex<Vec<(String, astersql_parser_ast::SqlDialect)>> =
     Mutex::new(Vec::new());
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SharedExecBarrierStage {
+    /// Canonical `ConcreteSession` worker has entered execution for this
+    /// statement, immediately before `session.execute` /
+    /// `session.execute_protocol_statement` runs (and therefore before any
+    /// autocommit DML or `COMMIT` can commit to storage).
+    BeforeExecute,
+    /// Canonical `ConcreteSession` execution has entered the statement and
+    /// produced live `ConcreteRecordSet`(s), before rows are materialized and
+    /// closed and before `SQLKiller` is reset.
+    ActiveInExecution,
+    /// Mid-materialization inside `result_from_record_set`: exactly `after_rows`
+    /// rows have been pulled from the live `ConcreteRecordSet` and stored in
+    /// the local source-row buffer while the scan handle remains open.
+    DuringRowsMaterialization { after_rows: usize },
+    /// Rows have been materialized and `ConcreteRecordSet`(s) closed, just
+    /// before returning results from the session worker.
+    AfterRowsMaterialized,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct SharedExecBarrierEvent {
+    pub(crate) connection_id: u64,
+    pub(crate) backend_pid: Option<u32>,
+    pub(crate) dialect: astersql_parser_ast::SqlDialect,
+    pub(crate) generation: u64,
+    pub(crate) stage: SharedExecBarrierStage,
+    pub(crate) statement: String,
+    pub(crate) materialized_rows: usize,
+    pub(crate) materialized_source_bytes: usize,
+}
+
+#[cfg(test)]
+struct SharedExecBarrierState {
+    target_dialect: Option<astersql_parser_ast::SqlDialect>,
+    target_backend_pid: Option<u32>,
+    sql_contains: Option<String>,
+    stage: SharedExecBarrierStage,
+    wake_on_cancel: bool,
+    entered: mpsc::SyncSender<SharedExecBarrierEvent>,
+    release: mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static SHARED_EXEC_BARRIER: Mutex<Option<SharedExecBarrierState>> = Mutex::new(None);
+#[cfg(test)]
+static SHARED_EXEC_BARRIER_ARMED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) struct SharedExecBarrierGuard {
+    _private: (),
+}
+
+#[cfg(test)]
+impl Drop for SharedExecBarrierGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = SHARED_EXEC_BARRIER.lock() {
+            *slot = None;
+            SHARED_EXEC_BARRIER_ARMED.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Install a deterministic one-shot barrier inside the canonical session
+/// execution worker (`execute_on_session` / `execute_prepared_on_session`).
+///
+/// When a matching statement reaches `stage`, the worker reports the real
+/// connection identity, execution generation, and redacted SQL on the returned
+/// receiver, then pauses until `release` is signaled (or dropped) or, when
+/// `wake_on_cancel` is true, until `SQLKiller` receives a real kill signal
+/// (from `CancelRequest` or peer disconnect via `IsConnectionAlive`).
+#[cfg(test)]
+pub(crate) fn install_shared_exec_barrier(
+    target_dialect: Option<astersql_parser_ast::SqlDialect>,
+    target_backend_pid: Option<u32>,
+    sql_contains: Option<&str>,
+    stage: SharedExecBarrierStage,
+    wake_on_cancel: bool,
+) -> (
+    SharedExecBarrierGuard,
+    mpsc::Receiver<SharedExecBarrierEvent>,
+    mpsc::SyncSender<()>,
+) {
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let mut slot = SHARED_EXEC_BARRIER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = Some(SharedExecBarrierState {
+        target_dialect,
+        target_backend_pid,
+        sql_contains: sql_contains.map(str::to_ascii_lowercase),
+        stage,
+        wake_on_cancel,
+        entered: entered_tx,
+        release: release_rx,
+    });
+    SHARED_EXEC_BARRIER_ARMED.store(true, Ordering::Release);
+    (
+        SharedExecBarrierGuard { _private: () },
+        entered_rx,
+        release_tx,
+    )
+}
+
+#[cfg(test)]
+fn maybe_pause_shared_exec_barrier(
+    session: &ConcreteSession,
+    cancellation: &SQLKiller,
+    generation: u64,
+    statement: &str,
+    stage: SharedExecBarrierStage,
+) {
+    let _ = maybe_pause_shared_exec_barrier_with_progress(
+        session,
+        cancellation,
+        generation,
+        statement,
+        stage,
+        0,
+        0,
+    );
+}
+
+#[cfg(test)]
+fn maybe_pause_shared_exec_barrier_with_progress(
+    session: &ConcreteSession,
+    cancellation: &SQLKiller,
+    generation: u64,
+    statement: &str,
+    stage: SharedExecBarrierStage,
+    materialized_rows: usize,
+    materialized_source_bytes: usize,
+) -> bool {
+    if !SHARED_EXEC_BARRIER_ARMED.load(Ordering::Acquire) {
+        return false;
+    }
+    let connection_id = session.connection_id();
+    let dialect = session.sql_dialect();
+    let backend_pid = astersql_expression::pg_backend_pid(connection_id).map(|pid| pid as u32);
+    let pending = {
+        let mut slot = SHARED_EXEC_BARRIER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matches = slot.as_ref().is_some_and(|state| {
+            state.stage == stage
+                && state
+                    .target_dialect
+                    .is_none_or(|expected| expected == dialect)
+                && state
+                    .target_backend_pid
+                    .is_none_or(|expected| backend_pid == Some(expected))
+                && state
+                    .sql_contains
+                    .as_ref()
+                    .is_none_or(|needle| statement.to_ascii_lowercase().contains(needle))
+        });
+        if matches {
+            let taken = slot.take();
+            SHARED_EXEC_BARRIER_ARMED.store(false, Ordering::Release);
+            taken
+        } else {
+            None
+        }
+    };
+    if let Some(state) = pending {
+        let event = SharedExecBarrierEvent {
+            connection_id,
+            backend_pid,
+            dialect,
+            generation,
+            stage,
+            statement: astersql_privilege_privileges::pg_scram_sql_for_observation(statement)
+                .to_owned(),
+            materialized_rows,
+            materialized_source_bytes,
+        };
+        let _ = state.entered.send(event);
+        loop {
+            if state.wake_on_cancel {
+                cancellation.CheckConnectionAlive();
+                if cancellation.GetKillSignal() != 0 {
+                    break;
+                }
+            }
+            match state.release.recv_timeout(Duration::from_millis(5)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        }
+        return true;
+    }
+    false
+}
+
+struct ResetKillerGuard<'a>(&'a SQLKiller);
+
+impl Drop for ResetKillerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.Reset();
+    }
+}
 
 fn pg_sql_function_ddl(
     session: &ConcreteSession,
@@ -1996,16 +2386,32 @@ pub(crate) fn session_protocol_error(error: astersql_session::SessionError) -> C
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_on_session(
     session: &ConcreteSession,
     cancellation: &SQLKiller,
     collation: u16,
+    execution_generation: u64,
     statements: Vec<String>,
     mut streaming: Option<&mut super::protocol_result::WorkerResults>,
     fallback_warnings: Option<&[(u16, String)]>,
+    pg_tracker: Option<&Arc<crate::pg_result::PgResultMaterializationTracker>>,
 ) -> ConnResult<Vec<QueryResult>> {
+    let _ = execution_generation;
     let mut results = Vec::with_capacity(statements.len());
     for statement in statements {
+        let _reset_killer = ResetKillerGuard(cancellation);
+        #[cfg(test)]
+        maybe_pause_shared_exec_barrier(
+            session,
+            cancellation,
+            execution_generation,
+            &statement,
+            SharedExecBarrierStage::BeforeExecute,
+        );
+        if let Err(killed) = cancellation.HandleSignal() {
+            return Err(ConnError::Session(killed.to_string()));
+        }
         #[cfg(test)]
         if statement.contains("pg_core_pg_identity") || statement.contains("pg_core_mysql_identity")
         {
@@ -2020,7 +2426,6 @@ fn execute_on_session(
             None => session.execute(&statement),
         }
         .map_err(session_protocol_error);
-        cancellation.Reset();
         let record_sets = execution?;
         #[cfg(test)]
         if let Some(streaming) = streaming.as_deref()
@@ -2035,6 +2440,21 @@ fn execute_on_session(
             session.FinishProtocolResponse(Duration::ZERO);
             return Err(error);
         }
+        #[cfg(test)]
+        maybe_pause_shared_exec_barrier(
+            session,
+            cancellation,
+            execution_generation,
+            &statement,
+            SharedExecBarrierStage::ActiveInExecution,
+        );
+        if let Err(killed) = cancellation.HandleSignal() {
+            for mut record_set in record_sets {
+                let _ = record_set.close();
+            }
+            session.FinishProtocolResponse(Duration::ZERO);
+            return Err(ConnError::Session(killed.to_string()));
+        }
         let state = map_protocol_state(session.protocol_state());
         if record_sets.is_empty() {
             results.push(QueryResult {
@@ -2042,20 +2462,32 @@ fn execute_on_session(
                 ..QueryResult::default()
             });
         } else {
-            for record_set in record_sets {
-                let mut result = if let Some(streaming) = streaming.as_deref_mut() {
-                    {
-                        let (initial, maximum) = protocol_chunk_sizes(session);
-                        streaming.register(
-                            record_set,
-                            state.clone(),
-                            collation,
-                            initial,
-                            maximum,
-                        )?
-                    }
+            let mut record_sets_iter = record_sets.into_iter();
+            while let Some(record_set) = record_sets_iter.next() {
+                let materialized = if let Some(streaming) = streaming.as_deref_mut() {
+                    let (initial, maximum) = protocol_chunk_sizes(session);
+                    streaming.register(record_set, state.clone(), collation, initial, maximum)
                 } else {
-                    result_from_record_set(record_set, state.clone(), collation)?
+                    result_from_record_set(
+                        record_set,
+                        state.clone(),
+                        collation,
+                        cancellation,
+                        pg_tracker,
+                        session,
+                        execution_generation,
+                        &statement,
+                    )
+                };
+                let mut result = match materialized {
+                    Ok(result) => result,
+                    Err(error) => {
+                        for mut remaining in record_sets_iter {
+                            let _ = remaining.close();
+                        }
+                        session.FinishProtocolResponse(Duration::ZERO);
+                        return Err(error);
+                    }
                 };
                 // Preserve engine metadata separately from existing MySQL wire columns.
                 // Metadata unavailable from the native resolver remains explicit.
@@ -2095,6 +2527,14 @@ fn execute_on_session(
                 results.push(result);
             }
         }
+        #[cfg(test)]
+        maybe_pause_shared_exec_barrier(
+            session,
+            cancellation,
+            execution_generation,
+            &statement,
+            SharedExecBarrierStage::AfterRowsMaterialized,
+        );
     }
     Ok(results)
 }
@@ -2229,14 +2669,34 @@ fn decode_binary_temporal(tp: u8, value: &[u8]) -> ConnResult<String> {
     Ok(rendered)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_prepared_on_session(
     session: &ConcreteSession,
     cancellation: &SQLKiller,
     collation: u16,
+    execution_generation: u64,
     statement_id: u32,
     arguments: &[crate::conn_stmt::BinaryParam],
     streaming: Option<&mut super::protocol_result::WorkerResults>,
+    pg_tracker: Option<&Arc<crate::pg_result::PgResultMaterializationTracker>>,
 ) -> ConnResult<QueryResult> {
+    let _ = execution_generation;
+    let _reset_killer = ResetKillerGuard(cancellation);
+    #[cfg(test)]
+    let prepared_tag = format!("prepared:{statement_id}");
+    #[cfg(not(test))]
+    let prepared_tag = "";
+    #[cfg(test)]
+    maybe_pause_shared_exec_barrier(
+        session,
+        cancellation,
+        execution_generation,
+        &prepared_tag,
+        SharedExecBarrierStage::BeforeExecute,
+    );
+    if let Err(killed) = cancellation.HandleSignal() {
+        return Err(ConnError::Session(killed.to_string()));
+    }
     let arguments = arguments
         .iter()
         .map(prepared_argument)
@@ -2245,7 +2705,6 @@ fn execute_prepared_on_session(
     let execution = session
         .execute_protocol_statement(u64::from(statement_id), &arguments)
         .map_err(session_protocol_error);
-    cancellation.Reset();
     let mut record_sets = execution?;
     #[cfg(test)]
     if let Some(streaming) = streaming.as_deref()
@@ -2260,13 +2719,28 @@ fn execute_prepared_on_session(
         session.FinishProtocolResponse(Duration::ZERO);
         return Err(error);
     }
+    #[cfg(test)]
+    maybe_pause_shared_exec_barrier(
+        session,
+        cancellation,
+        execution_generation,
+        &prepared_tag,
+        SharedExecBarrierStage::ActiveInExecution,
+    );
+    if let Err(killed) = cancellation.HandleSignal() {
+        for mut record_set in record_sets {
+            let _ = record_set.close();
+        }
+        session.FinishProtocolResponse(Duration::ZERO);
+        return Err(ConnError::Session(killed.to_string()));
+    }
     if record_sets.len() > 1 {
         return Err(ConnError::Session(
             "prepared SQL returned multiple result sets".to_owned(),
         ));
     }
     let state = map_protocol_state(session.protocol_state());
-    match record_sets.pop() {
+    let result = match record_sets.pop() {
         Some(record_set) => match streaming {
             Some(streaming)
                 if session.sql_dialect() != astersql_parser_ast::SqlDialect::PostgreSQL
@@ -2281,13 +2755,38 @@ fn execute_prepared_on_session(
                 };
                 streaming.register(record_set, state, collation, initial, maximum)
             }
-            _ => result_from_record_set(record_set, state, collation),
+            _ => result_from_record_set(
+                record_set,
+                state,
+                collation,
+                cancellation,
+                pg_tracker,
+                session,
+                execution_generation,
+                &prepared_tag,
+            ),
         },
         None => Ok(QueryResult {
             state,
             ..QueryResult::default()
         }),
-    }
+    };
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            session.FinishProtocolResponse(Duration::ZERO);
+            return Err(error);
+        }
+    };
+    #[cfg(test)]
+    maybe_pause_shared_exec_barrier(
+        session,
+        cancellation,
+        execution_generation,
+        &prepared_tag,
+        SharedExecBarrierStage::AfterRowsMaterialized,
+    );
+    Ok(result)
 }
 
 fn map_protocol_state(state: ConcreteProtocolState) -> SessionState {
@@ -2301,17 +2800,85 @@ fn map_protocol_state(state: ConcreteProtocolState) -> SessionState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn result_from_record_set(
     mut record_set: astersql_session::runtime::ConcreteRecordSet,
     state: SessionState,
     collation: u16,
+    cancellation: &SQLKiller,
+    pg_tracker: Option<&Arc<crate::pg_result::PgResultMaterializationTracker>>,
+    session: &ConcreteSession,
+    execution_generation: u64,
+    statement: &str,
 ) -> ConnResult<QueryResult> {
+    let _ = (session, execution_generation, statement);
+    let mut scan_guard = pg_tracker.map(|tracker| tracker.begin_materializing_scan());
+    if let Err(killed) = cancellation.HandleSignal() {
+        if let Some(guard) = scan_guard.as_mut() {
+            guard.mark_interrupted();
+        }
+        let _ = record_set.close();
+        return Err(ConnError::Session(killed.to_string()));
+    }
     let mut result = result_metadata(&record_set, state, collation);
     let mut rows = Vec::new();
-    while let Some(row) = record_set.next_row().map_err(session_protocol_error)? {
-        rows.push(row.into_iter().map(protocol_value).collect());
+    let mut source_guard = pg_tracker.map(|tracker| tracker.track_source_rows(0));
+    while let Some(row) = match record_set.next_row().map_err(session_protocol_error) {
+        Ok(next) => next,
+        Err(error) => {
+            if let Some(guard) = scan_guard.as_mut() {
+                guard.mark_interrupted();
+            }
+            let _ = record_set.close();
+            return Err(error);
+        }
+    } {
+        if let Err(killed) = cancellation.HandleSignal() {
+            if let Some(guard) = scan_guard.as_mut() {
+                guard.mark_interrupted();
+            }
+            let _ = record_set.close();
+            return Err(ConnError::Session(killed.to_string()));
+        }
+        let converted: Vec<Value> = row.into_iter().map(protocol_value).collect();
+        if let Some(guard) = source_guard.as_mut() {
+            let row_bytes = std::mem::size_of::<Vec<Value>>().saturating_add(
+                converted
+                    .iter()
+                    .map(crate::pg_result::value_memory_bytes)
+                    .fold(0usize, usize::saturating_add),
+            );
+            guard.add_bytes(row_bytes);
+        }
+        rows.push(converted);
+        #[cfg(test)]
+        {
+            let materialized_bytes = source_guard.as_ref().map_or(0, |guard| guard.bytes());
+            if maybe_pause_shared_exec_barrier_with_progress(
+                session,
+                cancellation,
+                execution_generation,
+                statement,
+                SharedExecBarrierStage::DuringRowsMaterialization {
+                    after_rows: rows.len(),
+                },
+                rows.len(),
+                materialized_bytes,
+            ) {
+                cancellation.CheckConnectionAlive();
+                if let Err(killed) = cancellation.HandleSignal() {
+                    if let Some(guard) = scan_guard.as_mut() {
+                        guard.mark_interrupted();
+                    }
+                    let _ = record_set.close();
+                    return Err(ConnError::Session(killed.to_string()));
+                }
+            }
+        }
     }
     record_set.close().map_err(session_protocol_error)?;
+    drop(scan_guard);
+    drop(source_guard);
     result.rows = rows;
     Ok(result)
 }
@@ -2493,6 +3060,7 @@ impl ConcreteTiDBContext {
 
     fn ensure_not_cancelled(&self, cancel: &CancellationToken) -> ConnResult<()> {
         if cancel.is_cancelled() || self.cancel_requested.swap(false, Ordering::AcqRel) {
+            self.cancellation.Reset();
             return Err(ConnError::Session(
                 "query execution was interrupted".to_owned(),
             ));
@@ -2794,6 +3362,86 @@ impl TiDBContext for ConcreteTiDBContext {
             })
             .and_then(|_| rx.recv().map_err(packet_error)?),
         )
+    }
+    fn pg_copy_in_begin(
+        &self,
+        database: Option<String>,
+        schema: Option<String>,
+        table: String,
+        columns: Option<Vec<(String, bool)>>,
+    ) -> ConnResult<astersql_session::runtime::PgCopyInTarget> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::PgCopyInBegin {
+            database,
+            schema,
+            table,
+            columns,
+            response: tx,
+        })?;
+        rx.recv().map_err(packet_error)?
+    }
+    fn pg_copy_in_push_rows(&self, rows: Vec<Vec<Option<String>>>) -> ConnResult<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::PgCopyInPushRows {
+            rows,
+            response: tx,
+        })?;
+        rx.recv().map_err(packet_error)?
+    }
+    fn pg_copy_in_push_binary_rows(&self, rows: Vec<Vec<Option<Vec<u8>>>>) -> ConnResult<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::PgCopyInPushBinaryRows {
+            rows,
+            response: tx,
+        })?;
+        rx.recv().map_err(packet_error)?
+    }
+    fn pg_copy_in_finish(&self) -> ConnResult<u64> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::PgCopyInFinish { response: tx })?;
+        let (result, state) = rx.recv().map_err(packet_error)?;
+        if self.dialect == astersql_parser_ast::SqlDialect::PostgreSQL {
+            *self
+                .state
+                .lock()
+                .map_err(|_| ConnError::Poisoned("session state"))? = map_protocol_state(state);
+        }
+        result
+    }
+    fn pg_copy_in_abort(&self) -> ConnResult<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::PgCopyInAbort { response: tx })?;
+        rx.recv().map_err(packet_error)?
+    }
+    fn pg_copy_out_begin(
+        &self,
+        database: Option<String>,
+        schema: Option<String>,
+        table: String,
+        columns: Option<Vec<(String, bool)>>,
+    ) -> ConnResult<PgCopyOutDescriptor> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::PgCopyOutBegin {
+            database,
+            schema,
+            table,
+            columns,
+            response: tx,
+        })?;
+        rx.recv().map_err(packet_error)?
+    }
+    fn pg_copy_out_next_batch(&self, max_rows: usize) -> ConnResult<Vec<Vec<Value>>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::PgCopyOutNextBatch {
+            max_rows,
+            response: tx,
+        })?;
+        rx.recv().map_err(packet_error)?
+    }
+    fn pg_copy_out_close(&self) -> ConnResult<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_request(SessionRequest::PgCopyOutClose { response: tx })?;
+        rx.recv().map_err(packet_error)?
     }
     fn pg_active_xids(&self) -> ConnResult<Vec<u32>> {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -3425,6 +4073,16 @@ impl TiDBContext for ConcreteTiDBContext {
 
     fn set_connection_alive_probe(&self, probe: Option<ConnectionAliveProbe>) {
         self.cancellation.IsConnectionAlive.Store(probe);
+    }
+
+    fn set_pg_result_tracker(
+        &self,
+        tracker: Option<Arc<crate::pg_result::PgResultMaterializationTracker>>,
+    ) {
+        *self
+            .pg_result_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = tracker;
     }
 
     fn change_user(&self, _payload: &[u8], _cancel: &CancellationToken) -> ConnResult<()> {

@@ -765,6 +765,8 @@ pub struct Server {
     unix_listener: Mutex<Option<UnixListener>>,
     #[cfg(test)]
     pub(crate) before_status_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pub(crate) fail_postgres_accept_for_test: AtomicBool,
     pub(crate) status_init: tokio_util::sync::CancellationToken,
     pub(crate) status_closed: Mutex<bool>,
     pub(crate) status_grpc: Mutex<Option<grpcio::Server>>,
@@ -792,6 +794,7 @@ pub struct Server {
     running: AtomicBool,
     shutdown_mode: AtomicBool,
     close_started: AtomicBool,
+    close_lock: Mutex<()>,
     force_shutdown: AtomicBool,
     need_request_manager_free: AtomicBool,
     accepted_connections: AtomicU64,
@@ -843,6 +846,8 @@ impl Server {
             unix_listener: Mutex::new(None),
             #[cfg(test)]
             before_status_publish: Mutex::new(None),
+            #[cfg(test)]
+            fail_postgres_accept_for_test: AtomicBool::new(false),
             status_init: tokio_util::sync::CancellationToken::new(),
             status_closed: Mutex::new(false),
             status_grpc: Mutex::new(None),
@@ -870,6 +875,7 @@ impl Server {
             running: AtomicBool::new(false),
             shutdown_mode: AtomicBool::new(false),
             close_started: AtomicBool::new(false),
+            close_lock: Mutex::new(()),
             force_shutdown: AtomicBool::new(false),
             need_request_manager_free: AtomicBool::new(false),
             accepted_connections: AtomicU64::new(0),
@@ -956,6 +962,45 @@ impl Server {
             .as_ref()
             .unwrap()
             .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mysql_worker_count_for_test(&self) -> usize {
+        self.connection_workers
+            .lock()
+            .expect("worker lock poisoned")
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_client_count_for_test(&self) -> usize {
+        self.pending_clients
+            .read()
+            .expect("pending clients lock poisoned")
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_listener_workers_for_test(&self) -> bool {
+        let tcp = self
+            .accept_worker
+            .lock()
+            .expect("accept worker lock poisoned")
+            .is_some();
+        #[cfg(unix)]
+        let unix = self
+            .unix_accept_worker
+            .lock()
+            .expect("Unix accept worker lock poisoned")
+            .is_some();
+        #[cfg(not(unix))]
+        let unix = false;
+        let status = self
+            .status_worker
+            .lock()
+            .expect("status worker lock poisoned")
+            .is_some();
+        tcp || unix || status
     }
 
     pub fn listener_addr(&self) -> Option<SocketAddr> {
@@ -1170,11 +1215,13 @@ impl Server {
             .and_then(|_| self.start_mysql_accept())
             .and_then(|_| self.start_postgres_accept())
         {
+            self.shutdown_mode.store(true, Ordering::Release);
             self.health.store(false, Ordering::Release);
-            self.running.store(false, Ordering::Release);
             self.close_listeners();
             self.join_listener_workers();
+            self.close_all_mysql_connections_and_join();
             self.auto_id_service_close();
+            self.running.store(false, Ordering::Release);
             return Err(error);
         }
         let tls = &self.config.status;
@@ -1200,6 +1247,10 @@ impl Server {
     }
 
     fn start_postgres_accept(&self) -> Result<(), String> {
+        #[cfg(test)]
+        if self.fail_postgres_accept_for_test.load(Ordering::Acquire) {
+            return Err("injected PostgreSQL accept startup failure".into());
+        }
         let Some(listener) = self
             .postgres_listener
             .lock()
@@ -1297,6 +1348,10 @@ impl Server {
         while !self.is_shutdown() {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    if self.is_shutdown() {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        break;
+                    }
                     if stream.set_nonblocking(false).is_err() {
                         continue;
                     }
@@ -1336,6 +1391,10 @@ impl Server {
         while !self.is_shutdown() {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    if self.is_shutdown() {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        break;
+                    }
                     if stream.set_nonblocking(false).is_err() {
                         continue;
                     }
@@ -1614,9 +1673,6 @@ impl Server {
         // Cancel and join diagnostics while their serving listeners are still
         // alive; shutdown must never produce a spurious endpoint warning.
         self.advertised_status_check.lock().unwrap().take();
-        if let Some(service) = self.postgres_service.lock().unwrap().take() {
-            service.close();
-        }
         self.postgres_listener
             .lock()
             .expect("PostgreSQL listener lock poisoned")
@@ -1655,17 +1711,12 @@ impl Server {
                 Err(_) => {}
             }
         }
+        if let Some(service) = self.postgres_service.lock().unwrap().clone() {
+            service.close();
+        }
     }
 
-    /// 完整关闭：关机钩子、关监听、杀连接、关 AutoID。
-    pub fn close(&self) {
-        if self.close_started.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.enter_shutdown_mode();
-        self.standby.on_server_shutdown(self);
-        self.close_listeners();
-        self.join_listener_workers();
+    fn close_all_mysql_connections_and_join(&self) {
         let pending: Vec<_> = self
             .pending_clients
             .read()
@@ -1690,6 +1741,24 @@ impl Server {
             .write()
             .expect("pending clients lock poisoned")
             .clear();
+    }
+
+    /// 完整关闭：关机钩子、关监听、杀连接、关 AutoID。
+    pub fn close(&self) {
+        self.shutdown_mode.store(true, Ordering::Release);
+        self.health.store(false, Ordering::Release);
+        let _close_guard = self
+            .close_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.close_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.enter_shutdown_mode();
+        self.standby.on_server_shutdown(self);
+        self.close_listeners();
+        self.join_listener_workers();
+        self.close_all_mysql_connections_and_join();
         self.auto_id_service_close();
         self.running.store(false, Ordering::Release);
     }
@@ -1867,6 +1936,7 @@ impl Server {
             .collect();
         for connection in targets {
             connection.close();
+            connection.kill_query(false, false);
         }
     }
 

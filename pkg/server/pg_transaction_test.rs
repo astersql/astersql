@@ -2816,3 +2816,3801 @@ fn cat14_59_active_xid() {
         "active PG XIDs: same-node older={xid}, newer={newer}, disconnected={disconnected}; cross-Domain older={older}, newer={later}; transport failure=XX000; lost lease fenced; commit/rollback/error/disconnect cleaned"
     );
 }
+
+#[test]
+fn pg_copy_05() {
+    use crate::pg_client_integration_test::{mysql_handshake, mysql_query};
+
+    struct CopyTxTestDriver;
+    impl crate::server::ServerDriver for CopyTxTestDriver {
+        fn name(&self) -> &str {
+            "tidb"
+        }
+    }
+    struct CopyTxTestDomain;
+    impl crate::server::Domain for CopyTxTestDomain {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            1
+        }
+    }
+
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            postgres_port: Some(0),
+            status: crate::server::StatusConfig {
+                report_status: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(CopyTxTestDriver),
+    );
+    server
+        .set_connection_runtime(driver, Arc::new(CanonicalConnectionDomain::new(domain)))
+        .unwrap();
+    server.run(Arc::new(CopyTxTestDomain)).unwrap();
+
+    struct DualServerGuard(Arc<crate::server::Server>);
+    impl Drop for DualServerGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let server = DualServerGuard(server);
+    let pg_addr = server.0.postgres_listener_addr().unwrap();
+    let mysql_addr = server.0.listener_addr().unwrap();
+    let pg_service = server.0.postgres_service_for_test();
+
+    let connect_pg = |version: u32| -> TcpStream {
+        let mut sock = TcpStream::connect(pg_addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut startup = version.to_be_bytes().to_vec();
+        startup.extend_from_slice(
+            b"user\0root\0database\0test\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0",
+        );
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        assert_eq!(read(&mut sock).0, b'R');
+        loop {
+            let (tag, body) = read(&mut sock);
+            if tag == b'Z' {
+                assert_eq!(body, b"I");
+                return sock;
+            }
+        }
+    };
+
+    let mut conn_mysql = TcpStream::connect(mysql_addr).unwrap();
+    conn_mysql
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    mysql_handshake(&mut conn_mysql);
+
+    let query_ok = |sock: &mut TcpStream, sql: &str, expected_status: u8| -> Vec<(u8, Vec<u8>)> {
+        let msgs = query(sock, sql);
+        assert!(
+            !msgs.iter().any(|m| m.0 == b'E'),
+            "unexpected error for `{sql}`: {msgs:?}"
+        );
+        assert_eq!(
+            msgs.last(),
+            Some(&(b'Z', vec![expected_status])),
+            "unexpected ReadyForQuery status for `{sql}`: {msgs:?}"
+        );
+        msgs
+    };
+
+    let start_copy_in = |sock: &mut TcpStream, sql: &str, expected_cols: i16| {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let (tag, body) = read(sock);
+        assert_eq!(
+            tag,
+            b'G',
+            "expected CopyInResponse G for `{sql}`, got `{}` ({body:?})",
+            tag as char
+        );
+        let mut expected_g = vec![0u8];
+        expected_g.extend_from_slice(&expected_cols.to_be_bytes());
+        for _ in 0..expected_cols {
+            expected_g.extend_from_slice(&0i16.to_be_bytes());
+        }
+        assert_eq!(body, expected_g, "G payload mismatch for `{sql}`");
+    };
+
+    let read_until_ready = |sock: &mut TcpStream| -> Vec<(u8, Vec<u8>)> {
+        let mut msgs = Vec::new();
+        loop {
+            let msg = read(sock);
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                return msgs;
+            }
+        }
+    };
+
+    let assert_s0_everywhere =
+        |a: &mut TcpStream, b: &mut TcpStream, m: &mut TcpStream, label: &str| {
+            let expected_pg = vec![vec![Some("90".into()), Some("base".into()), Some("7".into())]];
+            let qa = query_ok(
+                a,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            );
+            assert_eq!(path_rows(&qa), expected_pg, "{label}: A must observe S0");
+            let qb = query_ok(
+                b,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            );
+            assert_eq!(path_rows(&qb), expected_pg, "{label}: B must observe S0");
+            let qm = mysql_query(
+                m,
+                "SELECT id, v, n FROM test.wire_copy_in_probe ORDER BY id",
+            );
+            assert_eq!(
+                qm,
+                vec![vec![
+                    Some(b"90".to_vec()),
+                    Some(b"base".to_vec()),
+                    Some(b"7".to_vec()),
+                ]],
+                "{label}: MySQL must observe S0"
+            );
+        };
+
+    let reset_to_s0 = |sock: &mut TcpStream| {
+        query_ok(
+            sock,
+            "DELETE FROM public.wire_copy_in_probe WHERE id <> 90",
+            b'I',
+        );
+    };
+
+    let close_pg = |mut sock: TcpStream| {
+        send(&mut sock, b'X', b"");
+        let mut eof = [0u8; 1];
+        assert_eq!(sock.read(&mut eof).unwrap(), 0);
+    };
+
+    // Create roadmap baseline fixture table S0 with DEFAULT 7 and CHECK (n > 0) outside transaction.
+    let mut setup = connect_pg(196610);
+    query_ok(
+        &mut setup,
+        "CREATE TABLE public.wire_copy_in_probe (id integer PRIMARY KEY, v text, n integer NOT NULL DEFAULT 7 CHECK (n > 0))",
+        b'I',
+    );
+    query_ok(
+        &mut setup,
+        "INSERT INTO public.wire_copy_in_probe VALUES (90, 'base', 7)",
+        b'I',
+    );
+    close_pg(setup);
+
+    for (proto_label, version) in [("proto_3_0", 196608u32), ("proto_3_2", 196610u32)] {
+        let mut conn_a = connect_pg(version);
+        let mut conn_b = connect_pg(version);
+        assert_s0_everywhere(
+            &mut conn_a,
+            &mut conn_b,
+            &mut conn_mysql,
+            &format!("{proto_label}/init"),
+        );
+
+        // =====================================================================
+        // 1. Reordered column subset & omitted `n` receiving DEFAULT 7.
+        // =====================================================================
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (v, id) FROM STDIN WITH (FORMAT text)",
+            2,
+        );
+        send(&mut conn_a, b'd', b"reordered_a\t1\n\\N\t2\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/1_reordered_default"
+        );
+        let expected_reordered = vec![
+            vec![Some("1".into()), Some("reordered_a".into()), Some("7".into())],
+            vec![Some("2".into()), None, Some("7".into())],
+            vec![Some("90".into()), Some("base".into()), Some("7".into())],
+        ];
+        assert_eq!(
+            path_rows(&query_ok(
+                &mut conn_a,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            )),
+            expected_reordered,
+            "{proto_label}/1_reordered_default A"
+        );
+        assert_eq!(
+            path_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            )),
+            expected_reordered,
+            "{proto_label}/1_reordered_default B"
+        );
+        assert_eq!(
+            mysql_query(
+                &mut conn_mysql,
+                "SELECT id, v, n FROM test.wire_copy_in_probe ORDER BY id",
+            ),
+            vec![
+                vec![
+                    Some(b"1".to_vec()),
+                    Some(b"reordered_a".to_vec()),
+                    Some(b"7".to_vec()),
+                ],
+                vec![Some(b"2".to_vec()), None, Some(b"7".to_vec())],
+                vec![
+                    Some(b"90".to_vec()),
+                    Some(b"base".to_vec()),
+                    Some(b"7".to_vec()),
+                ],
+            ],
+            "{proto_label}/1_reordered_default MySQL"
+        );
+        reset_to_s0(&mut conn_a);
+
+        // Omitting both `v` and `n` gives NULL for `v` and DEFAULT 7 for `n`.
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (id) FROM STDIN WITH (FORMAT text)",
+            1,
+        );
+        send(&mut conn_a, b'd', b"3\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())],
+            "{proto_label}/1_single_col_default"
+        );
+        assert_eq!(
+            path_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            )),
+            vec![
+                vec![Some("3".into()), None, Some("7".into())],
+                vec![Some("90".into()), Some("base".into()), Some("7".into())],
+            ],
+            "{proto_label}/1_single_col_default B"
+        );
+        reset_to_s0(&mut conn_a);
+
+        // =====================================================================
+        // 2. Autocommit atomicity: good prefix row(s) followed by NOT NULL,
+        //    omitted NOT NULL without default, duplicate PK 90, intra-batch
+        //    duplicate PK, or CHECK (n > 0) violation must all revert completely.
+        // =====================================================================
+        let autocommit_constraint_cases: &[(&str, &str, i16, &[&[u8]], bool, &str)] = &[
+            (
+                "good_then_not_null_same_packet",
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)",
+                3,
+                &[b"101\tgood_prefix\t10\n102\tbad_null\t\\N\n"],
+                true,
+                "23502",
+            ),
+            (
+                "good_then_not_null_multi_packet",
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)",
+                3,
+                &[b"101\tgood_prefix\t10\n", b"102\tbad_null\t\\N\n"],
+                true,
+                "23502",
+            ),
+            (
+                "omitted_not_null_pk_without_default",
+                "COPY public.wire_copy_in_probe (v, n) FROM STDIN WITH (FORMAT text)",
+                2,
+                &[b"missing_pk\t10\n"],
+                false,
+                "23502",
+            ),
+            (
+                "good_then_duplicate_pk_90",
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)",
+                3,
+                &[b"101\tgood_prefix\t10\n", b"90\tdup_s0\t20\n"],
+                false,
+                "23505",
+            ),
+            (
+                "good_then_intra_batch_duplicate_pk",
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)",
+                3,
+                &[b"101\tfirst\t10\n", b"101\tsecond\t20\n"],
+                false,
+                "23505",
+            ),
+            (
+                "good_then_check_zero",
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)",
+                3,
+                &[b"101\tgood_prefix\t10\n", b"102\tbad_check_zero\t0\n"],
+                false,
+                "23514",
+            ),
+            (
+                "good_then_check_negative",
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)",
+                3,
+                &[b"101\tgood_prefix\t10\n", b"102\tbad_check_neg\t-5\n"],
+                false,
+                "23514",
+            ),
+            (
+                "reordered_good_then_duplicate_pk_90",
+                "COPY public.wire_copy_in_probe (v, id) FROM STDIN WITH (FORMAT text)",
+                2,
+                &[b"good_reordered\t101\n", b"dup_reordered\t90\n"],
+                false,
+                "23505",
+            ),
+        ];
+
+        for (case_name, sql, cols, chunks, pipeline_tail, expected_state) in
+            autocommit_constraint_cases
+        {
+            start_copy_in(&mut conn_a, sql, *cols);
+            for chunk in *chunks {
+                send(&mut conn_a, b'd', chunk);
+            }
+            if *pipeline_tail {
+                send(&mut conn_a, b'd', b"199\tin_flight_tail\t9\n");
+            }
+            send(&mut conn_a, b'c', b"");
+            let msgs = read_until_ready(&mut conn_a);
+            assert_eq!(
+                msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/2/{case_name}: expected [E, Z] with no C, got {msgs:?}"
+            );
+            assert_eq!(
+                error_state(&msgs[0].1),
+                Some(*expected_state),
+                "{proto_label}/2/{case_name}: SQLSTATE mismatch ({msgs:?})"
+            );
+            assert_eq!(
+                msgs[1].1, b"I",
+                "{proto_label}/2/{case_name}: autocommit failure must end ReadyForQuery(I)"
+            );
+            assert_s0_everywhere(
+                &mut conn_a,
+                &mut conn_b,
+                &mut conn_mysql,
+                &format!("{proto_label}/2/{case_name}"),
+            );
+            assert_eq!(
+                path_rows(&query_ok(&mut conn_a, "SELECT 1", b'I')),
+                vec![vec![Some("1".into())]],
+                "{proto_label}/2/{case_name}: connection A must remain healthy"
+            );
+        }
+
+        // =====================================================================
+        // 3. Secondary UNIQUE, nullable DEFAULT vs explicit NULL, FOREIGN KEY,
+        //    GENERATED ALWAYS AS (...) STORED, and GENERATED ALWAYS AS IDENTITY.
+        // =====================================================================
+        query_ok(
+            &mut conn_a,
+            "CREATE TABLE public.copy05_uniq (id integer PRIMARY KEY, code text UNIQUE, v text DEFAULT 'def', n integer NOT NULL DEFAULT 7 CHECK (n > 0))",
+            b'I',
+        );
+        query_ok(
+            &mut conn_a,
+            "INSERT INTO public.copy05_uniq VALUES (1, 'k1', 'seed', 7)",
+            b'I',
+        );
+        // 3a. Omitting `v` and `n` gets 'def' and 7; multiple NULLs in UNIQUE `code` succeed.
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.copy05_uniq (code, id) FROM STDIN WITH (FORMAT text)",
+            2,
+        );
+        send(&mut conn_a, b'd', b"\\N\t2\n\\N\t3\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        // Explicit `\N` in nullable column with DEFAULT `'def'` stores NULL (not `'def'`).
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.copy05_uniq (id, v) FROM STDIN WITH (FORMAT text)",
+            2,
+        );
+        send(&mut conn_a, b'd', b"4\t\\N\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        let expected_uniq = vec![
+            vec![
+                Some("1".into()),
+                Some("k1".into()),
+                Some("seed".into()),
+                Some("7".into()),
+            ],
+            vec![
+                Some("2".into()),
+                None,
+                Some("def".into()),
+                Some("7".into()),
+            ],
+            vec![
+                Some("3".into()),
+                None,
+                Some("def".into()),
+                Some("7".into()),
+            ],
+            vec![Some("4".into()), None, None, Some("7".into())],
+        ];
+        assert_eq!(
+            path_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, code, v, n FROM public.copy05_uniq ORDER BY id",
+                b'I',
+            )),
+            expected_uniq,
+            "{proto_label}/3a_uniq_defaults"
+        );
+        // Good row then UNIQUE conflict (against existing 'k1' and intra-batch 'k2') -> 23505, zero partial writes.
+        for (case_name, payload) in [
+            ("dup_existing_unique", &b"10\tk_ok\n11\tk1\n"[..]),
+            ("dup_intra_batch_unique", &b"10\tk2\n11\tk2\n"[..]),
+        ] {
+            start_copy_in(
+                &mut conn_a,
+                "COPY public.copy05_uniq (id, code) FROM STDIN WITH (FORMAT text)",
+                2,
+            );
+            send(&mut conn_a, b'd', payload);
+            send(&mut conn_a, b'c', b"");
+            let msgs = read_until_ready(&mut conn_a);
+            assert_eq!(msgs.iter().map(|m| m.0).collect::<Vec<_>>(), vec![b'E', b'Z']);
+            assert_eq!(error_state(&msgs[0].1), Some("23505"), "{proto_label}/3a/{case_name}");
+            assert_eq!(msgs[1].1, b"I");
+            assert_eq!(
+                path_rows(&query_ok(
+                    &mut conn_b,
+                    "SELECT id, code, v, n FROM public.copy05_uniq ORDER BY id",
+                    b'I',
+                )),
+                expected_uniq,
+                "{proto_label}/3a/{case_name}: no partial writes allowed"
+            );
+        }
+
+        // 3b. FOREIGN KEY constraint (valid + NULL, violation rollback, and transactional visibility).
+        query_ok(
+            &mut conn_a,
+            "CREATE TABLE public.copy05_fk_parent (id integer PRIMARY KEY, label text)",
+            b'I',
+        );
+        query_ok(
+            &mut conn_a,
+            "INSERT INTO public.copy05_fk_parent VALUES (1, 'p1')",
+            b'I',
+        );
+        query_ok(
+            &mut conn_a,
+            "CREATE TABLE public.copy05_fk_child (id integer PRIMARY KEY, pid integer REFERENCES public.copy05_fk_parent(id))",
+            b'I',
+        );
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.copy05_fk_child (id, pid) FROM STDIN WITH (FORMAT text)",
+            2,
+        );
+        send(&mut conn_a, b'd', b"10\t1\n11\t\\N\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        // Good row followed by missing parent 999 -> 23503, zero partial writes.
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.copy05_fk_child (id, pid) FROM STDIN WITH (FORMAT text)",
+            2,
+        );
+        send(&mut conn_a, b'd', b"20\t1\n21\t999\n");
+        send(&mut conn_a, b'c', b"");
+        let fk_fail = read_until_ready(&mut conn_a);
+        assert_eq!(
+            fk_fail.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z']
+        );
+        assert_eq!(
+            error_state(&fk_fail[0].1),
+            Some("23503"),
+            "{proto_label}/3b_fk_fail"
+        );
+        assert_eq!(fk_fail[1].1, b"I");
+        assert_eq!(
+            path_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, pid FROM public.copy05_fk_child ORDER BY id",
+                b'I',
+            )),
+            vec![
+                vec![Some("10".into()), Some("1".into())],
+                vec![Some("11".into()), None],
+            ],
+            "{proto_label}/3b_fk_fail: no partial child rows"
+        );
+        // Inside BEGIN: child COPY sees parent inserted in same transaction; B sees neither until COMMIT.
+        query_ok(&mut conn_a, "BEGIN", b'T');
+        query_ok(
+            &mut conn_a,
+            "INSERT INTO public.copy05_fk_parent VALUES (2, 'p2_in_tx')",
+            b'T',
+        );
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.copy05_fk_child (id, pid) FROM STDIN WITH (FORMAT text)",
+            2,
+        );
+        send(&mut conn_a, b'd', b"30\t2\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"T".to_vec())]
+        );
+        assert_eq!(
+            path_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, pid FROM public.copy05_fk_child ORDER BY id",
+                b'I',
+            )),
+            vec![
+                vec![Some("10".into()), Some("1".into())],
+                vec![Some("11".into()), None],
+            ],
+            "{proto_label}/3b_fk_tx_isolated"
+        );
+        query_ok(&mut conn_a, "COMMIT", b'I');
+        assert_eq!(
+            path_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, pid FROM public.copy05_fk_child ORDER BY id",
+                b'I',
+            )),
+            vec![
+                vec![Some("10".into()), Some("1".into())],
+                vec![Some("11".into()), None],
+                vec![Some("30".into()), Some("2".into())],
+            ],
+            "{proto_label}/3b_fk_tx_committed"
+        );
+
+        // 3c. GENERATED ALWAYS AS (a+1) STORED column behavior.
+        query_ok(
+            &mut conn_a,
+            "CREATE TABLE public.copy05_gen (id integer PRIMARY KEY, a integer NOT NULL DEFAULT 7, b integer GENERATED ALWAYS AS (a+1) STORED)",
+            b'I',
+        );
+        // Explicitly naming generated column rejects before G with 0A000.
+        let gen_reject = query(
+            &mut conn_a,
+            "COPY public.copy05_gen (id, b) FROM STDIN WITH (FORMAT text)",
+        );
+        assert_eq!(
+            gen_reject.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{proto_label}/3c_gen_reject_pre_g"
+        );
+        assert_eq!(error_state(&gen_reject[0].1), Some("0A000"));
+        assert_eq!(gen_reject[1].1, b"I");
+        // Omitting `a` and `b` gets DEFAULT 7 for `a` and generated 8 for `b`.
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.copy05_gen (id) FROM STDIN WITH (FORMAT text)",
+            1,
+        );
+        send(&mut conn_a, b'd', b"1\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        // Default column list excludes generated column `b` (G has 2 columns: id, a).
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.copy05_gen FROM STDIN WITH (FORMAT text)",
+            2,
+        );
+        send(&mut conn_a, b'd', b"2\t20\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        assert_eq!(
+            path_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, a, b FROM public.copy05_gen ORDER BY id",
+                b'I',
+            )),
+            vec![
+                vec![Some("1".into()), Some("7".into()), Some("8".into())],
+                vec![Some("2".into()), Some("20".into()), Some("21".into())],
+            ],
+            "{proto_label}/3c_generated_values"
+        );
+
+        // 3d. GENERATED ALWAYS AS IDENTITY: omitted allocates, explicit overrides,
+        //     and failed COPY keeps table atomic while sequence progression is non-transactional.
+        query_ok(
+            &mut conn_a,
+            "CREATE TABLE public.copy05_ident (id bigint GENERATED ALWAYS AS IDENTITY (START WITH 10 MINVALUE 1 MAXVALUE 1000 CACHE 1) PRIMARY KEY, note text UNIQUE)",
+            b'I',
+        );
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.copy05_ident (note) FROM STDIN WITH (FORMAT text)",
+            1,
+        );
+        send(&mut conn_a, b'd', b"seed\nsecond\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        // Explicit `id` in COPY overrides GENERATED ALWAYS (PG 18 COPY FROM semantics).
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.copy05_ident (id, note) FROM STDIN WITH (FORMAT text)",
+            2,
+        );
+        send(&mut conn_a, b'd', b"50\texplicit\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        // Good row followed by duplicate `note` -> 23505, table rows unchanged, sequence advances non-transactionally.
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.copy05_ident (note) FROM STDIN WITH (FORMAT text)",
+            1,
+        );
+        send(&mut conn_a, b'd', b"good_before_dup\nseed\n");
+        send(&mut conn_a, b'c', b"");
+        let ident_fail = read_until_ready(&mut conn_a);
+        assert_eq!(
+            ident_fail.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z']
+        );
+        assert_eq!(error_state(&ident_fail[0].1), Some("23505"));
+        assert_eq!(ident_fail[1].1, b"I");
+        assert_eq!(
+            path_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, note FROM public.copy05_ident ORDER BY id",
+                b'I',
+            )),
+            vec![
+                vec![Some("10".into()), Some("seed".into())],
+                vec![Some("11".into()), Some("second".into())],
+                vec![Some("50".into()), Some("explicit".into())],
+            ],
+            "{proto_label}/3d_ident_atomic_table_rows"
+        );
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.copy05_ident (note) FROM STDIN WITH (FORMAT text)",
+            1,
+        );
+        send(&mut conn_a, b'd', b"after_fail\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        assert_eq!(
+            path_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, note FROM public.copy05_ident ORDER BY id",
+                b'I',
+            )),
+            vec![
+                vec![Some("10".into()), Some("seed".into())],
+                vec![Some("11".into()), Some("second".into())],
+                vec![Some("14".into()), Some("after_fail".into())],
+                vec![Some("50".into()), Some("explicit".into())],
+            ],
+            "{proto_label}/3d_ident_sequence_non_transactional"
+        );
+
+        for drop_sql in [
+            "DROP TABLE public.copy05_ident",
+            "DROP TABLE public.copy05_gen",
+            "DROP TABLE public.copy05_fk_child",
+            "DROP TABLE public.copy05_fk_parent",
+            "DROP TABLE public.copy05_uniq",
+        ] {
+            query_ok(&mut conn_a, drop_sql, b'I');
+        }
+
+        // =====================================================================
+        // 4. Explicit transaction lifecycle: BEGIN -> COPY -> A visible / B not
+        //    -> COMMIT makes B & A2 visible; ROLLBACK restores S0.
+        // =====================================================================
+        // 4a. BEGIN -> COPY succeeds (T) -> visible to A only -> COMMIT -> visible to B & A2 & MySQL.
+        query_ok(&mut conn_a, "BEGIN", b'T');
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (v, id) FROM STDIN WITH (FORMAT text)",
+            2,
+        );
+        send(&mut conn_a, b'd', b"tx_commit_a\t11\ntx_commit_b\t12\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 2\0".to_vec()), (b'Z', b"T".to_vec())],
+            "{proto_label}/4a_tx_copy_ready_T"
+        );
+        let expected_committed = vec![
+            vec![
+                Some("11".into()),
+                Some("tx_commit_a".into()),
+                Some("7".into()),
+            ],
+            vec![
+                Some("12".into()),
+                Some("tx_commit_b".into()),
+                Some("7".into()),
+            ],
+            vec![Some("90".into()), Some("base".into()), Some("7".into())],
+        ];
+        assert_eq!(
+            path_rows(&query_ok(
+                &mut conn_a,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'T',
+            )),
+            expected_committed,
+            "{proto_label}/4a_A_sees_uncommitted_copy"
+        );
+        // B (fresh snapshot) must NOT see A's uncommitted COPY rows.
+        assert_eq!(
+            path_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            )),
+            vec![vec![Some("90".into()), Some("base".into()), Some("7".into())]],
+            "{proto_label}/4a_B_isolated_before_commit"
+        );
+        assert_eq!(
+            mysql_query(
+                &mut conn_mysql,
+                "SELECT id, v, n FROM test.wire_copy_in_probe ORDER BY id",
+            ),
+            vec![vec![
+                Some(b"90".to_vec()),
+                Some(b"base".to_vec()),
+                Some(b"7".to_vec()),
+            ]],
+            "{proto_label}/4a_MySQL_isolated_before_commit"
+        );
+        query_ok(&mut conn_a, "COMMIT", b'I');
+        assert_eq!(
+            path_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            )),
+            expected_committed,
+            "{proto_label}/4a_B_sees_after_commit"
+        );
+        let mut conn_a2 = connect_pg(version);
+        assert_eq!(
+            path_rows(&query_ok(
+                &mut conn_a2,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            )),
+            expected_committed,
+            "{proto_label}/4a_A2_sees_after_commit"
+        );
+        close_pg(conn_a2);
+        assert_eq!(
+            mysql_query(
+                &mut conn_mysql,
+                "SELECT id, v, n FROM test.wire_copy_in_probe ORDER BY id",
+            ),
+            vec![
+                vec![
+                    Some(b"11".to_vec()),
+                    Some(b"tx_commit_a".to_vec()),
+                    Some(b"7".to_vec()),
+                ],
+                vec![
+                    Some(b"12".to_vec()),
+                    Some(b"tx_commit_b".to_vec()),
+                    Some(b"7".to_vec()),
+                ],
+                vec![
+                    Some(b"90".to_vec()),
+                    Some(b"base".to_vec()),
+                    Some(b"7".to_vec()),
+                ],
+            ],
+            "{proto_label}/4a_MySQL_sees_after_commit"
+        );
+        reset_to_s0(&mut conn_a);
+
+        // 4b. BEGIN -> COPY succeeds (T) -> visible to A only -> ROLLBACK restores S0.
+        query_ok(&mut conn_a, "BEGIN", b'T');
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (v, id) FROM STDIN WITH (FORMAT text)",
+            2,
+        );
+        send(&mut conn_a, b'd', b"tx_rollback_a\t21\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"T".to_vec())]
+        );
+        assert_eq!(
+            path_rows(&query_ok(
+                &mut conn_a,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'T',
+            )),
+            vec![
+                vec![
+                    Some("21".into()),
+                    Some("tx_rollback_a".into()),
+                    Some("7".into()),
+                ],
+                vec![Some("90".into()), Some("base".into()), Some("7".into())],
+            ],
+            "{proto_label}/4b_A_sees_before_rollback"
+        );
+        assert_eq!(
+            path_rows(&query_ok(
+                &mut conn_b,
+                "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                b'I',
+            )),
+            vec![vec![Some("90".into()), Some("base".into()), Some("7".into())]],
+            "{proto_label}/4b_B_isolated_before_rollback"
+        );
+        query_ok(&mut conn_a, "ROLLBACK", b'I');
+        assert_s0_everywhere(
+            &mut conn_a,
+            &mut conn_b,
+            &mut conn_mysql,
+            &format!("{proto_label}/4b_after_rollback"),
+        );
+
+        // =====================================================================
+        // 5. Explicit transaction failures: T -> E, blocked 25P02, ROLLBACK (and
+        //    failed-COMMIT -> ROLLBACK) restores S0, then new COPY succeeds.
+        // =====================================================================
+        enum TxCopyFailureMode {
+            NotNull,
+            DuplicateS0,
+            DuplicateInTx,
+            CheckViolation,
+            CopyFail,
+        }
+        for (case_name, mode, use_commit_to_rollback) in [
+            ("tx_fail_not_null", TxCopyFailureMode::NotNull, false),
+            ("tx_fail_dup_90", TxCopyFailureMode::DuplicateS0, false),
+            ("tx_fail_dup_in_tx", TxCopyFailureMode::DuplicateInTx, false),
+            ("tx_fail_check", TxCopyFailureMode::CheckViolation, false),
+            ("tx_fail_copy_fail", TxCopyFailureMode::CopyFail, false),
+            (
+                "tx_fail_dup_90_end_with_commit",
+                TxCopyFailureMode::DuplicateS0,
+                true,
+            ),
+        ] {
+            query_ok(&mut conn_a, "BEGIN", b'T');
+            // Prior valid write inside the same BEGIN must also be rolled back on E -> ROLLBACK.
+            query_ok(
+                &mut conn_a,
+                "INSERT INTO public.wire_copy_in_probe VALUES (31, 'prior_in_tx', 7)",
+                b'T',
+            );
+            start_copy_in(
+                &mut conn_a,
+                "COPY public.wire_copy_in_probe (id, v, n) FROM STDIN WITH (FORMAT text)",
+                3,
+            );
+            let expected_state = match mode {
+                TxCopyFailureMode::NotNull => {
+                    send(&mut conn_a, b'd', b"32\tgood_in_copy\t10\n");
+                    send(&mut conn_a, b'd', b"33\tbad_null\t\\N\n");
+                    send(&mut conn_a, b'd', b"34\tpipelined_tail\t10\n");
+                    send(&mut conn_a, b'c', b"");
+                    "23502"
+                }
+                TxCopyFailureMode::DuplicateS0 => {
+                    send(&mut conn_a, b'd', b"32\tgood_in_copy\t10\n90\tdup_s0\t10\n");
+                    send(&mut conn_a, b'c', b"");
+                    "23505"
+                }
+                TxCopyFailureMode::DuplicateInTx => {
+                    send(
+                        &mut conn_a,
+                        b'd',
+                        b"32\tgood_in_copy\t10\n31\tdup_prior_tx\t10\n",
+                    );
+                    send(&mut conn_a, b'c', b"");
+                    "23505"
+                }
+                TxCopyFailureMode::CheckViolation => {
+                    send(
+                        &mut conn_a,
+                        b'd',
+                        b"32\tgood_in_copy\t10\n33\tbad_check\t0\n",
+                    );
+                    send(&mut conn_a, b'c', b"");
+                    "23514"
+                }
+                TxCopyFailureMode::CopyFail => {
+                    send(&mut conn_a, b'd', b"32\tgood_in_copy\t10\n");
+                    send(&mut conn_a, b'f', b"client abort inside tx\0");
+                    "57014"
+                }
+            };
+            let fail_msgs = read_until_ready(&mut conn_a);
+            assert_eq!(
+                fail_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/5/{case_name}: expected [E, Z], got {fail_msgs:?}"
+            );
+            assert_eq!(
+                error_state(&fail_msgs[0].1),
+                Some(expected_state),
+                "{proto_label}/5/{case_name}: SQLSTATE mismatch ({fail_msgs:?})"
+            );
+            assert_eq!(
+                fail_msgs[1].1, b"E",
+                "{proto_label}/5/{case_name}: failed COPY in BEGIN must transition T -> E"
+            );
+
+            // In E state, ordinary SELECT and subsequent COPY must reject with 25P02 before G.
+            let blocked_select = query(&mut conn_a, "SELECT 1");
+            assert_eq!(
+                blocked_select.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z']
+            );
+            assert_eq!(error_state(&blocked_select[0].1), Some("25P02"));
+            assert_eq!(blocked_select[1].1, b"E");
+
+            let blocked_copy = query(
+                &mut conn_a,
+                "COPY public.wire_copy_in_probe (v, id) FROM STDIN WITH (FORMAT text)",
+            );
+            assert_eq!(
+                blocked_copy.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/5/{case_name}: COPY in E state must fail before G"
+            );
+            assert_eq!(error_state(&blocked_copy[0].1), Some("25P02"));
+            assert_eq!(blocked_copy[1].1, b"E");
+
+            // B sees only S0 while A is in E.
+            assert_eq!(
+                path_rows(&query_ok(
+                    &mut conn_b,
+                    "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                    b'I',
+                )),
+                vec![vec![Some("90".into()), Some("base".into()), Some("7".into())]],
+                "{proto_label}/5/{case_name}: B must observe S0 while A is in E"
+            );
+
+            let end_msgs = query_ok(
+                &mut conn_a,
+                if use_commit_to_rollback {
+                    "COMMIT"
+                } else {
+                    "ROLLBACK"
+                },
+                b'I',
+            );
+            assert_eq!(
+                end_msgs[0],
+                (b'C', b"ROLLBACK\0".to_vec()),
+                "{proto_label}/5/{case_name}: ending aborted tx must report ROLLBACK"
+            );
+            assert_s0_everywhere(
+                &mut conn_a,
+                &mut conn_b,
+                &mut conn_mysql,
+                &format!("{proto_label}/5/{case_name}_after_rollback"),
+            );
+
+            // Immediately after ROLLBACK, a fresh COPY succeeds and commits cleanly.
+            start_copy_in(
+                &mut conn_a,
+                "COPY public.wire_copy_in_probe (v, id) FROM STDIN WITH (FORMAT text)",
+                2,
+            );
+            send(&mut conn_a, b'd', b"recovered_after_rollback\t40\n");
+            send(&mut conn_a, b'c', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())],
+                "{proto_label}/5/{case_name}_recovered_copy"
+            );
+            assert_eq!(
+                path_rows(&query_ok(
+                    &mut conn_b,
+                    "SELECT id, v, n FROM public.wire_copy_in_probe ORDER BY id",
+                    b'I',
+                )),
+                vec![
+                    vec![
+                        Some("40".into()),
+                        Some("recovered_after_rollback".into()),
+                        Some("7".into()),
+                    ],
+                    vec![Some("90".into()), Some("base".into()), Some("7".into())],
+                ],
+                "{proto_label}/5/{case_name}_recovered_visible_on_B"
+            );
+            reset_to_s0(&mut conn_a);
+        }
+
+        // =====================================================================
+        // 6. SAVEPOINT gate inside BEGIN after COPY stays 0A000 -> E -> ROLLBACK.
+        // =====================================================================
+        query_ok(&mut conn_a, "BEGIN", b'T');
+        start_copy_in(
+            &mut conn_a,
+            "COPY public.wire_copy_in_probe (v, id) FROM STDIN WITH (FORMAT text)",
+            2,
+        );
+        send(&mut conn_a, b'd', b"before_savepoint_gate\t41\n");
+        send(&mut conn_a, b'c', b"");
+        assert_eq!(
+            read_until_ready(&mut conn_a),
+            vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"T".to_vec())]
+        );
+        let sp_gate = query(&mut conn_a, "SAVEPOINT sp1");
+        assert_eq!(
+            sp_gate.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z']
+        );
+        assert_eq!(error_state(&sp_gate[0].1), Some("0A000"));
+        assert_eq!(sp_gate[1].1, b"E");
+        query_ok(&mut conn_a, "ROLLBACK", b'I');
+        assert_s0_everywhere(
+            &mut conn_a,
+            &mut conn_b,
+            &mut conn_mysql,
+            &format!("{proto_label}/6_savepoint_gate_rollback"),
+        );
+
+        // =====================================================================
+        // 7. Disconnect without COMMIT (post-COPY in BEGIN) and mid-stream EOF
+        //    before CopyDone leave zero partial or uncommitted rows.
+        // =====================================================================
+        {
+            let mut tx_drop = connect_pg(version);
+            query_ok(&mut tx_drop, "BEGIN", b'T');
+            start_copy_in(
+                &mut tx_drop,
+                "COPY public.wire_copy_in_probe (v, id) FROM STDIN WITH (FORMAT text)",
+                2,
+            );
+            send(&mut tx_drop, b'd', b"uncommitted_disconnect\t51\n");
+            send(&mut tx_drop, b'c', b"");
+            assert_eq!(
+                read_until_ready(&mut tx_drop),
+                vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"T".to_vec())]
+            );
+            close_pg(tx_drop);
+        }
+        {
+            let mut mid_drop = connect_pg(version);
+            start_copy_in(
+                &mut mid_drop,
+                "COPY public.wire_copy_in_probe (v, id) FROM STDIN WITH (FORMAT text)",
+                2,
+            );
+            send(&mut mid_drop, b'd', b"midstream_eof_row\t52\n");
+            // Drop socket without sending CopyDone.
+            drop(mid_drop);
+        }
+        let mut conn_a2 = connect_pg(version);
+        assert_s0_everywhere(
+            &mut conn_a2,
+            &mut conn_b,
+            &mut conn_mysql,
+            &format!("{proto_label}/7_after_disconnects"),
+        );
+        close_pg(conn_a2);
+
+        close_pg(conn_a);
+        close_pg(conn_b);
+    }
+
+    // =========================================================================
+    // 8. Cleanup fixture outside transaction & verify resource counts reset.
+    // =========================================================================
+    let mut cleanup = connect_pg(196610);
+    query_ok(&mut cleanup, "DROP TABLE public.wire_copy_in_probe", b'I');
+    close_pg(cleanup);
+    drop(conn_mysql);
+    server.0.close();
+    assert_eq!(pg_service.resource_counts(), (0, 0, 0));
+    assert!(TcpStream::connect(pg_addr).is_err());
+    assert!(TcpStream::connect(mysql_addr).is_err());
+}
+
+#[test]
+fn pg_copy_20() {
+    use crate::pg_client_integration_test::{mysql_handshake, mysql_query};
+    use crate::pg_copy::{encode_copy_out_response, install_copy_out_scan_barrier};
+    use std::collections::BTreeMap;
+    use std::thread;
+
+    struct CopyOut20Driver;
+    impl crate::server::ServerDriver for CopyOut20Driver {
+        fn name(&self) -> &str {
+            "tidb"
+        }
+    }
+    struct CopyOut20Domain;
+    impl crate::server::Domain for CopyOut20Domain {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            1
+        }
+    }
+
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            postgres_port: Some(0),
+            status: crate::server::StatusConfig {
+                report_status: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(CopyOut20Driver),
+    );
+    server
+        .set_connection_runtime(driver, Arc::new(CanonicalConnectionDomain::new(domain)))
+        .unwrap();
+    server.run(Arc::new(CopyOut20Domain)).unwrap();
+
+    struct DualServerGuard(Arc<crate::server::Server>);
+    impl Drop for DualServerGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let server = DualServerGuard(server);
+    let pg_addr = server.0.postgres_listener_addr().unwrap();
+    let mysql_addr = server.0.listener_addr().unwrap();
+    let pg_service = server.0.postgres_service_for_test();
+
+    fn connect_pg(addr: std::net::SocketAddr, version: u32) -> TcpStream {
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut startup = version.to_be_bytes().to_vec();
+        startup.extend_from_slice(
+            b"user\0root\0database\0test\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0",
+        );
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        assert_eq!(read(&mut sock).0, b'R');
+        loop {
+            let (tag, body) = read(&mut sock);
+            if tag == b'Z' {
+                assert_eq!(body, b"I");
+                return sock;
+            }
+        }
+    }
+
+    fn close_pg(mut sock: TcpStream) {
+        send(&mut sock, b'X', b"");
+        let mut eof = [0u8; 1];
+        assert_eq!(sock.read(&mut eof).unwrap(), 0);
+    }
+
+    #[track_caller]
+    fn query_ok(sock: &mut TcpStream, sql: &str, expected_status: u8) -> Vec<(u8, Vec<u8>)> {
+        let msgs = query(sock, sql);
+        assert!(
+            !msgs.iter().any(|m| m.0 == b'E'),
+            "unexpected error for `{sql}`: {msgs:?}"
+        );
+        assert_eq!(
+            msgs.last(),
+            Some(&(b'Z', vec![expected_status])),
+            "unexpected ReadyForQuery status for `{sql}`: {msgs:?}"
+        );
+        msgs
+    }
+
+    fn read_until_ready(sock: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        let mut msgs = Vec::new();
+        loop {
+            let msg = read(sock);
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                return msgs;
+            }
+        }
+    }
+
+    fn bind_empty(sock: &mut TcpStream, portal: &str, stmt: &str) {
+        let mut body = [portal.as_bytes(), b"\0", stmt.as_bytes(), b"\0"].concat();
+        body.extend_from_slice(&0i16.to_be_bytes());
+        body.extend_from_slice(&0i16.to_be_bytes());
+        body.extend_from_slice(&0i16.to_be_bytes());
+        send(sock, b'B', &body);
+    }
+
+    fn describe_portal(sock: &mut TcpStream, portal: &str) {
+        let mut body = vec![b'P'];
+        body.extend_from_slice(portal.as_bytes());
+        body.push(0);
+        send(sock, b'D', &body);
+    }
+
+    fn close_obj(sock: &mut TcpStream, kind: u8, name: &str) {
+        let mut body = vec![kind];
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        send(sock, b'C', &body);
+    }
+
+    fn seed_copy_in_text(sock: &mut TcpStream, sql: &str, payload: &[u8], expected_rows: u64) {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let (tag, _body) = read(sock);
+        assert_eq!(tag, b'G', "expected CopyInResponse G for `{sql}`");
+        send(sock, b'd', payload);
+        send(sock, b'c', b"");
+        let done = read_until_ready(sock);
+        assert_eq!(
+            done,
+            vec![
+                (b'C', format!("COPY {expected_rows}\0").into_bytes()),
+                (b'Z', b"I".to_vec()),
+            ],
+            "seed COPY IN failed for `{sql}`"
+        );
+    }
+
+    fn decode_text_copy_row(frame: &[u8]) -> (i32, Option<String>) {
+        let line = frame
+            .strip_suffix(b"\n")
+            .expect("text COPY OUT d frame must end with LF");
+        let tab = line
+            .iter()
+            .position(|&b| b == b'\t')
+            .expect("text COPY OUT row must contain TAB separator");
+        let id: i32 = std::str::from_utf8(&line[..tab])
+            .unwrap()
+            .parse()
+            .unwrap();
+        let val_bytes = &line[tab + 1..];
+        if val_bytes == b"\\N" {
+            return (id, None);
+        }
+        let mut out = Vec::with_capacity(val_bytes.len());
+        let mut i = 0usize;
+        while i < val_bytes.len() {
+            if val_bytes[i] == b'\\' {
+                i += 1;
+                assert!(i < val_bytes.len(), "dangling escape in text COPY row");
+                match val_bytes[i] {
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'v' => out.push(0x0b),
+                    b'\\' => out.push(b'\\'),
+                    other => out.push(other),
+                }
+            } else {
+                out.push(val_bytes[i]);
+            }
+            i += 1;
+        }
+        (id, Some(String::from_utf8(out).unwrap()))
+    }
+
+    fn decode_binary_copy_rows(frames: &[Vec<u8>]) -> BTreeMap<i32, Option<String>> {
+        assert!(
+            frames.len() >= 2,
+            "binary COPY OUT must emit header and trailer d frames"
+        );
+        let mut expected_header = b"PGCOPY\n\xff\r\n\0".to_vec();
+        expected_header.extend_from_slice(&0u32.to_be_bytes());
+        expected_header.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(frames[0], expected_header, "binary COPY OUT header mismatch");
+        assert_eq!(
+            frames.last().unwrap().as_slice(),
+            &(-1i16).to_be_bytes(),
+            "binary COPY OUT trailer mismatch"
+        );
+        let mut map = BTreeMap::new();
+        for frame in &frames[1..frames.len() - 1] {
+            let cols = i16::from_be_bytes(frame[0..2].try_into().unwrap());
+            assert_eq!(cols, 2, "binary COPY OUT row must have 2 fields");
+            let id_len = i32::from_be_bytes(frame[2..6].try_into().unwrap());
+            assert_eq!(id_len, 4, "int4 binary field length must be 4");
+            let id = i32::from_be_bytes(frame[6..10].try_into().unwrap());
+            let v_len = i32::from_be_bytes(frame[10..14].try_into().unwrap());
+            let val = if v_len == -1 {
+                assert_eq!(frame.len(), 14);
+                None
+            } else {
+                let len = v_len as usize;
+                assert_eq!(frame.len(), 14 + len);
+                Some(String::from_utf8(frame[14..14 + len].to_vec()).unwrap())
+            };
+            assert!(map.insert(id, val).is_none(), "duplicate binary row id {id}");
+        }
+        map
+    }
+
+    #[track_caller]
+    fn consume_copy_out_stream(
+        sock: &mut TcpStream,
+        binary: bool,
+        ctx: &str,
+    ) -> (Vec<Vec<u8>>, u64) {
+        let (h_tag, h_body) = read(sock);
+        assert_eq!(
+            h_tag,
+            b'H',
+            "{ctx}: expected CopyOutResponse H, got `{}` ({:?})",
+            h_tag as char,
+            String::from_utf8_lossy(&h_body)
+        );
+        assert_eq!(
+            h_body,
+            encode_copy_out_response(2, binary).unwrap(),
+            "{ctx}: CopyOutResponse H payload mismatch"
+        );
+        let mut frames = Vec::new();
+        loop {
+            let (tag, body) = read(sock);
+            match tag {
+                b'd' => frames.push(body),
+                b'c' => {
+                    assert!(body.is_empty(), "{ctx}: CopyDone c must be empty");
+                    break;
+                }
+                other => panic!(
+                    "{ctx}: unexpected tag `{}` ({other:#x}) during COPY OUT: {:?}",
+                    other as char,
+                    String::from_utf8_lossy(&body)
+                ),
+            }
+        }
+        let (c_tag, c_body) = read(sock);
+        assert_eq!(c_tag, b'C', "{ctx}: expected CommandComplete C");
+        let tag_str = std::str::from_utf8(&c_body)
+            .unwrap()
+            .trim_end_matches('\0');
+        let copied: u64 = tag_str
+            .strip_prefix("COPY ")
+            .unwrap_or_else(|| panic!("{ctx}: unexpected CommandComplete `{tag_str}`"))
+            .parse()
+            .unwrap();
+        (frames, copied)
+    }
+
+    #[track_caller]
+    fn run_copy_out_text_simple(
+        sock: &mut TcpStream,
+        sql: &str,
+        expected_status: u8,
+        ctx: &str,
+    ) -> (BTreeMap<i32, Option<String>>, u64) {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let (frames, copied) = consume_copy_out_stream(sock, false, ctx);
+        let (z_tag, z_body) = read(sock);
+        assert_eq!(z_tag, b'Z', "{ctx}: expected ReadyForQuery Z");
+        assert_eq!(
+            z_body,
+            vec![expected_status],
+            "{ctx}: ReadyForQuery status mismatch"
+        );
+        assert_eq!(copied as usize, frames.len(), "{ctx}: COPY count mismatch");
+        let mut map = BTreeMap::new();
+        for frame in &frames {
+            let (id, val) = decode_text_copy_row(frame);
+            assert!(map.insert(id, val).is_none(), "{ctx}: duplicate id {id}");
+        }
+        (map, copied)
+    }
+
+    #[track_caller]
+    fn run_copy_out_binary_simple(
+        sock: &mut TcpStream,
+        sql: &str,
+        expected_status: u8,
+        ctx: &str,
+    ) -> (BTreeMap<i32, Option<String>>, u64) {
+        send(sock, b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let (frames, copied) = consume_copy_out_stream(sock, true, ctx);
+        let (z_tag, z_body) = read(sock);
+        assert_eq!(z_tag, b'Z', "{ctx}: expected ReadyForQuery Z");
+        assert_eq!(
+            z_body,
+            vec![expected_status],
+            "{ctx}: ReadyForQuery status mismatch"
+        );
+        let map = decode_binary_copy_rows(&frames);
+        assert_eq!(copied as usize, map.len(), "{ctx}: binary COPY count mismatch");
+        (map, copied)
+    }
+
+    #[track_caller]
+    fn run_copy_out_text_extended(
+        sock: &mut TcpStream,
+        sql: &str,
+        expected_status: u8,
+        ctx: &str,
+    ) -> (BTreeMap<i32, Option<String>>, u64) {
+        parse(sock, "", sql, &[]);
+        bind_empty(sock, "", "");
+        describe_portal(sock, "");
+        execute(sock, "");
+        send(sock, b'S', &[]);
+        assert_eq!(read(sock), (b'1', vec![]), "{ctx}: expected ParseComplete");
+        assert_eq!(read(sock), (b'2', vec![]), "{ctx}: expected BindComplete");
+        assert_eq!(read(sock), (b'n', vec![]), "{ctx}: expected NoData");
+        let (frames, copied) = consume_copy_out_stream(sock, false, ctx);
+        let (z_tag, z_body) = read(sock);
+        assert_eq!(z_tag, b'Z', "{ctx}: expected ReadyForQuery Z");
+        assert_eq!(
+            z_body,
+            vec![expected_status],
+            "{ctx}: ReadyForQuery status mismatch"
+        );
+        assert_eq!(copied as usize, frames.len(), "{ctx}: COPY count mismatch");
+        let mut map = BTreeMap::new();
+        for frame in &frames {
+            let (id, val) = decode_text_copy_row(frame);
+            assert!(map.insert(id, val).is_none(), "{ctx}: duplicate id {id}");
+        }
+        (map, copied)
+    }
+
+    #[track_caller]
+    fn select_probe_map(
+        sock: &mut TcpStream,
+        table: &str,
+        expected_status: u8,
+    ) -> BTreeMap<i32, Option<String>> {
+        let msgs = query_ok(
+            sock,
+            &format!("SELECT id, v FROM public.{table} ORDER BY id"),
+            expected_status,
+        );
+        let mut map = BTreeMap::new();
+        for row in path_rows(&msgs) {
+            let id: i32 = row[0].as_ref().unwrap().parse().unwrap();
+            map.insert(id, row[1].clone());
+        }
+        map
+    }
+
+    fn expected_s0() -> BTreeMap<i32, Option<String>> {
+        BTreeMap::from([
+            (1, None),
+            (2, Some(String::new())),
+            (3, Some("é".to_owned())),
+            (4, Some("a\tb,\"c\\d\re\nf".to_owned())),
+            (5, Some("\\N".to_owned())),
+        ])
+    }
+
+    fn expected_snap_base() -> BTreeMap<i32, Option<String>> {
+        (1..=130)
+            .map(|id| (id, Some(format!("row_{id:03}"))))
+            .collect()
+    }
+
+    fn reset_probe_to_s0(sock: &mut TcpStream) {
+        query_ok(sock, "DELETE FROM public.wire_copy_out_probe", b'I');
+        seed_copy_in_text(
+            sock,
+            "COPY public.wire_copy_out_probe (id, v) FROM STDIN WITH (FORMAT text)",
+            b"1\t\\N\n2\t\n3\t\xc3\xa9\n4\ta\\tb,\"c\\\\d\\re\\nf\n5\t\\\\N\n",
+            5,
+        );
+    }
+
+    fn reset_snap_to_base(sock: &mut TcpStream) {
+        query_ok(sock, "DELETE FROM public.wire_copy_out_snap", b'I');
+        let mut payload = Vec::new();
+        for id in 1..=130 {
+            payload.extend_from_slice(format!("{id}\trow_{id:03}\n").as_bytes());
+        }
+        seed_copy_in_text(
+            sock,
+            "COPY public.wire_copy_out_snap (id, v) FROM STDIN WITH (FORMAT text)",
+            &payload,
+            130,
+        );
+    }
+
+    let mut conn_mysql = TcpStream::connect(mysql_addr).unwrap();
+    conn_mysql
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    mysql_handshake(&mut conn_mysql);
+
+    // Create fixtures outside transaction and seed real baseline rows.
+    {
+        let mut setup = connect_pg(pg_addr, 196610);
+        query_ok(
+            &mut setup,
+            "CREATE TABLE public.wire_copy_out_probe (id integer PRIMARY KEY, v text)",
+            b'I',
+        );
+        query_ok(
+            &mut setup,
+            "CREATE TABLE public.wire_copy_out_snap (id integer PRIMARY KEY, v text)",
+            b'I',
+        );
+        reset_probe_to_s0(&mut setup);
+        reset_snap_to_base(&mut setup);
+        close_pg(setup);
+    }
+
+    for (proto_label, version) in [("proto_3_0", 196608u32), ("proto_3_2", 196610u32)] {
+        let mut conn_a = connect_pg(pg_addr, version);
+        let mut conn_b = connect_pg(pg_addr, version);
+
+        // Baseline S0 verified on PG A, PG B, and MySQL.
+        let s0 = expected_s0();
+        assert_eq!(
+            select_probe_map(&mut conn_a, "wire_copy_out_probe", b'I'),
+            s0,
+            "{proto_label}/init_A_s0"
+        );
+        assert_eq!(
+            select_probe_map(&mut conn_b, "wire_copy_out_probe", b'I'),
+            s0,
+            "{proto_label}/init_B_s0"
+        );
+        assert_eq!(
+            mysql_query(
+                &mut conn_mysql,
+                "SELECT id, v FROM test.wire_copy_out_probe ORDER BY id",
+            )
+            .len(),
+            5,
+            "{proto_label}/init_MySQL_s0_count"
+        );
+
+        // =====================================================================
+        // 1. Explicit BEGIN: A UPDATE/INSERT/DELETE -> A's COPY OUT (table &
+        //    SELECT, Simple & Extended, text/CSV/binary) exports own new values
+        //    with Z=T; B's fresh SELECT & COPY OUT still observe S0;
+        //    ROLLBACK restores S0, COMMIT publishes to B, A2, and MySQL.
+        // =====================================================================
+        for (end_cmd, commit) in [("ROLLBACK", false), ("COMMIT", true)] {
+            reset_probe_to_s0(&mut conn_a);
+            query_ok(&mut conn_a, "BEGIN", b'T');
+            query_ok(
+                &mut conn_a,
+                "UPDATE public.wire_copy_out_probe SET v = 'a_uncommitted_v2' WHERE id = 2",
+                b'T',
+            );
+            query_ok(
+                &mut conn_a,
+                "INSERT INTO public.wire_copy_out_probe VALUES (6, 'a_new_row')",
+                b'T',
+            );
+            query_ok(
+                &mut conn_a,
+                "DELETE FROM public.wire_copy_out_probe WHERE id = 5",
+                b'T',
+            );
+
+            let mut expected_a = s0.clone();
+            expected_a.insert(2, Some("a_uncommitted_v2".to_owned()));
+            expected_a.insert(6, Some("a_new_row".to_owned()));
+            expected_a.remove(&5);
+
+            // A exports own uncommitted writes across Table (text, binary, Extended)
+            // and Query (text, Extended); Z remains T throughout!
+            let (rows_tbl_q, cnt) = run_copy_out_text_simple(
+                &mut conn_a,
+                "COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT text)",
+                b'T',
+                &format!("{proto_label}/1_{end_cmd}/A_table_simple_text"),
+            );
+            assert_eq!(cnt, 5);
+            assert_eq!(rows_tbl_q, expected_a);
+
+            let (rows_tbl_bin, cnt) = run_copy_out_binary_simple(
+                &mut conn_a,
+                "COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT binary)",
+                b'T',
+                &format!("{proto_label}/1_{end_cmd}/A_table_simple_binary"),
+            );
+            assert_eq!(cnt, 5);
+            assert_eq!(rows_tbl_bin, expected_a);
+
+            let (rows_tbl_ext, cnt) = run_copy_out_text_extended(
+                &mut conn_a,
+                "COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT text)",
+                b'T',
+                &format!("{proto_label}/1_{end_cmd}/A_table_extended_text"),
+            );
+            assert_eq!(cnt, 5);
+            assert_eq!(rows_tbl_ext, expected_a);
+
+            let (rows_qry_q, cnt) = run_copy_out_text_simple(
+                &mut conn_a,
+                "COPY (SELECT id, v FROM public.wire_copy_out_probe ORDER BY id) TO STDOUT WITH (FORMAT text)",
+                b'T',
+                &format!("{proto_label}/1_{end_cmd}/A_query_simple_text"),
+            );
+            assert_eq!(cnt, 5);
+            assert_eq!(rows_qry_q, expected_a);
+
+            let (rows_qry_ext, cnt) = run_copy_out_text_extended(
+                &mut conn_a,
+                "COPY (SELECT id, v FROM public.wire_copy_out_probe ORDER BY id) TO STDOUT WITH (FORMAT text)",
+                b'T',
+                &format!("{proto_label}/1_{end_cmd}/A_query_extended_text"),
+            );
+            assert_eq!(cnt, 5);
+            assert_eq!(rows_qry_ext, expected_a);
+
+            // B (fresh snapshot) must STILL observe S0 via both SELECT and COPY OUT!
+            assert_eq!(
+                select_probe_map(&mut conn_b, "wire_copy_out_probe", b'I'),
+                s0,
+                "{proto_label}/1_{end_cmd}/B_select_still_s0_before_end"
+            );
+            let (rows_b_before, cnt_b) = run_copy_out_text_simple(
+                &mut conn_b,
+                "COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT text)",
+                b'I',
+                &format!("{proto_label}/1_{end_cmd}/B_copy_still_s0_before_end"),
+            );
+            assert_eq!(cnt_b, 5);
+            assert_eq!(rows_b_before, s0);
+
+            // End A's transaction with ROLLBACK or COMMIT (Z -> I).
+            query_ok(&mut conn_a, end_cmd, b'I');
+
+            let expected_after = if commit { &expected_a } else { &s0 };
+            let (rows_a_after, _) = run_copy_out_text_simple(
+                &mut conn_a,
+                "COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT text)",
+                b'I',
+                &format!("{proto_label}/1_{end_cmd}/A_after_end"),
+            );
+            assert_eq!(&rows_a_after, expected_after);
+
+            let (rows_b_after, _) = run_copy_out_text_simple(
+                &mut conn_b,
+                "COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT text)",
+                b'I',
+                &format!("{proto_label}/1_{end_cmd}/B_after_end"),
+            );
+            assert_eq!(&rows_b_after, expected_after);
+
+            let mut conn_a2 = connect_pg(pg_addr, version);
+            let (rows_a2_after, _) = run_copy_out_text_simple(
+                &mut conn_a2,
+                "COPY (SELECT id, v FROM public.wire_copy_out_probe ORDER BY id) TO STDOUT WITH (FORMAT text)",
+                b'I',
+                &format!("{proto_label}/1_{end_cmd}/A2_after_end"),
+            );
+            assert_eq!(&rows_a2_after, expected_after);
+            close_pg(conn_a2);
+
+            let mysql_rows = mysql_query(
+                &mut conn_mysql,
+                "SELECT id, v FROM test.wire_copy_out_probe ORDER BY id",
+            );
+            let expected_v2 = if commit {
+                Some(b"a_uncommitted_v2".to_vec())
+            } else {
+                Some(Vec::new())
+            };
+            assert_eq!(
+                mysql_rows[1][1], expected_v2,
+                "{proto_label}/1_{end_cmd}/MySQL_after_end"
+            );
+        }
+        reset_probe_to_s0(&mut conn_a);
+
+        // =====================================================================
+        // 2. Controlled multi-batch scan barrier (130 rows = 3 KV batches of
+        //    64 + 64 + 2; ZERO sleep): B commits mid-scan; in-progress COPY OUT
+        //    stays on its pinned statement snapshot; next statement refreshes
+        //    according to autocommit vs READ COMMITTED vs REPEATABLE READ /
+        //    SERIALIZABLE!
+        // =====================================================================
+
+        // 2a. Autocommit Table COPY OUT + Query COPY OUT with scan barrier.
+        for (is_query, copy_sql, expected_pause_rows, target_table) in [
+            (
+                false,
+                "COPY public.wire_copy_out_snap TO STDOUT WITH (FORMAT text)",
+                64u64,
+                Some("wire_copy_out_snap"),
+            ),
+            (
+                true,
+                "COPY (SELECT id, v FROM public.wire_copy_out_snap ORDER BY id) TO STDOUT WITH (FORMAT text)",
+                130u64,
+                None,
+            ),
+        ] {
+            reset_snap_to_base(&mut conn_a);
+            let base_snap = expected_snap_base();
+            let (_barrier_guard, entered_rx, release_tx) =
+                install_copy_out_scan_barrier(target_table, 1);
+
+            let (in_progress_rows, in_progress_cnt) = thread::scope(|s| {
+                let handle = s.spawn(|| {
+                    run_copy_out_text_simple(
+                        &mut conn_a,
+                        copy_sql,
+                        b'I',
+                        &format!("{proto_label}/2a_autocommit_barrier/query={is_query}"),
+                    )
+                });
+                let release_on_drop = release_tx;
+                let paused_rows = entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("autocommit COPY OUT scan barrier must trigger after batch 1");
+                assert_eq!(
+                    paused_rows, expected_pause_rows,
+                    "{proto_label}/2a_autocommit_barrier/query={is_query}: unexpected pause count"
+                );
+                // While A's real scan is paused before batch 2, B commits changes
+                // affecting rows in batches 2 & 3 (id=100, 110, 131).
+                query_ok(
+                    &mut conn_b,
+                    "UPDATE public.wire_copy_out_snap SET v = 'b_mid_auto_upd' WHERE id = 100",
+                    b'I',
+                );
+                query_ok(
+                    &mut conn_b,
+                    "DELETE FROM public.wire_copy_out_snap WHERE id = 110",
+                    b'I',
+                );
+                query_ok(
+                    &mut conn_b,
+                    "INSERT INTO public.wire_copy_out_snap VALUES (131, 'b_mid_auto_ins')",
+                    b'I',
+                );
+                // Confirm B's commit is already visible to B before resuming A.
+                let b_seen = select_probe_map(&mut conn_b, "wire_copy_out_snap", b'I');
+                assert_eq!(b_seen.get(&100), Some(&Some("b_mid_auto_upd".to_owned())));
+                assert!(!b_seen.contains_key(&110));
+                assert_eq!(b_seen.get(&131), Some(&Some("b_mid_auto_ins".to_owned())));
+
+                let _ = release_on_drop.send(());
+                drop(release_on_drop);
+                handle.join().unwrap()
+            });
+
+            // In-progress COPY OUT MUST NOT leak B's mid-scan commit into batches 2/3!
+            assert_eq!(
+                in_progress_cnt, 130,
+                "{proto_label}/2a_autocommit_barrier/query={is_query}: count must stay 130"
+            );
+            assert_eq!(
+                in_progress_rows, base_snap,
+                "{proto_label}/2a_autocommit_barrier/query={is_query}: mid-scan commit leaked!"
+            );
+
+            // Next autocommit statement refreshes to new statement snapshot -> sees B's commit!
+            let mut expected_after_b = base_snap.clone();
+            expected_after_b.insert(100, Some("b_mid_auto_upd".to_owned()));
+            expected_after_b.remove(&110);
+            expected_after_b.insert(131, Some("b_mid_auto_ins".to_owned()));
+
+            let (next_rows, next_cnt) = run_copy_out_text_simple(
+                &mut conn_a,
+                copy_sql,
+                b'I',
+                &format!("{proto_label}/2a_autocommit_next/query={is_query}"),
+            );
+            assert_eq!(next_cnt, 130);
+            assert_eq!(
+                next_rows, expected_after_b,
+                "{proto_label}/2a_autocommit_next/query={is_query}: next statement must see B"
+            );
+        }
+
+        // 2b. READ COMMITTED (`BEGIN ISOLATION LEVEL READ COMMITTED`):
+        //     - A owns uncommitted UPDATE (id=5) and DELETE (id=6) inside BEGIN;
+        //     - B commits pre-statement UPDATE (id=10) & INSERT (id=132) BEFORE A's COPY OUT;
+        //     - A pauses at scan barrier after batch 1 (64 rows);
+        //     - B commits mid-scan UPDATE (id=100), DELETE (id=110), INSERT (id=133);
+        //     - In-progress COPY OUT sees A's own writes + B's pre-statement commit,
+        //       and MUST NOT leak B's mid-scan commit;
+        //     - Next statement inside SAME READ COMMITTED BEGIN refreshes statement
+        //       snapshot and DOES see B's mid-scan commit while STILL seeing A's own writes!
+        {
+            reset_snap_to_base(&mut conn_a);
+            let base_snap = expected_snap_base();
+
+            query_ok(&mut conn_a, "BEGIN ISOLATION LEVEL READ COMMITTED", b'T');
+            query_ok(
+                &mut conn_a,
+                "UPDATE public.wire_copy_out_snap SET v = 'a_rc_own_upd' WHERE id = 5",
+                b'T',
+            );
+            query_ok(
+                &mut conn_a,
+                "DELETE FROM public.wire_copy_out_snap WHERE id = 6",
+                b'T',
+            );
+
+            // B commits pre-statement writes BEFORE A begins COPY OUT.
+            query_ok(
+                &mut conn_b,
+                "UPDATE public.wire_copy_out_snap SET v = 'b_rc_pre_upd' WHERE id = 10",
+                b'I',
+            );
+            query_ok(
+                &mut conn_b,
+                "INSERT INTO public.wire_copy_out_snap VALUES (132, 'b_rc_pre_ins')",
+                b'I',
+            );
+
+            let (_barrier_guard, entered_rx, release_tx) =
+                install_copy_out_scan_barrier(Some("wire_copy_out_snap"), 1);
+
+            let (rc_in_progress, rc_cnt) = thread::scope(|s| {
+                let handle = s.spawn(|| {
+                    run_copy_out_text_simple(
+                        &mut conn_a,
+                        "COPY public.wire_copy_out_snap TO STDOUT WITH (FORMAT text)",
+                        b'T',
+                        &format!("{proto_label}/2b_rc_barrier_in_progress"),
+                    )
+                });
+                let release_on_drop = release_tx;
+                let paused_rows = entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("RC COPY OUT scan barrier must trigger after batch 1");
+                assert_eq!(paused_rows, 64, "{proto_label}/2b_rc_barrier: paused at 64");
+
+                // While A is paused mid-scan, B commits changes in batches 2 & 3!
+                query_ok(
+                    &mut conn_b,
+                    "UPDATE public.wire_copy_out_snap SET v = 'b_rc_mid_upd' WHERE id = 100",
+                    b'I',
+                );
+                query_ok(
+                    &mut conn_b,
+                    "DELETE FROM public.wire_copy_out_snap WHERE id = 110",
+                    b'I',
+                );
+                query_ok(
+                    &mut conn_b,
+                    "INSERT INTO public.wire_copy_out_snap VALUES (133, 'b_rc_mid_ins')",
+                    b'I',
+                );
+
+                let _ = release_on_drop.send(());
+                drop(release_on_drop);
+                handle.join().unwrap()
+            });
+
+            // Expected for the in-progress RC COPY OUT:
+            //   base + A's own writes (5 updated, 6 deleted)
+            //        + B's PRE-statement commit (10 updated, 132 inserted)
+            //        - NONE of B's MID-SCAN commit (100 old, 110 present, 133 absent)!
+            let mut expected_rc_first = base_snap.clone();
+            expected_rc_first.insert(5, Some("a_rc_own_upd".to_owned()));
+            expected_rc_first.remove(&6);
+            expected_rc_first.insert(10, Some("b_rc_pre_upd".to_owned()));
+            expected_rc_first.insert(132, Some("b_rc_pre_ins".to_owned()));
+
+            assert_eq!(rc_cnt, expected_rc_first.len() as u64);
+            assert_eq!(
+                rc_in_progress, expected_rc_first,
+                "{proto_label}/2b_rc_barrier: RC statement snapshot mismatch"
+            );
+
+            // Next statement inside SAME READ COMMITTED transaction refreshes snapshot:
+            // now sees B's mid-scan commit AND still sees A's uncommitted writes!
+            let mut expected_rc_next = expected_rc_first.clone();
+            expected_rc_next.insert(100, Some("b_rc_mid_upd".to_owned()));
+            expected_rc_next.remove(&110);
+            expected_rc_next.insert(133, Some("b_rc_mid_ins".to_owned()));
+
+            let (rc_next_tbl, rc_next_cnt) = run_copy_out_text_extended(
+                &mut conn_a,
+                "COPY public.wire_copy_out_snap TO STDOUT WITH (FORMAT text)",
+                b'T',
+                &format!("{proto_label}/2b_rc_next_table_extended"),
+            );
+            assert_eq!(rc_next_cnt, expected_rc_next.len() as u64);
+            assert_eq!(
+                rc_next_tbl, expected_rc_next,
+                "{proto_label}/2b_rc_next_table_extended: must refresh statement snapshot"
+            );
+
+            let (rc_next_qry, rc_next_qry_cnt) = run_copy_out_text_simple(
+                &mut conn_a,
+                "COPY (SELECT id, v FROM public.wire_copy_out_snap ORDER BY id) TO STDOUT WITH (FORMAT text)",
+                b'T',
+                &format!("{proto_label}/2b_rc_next_query_simple"),
+            );
+            assert_eq!(rc_next_qry_cnt, expected_rc_next.len() as u64);
+            assert_eq!(
+                rc_next_qry, expected_rc_next,
+                "{proto_label}/2b_rc_next_query_simple: must refresh statement snapshot"
+            );
+
+            // B still does NOT see A's uncommitted writes (id=5 old, id=6 present).
+            let b_during_rc = select_probe_map(&mut conn_b, "wire_copy_out_snap", b'I');
+            assert_eq!(b_during_rc.get(&5), Some(&Some("row_005".to_owned())));
+            assert_eq!(b_during_rc.get(&6), Some(&Some("row_006".to_owned())));
+
+            query_ok(&mut conn_a, "ROLLBACK", b'I');
+            // After A rolls back, A sees B's committed changes and none of A's rolled-back writes.
+            let a_after_rb = select_probe_map(&mut conn_a, "wire_copy_out_snap", b'I');
+            assert_eq!(a_after_rb, b_during_rc, "{proto_label}/2b_rc_after_rollback");
+        }
+
+        // 2c. REPEATABLE READ and SERIALIZABLE transaction snapshots:
+        //     - B commits during A's scan barrier;
+        //     - A's in-progress COPY OUT AND A's subsequent COPY OUT / SELECT
+        //       inside the SAME transaction STILL do NOT see B's commit;
+        //     - After A ends the transaction, A sees B's commit!
+        for begin_sql in [
+            "BEGIN ISOLATION LEVEL REPEATABLE READ",
+            "BEGIN ISOLATION LEVEL SERIALIZABLE",
+        ] {
+            reset_snap_to_base(&mut conn_a);
+            let base_snap = expected_snap_base();
+
+            query_ok(&mut conn_a, begin_sql, b'T');
+            query_ok(
+                &mut conn_a,
+                "UPDATE public.wire_copy_out_snap SET v = 'a_rr_own_upd' WHERE id = 5",
+                b'T',
+            );
+
+            let mut expected_rr = base_snap.clone();
+            expected_rr.insert(5, Some("a_rr_own_upd".to_owned()));
+
+            let (_barrier_guard, entered_rx, release_tx) =
+                install_copy_out_scan_barrier(Some("wire_copy_out_snap"), 1);
+
+            let (rr_in_progress, rr_cnt) = thread::scope(|s| {
+                let handle = s.spawn(|| {
+                    run_copy_out_text_simple(
+                        &mut conn_a,
+                        "COPY public.wire_copy_out_snap TO STDOUT WITH (FORMAT text)",
+                        b'T',
+                        &format!("{proto_label}/2c_rr_barrier/{begin_sql}"),
+                    )
+                });
+                let release_on_drop = release_tx;
+                let paused_rows = entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("RR/SER COPY OUT scan barrier must trigger after batch 1");
+                assert_eq!(paused_rows, 64);
+
+                query_ok(
+                    &mut conn_b,
+                    "UPDATE public.wire_copy_out_snap SET v = 'b_rr_mid_upd' WHERE id = 100",
+                    b'I',
+                );
+                query_ok(
+                    &mut conn_b,
+                    "DELETE FROM public.wire_copy_out_snap WHERE id = 110",
+                    b'I',
+                );
+                query_ok(
+                    &mut conn_b,
+                    "INSERT INTO public.wire_copy_out_snap VALUES (134, 'b_rr_mid_ins')",
+                    b'I',
+                );
+
+                let _ = release_on_drop.send(());
+                drop(release_on_drop);
+                handle.join().unwrap()
+            });
+
+            assert_eq!(rr_cnt, 130);
+            assert_eq!(
+                rr_in_progress, expected_rr,
+                "{proto_label}/2c_rr_barrier/{begin_sql}: in-progress snapshot leaked B"
+            );
+
+            // Second statement inside the SAME RR/SERIALIZABLE transaction MUST
+            // STILL see the pinned transaction snapshot (no B changes!).
+            let (rr_second_tbl, _) = run_copy_out_text_extended(
+                &mut conn_a,
+                "COPY public.wire_copy_out_snap TO STDOUT WITH (FORMAT text)",
+                b'T',
+                &format!("{proto_label}/2c_rr_second_tbl/{begin_sql}"),
+            );
+            assert_eq!(
+                rr_second_tbl, expected_rr,
+                "{proto_label}/2c_rr_second_tbl/{begin_sql}: tx snapshot must not advance"
+            );
+
+            let (rr_second_qry, _) = run_copy_out_text_simple(
+                &mut conn_a,
+                "COPY (SELECT id, v FROM public.wire_copy_out_snap ORDER BY id) TO STDOUT WITH (FORMAT text)",
+                b'T',
+                &format!("{proto_label}/2c_rr_second_qry/{begin_sql}"),
+            );
+            assert_eq!(
+                rr_second_qry, expected_rr,
+                "{proto_label}/2c_rr_second_qry/{begin_sql}: query tx snapshot must not advance"
+            );
+
+            query_ok(&mut conn_a, "ROLLBACK", b'I');
+
+            // After ROLLBACK, new statement sees B's committed changes.
+            let after_rr = select_probe_map(&mut conn_a, "wire_copy_out_snap", b'I');
+            assert_eq!(after_rr.get(&5), Some(&Some("row_005".to_owned())));
+            assert_eq!(after_rr.get(&100), Some(&Some("b_rr_mid_upd".to_owned())));
+            assert!(!after_rr.contains_key(&110));
+            assert_eq!(after_rr.get(&134), Some(&Some("b_rr_mid_ins".to_owned())));
+        }
+
+        // =====================================================================
+        // 3. BEGIN READ ONLY: allows COPY OUT (table & query, Simple & Extended,
+        //    text/binary) while rejecting COPY IN (and DML) with SQLSTATE 25006
+        //    before G, transitioning T -> E, and recovering cleanly on ROLLBACK.
+        // =====================================================================
+        reset_probe_to_s0(&mut conn_a);
+        // 3a. Simple Q path: BEGIN READ ONLY.
+        query_ok(&mut conn_a, "BEGIN READ ONLY", b'T');
+        let (ro_tbl, cnt) = run_copy_out_text_simple(
+            &mut conn_a,
+            "COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT text)",
+            b'T',
+            &format!("{proto_label}/3a_ro_table_text"),
+        );
+        assert_eq!(cnt, 5);
+        assert_eq!(ro_tbl, s0);
+
+        let (ro_bin, cnt) = run_copy_out_binary_simple(
+            &mut conn_a,
+            "COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT binary)",
+            b'T',
+            &format!("{proto_label}/3a_ro_table_binary"),
+        );
+        assert_eq!(cnt, 5);
+        assert_eq!(ro_bin, s0);
+
+        let (ro_qry, cnt) = run_copy_out_text_simple(
+            &mut conn_a,
+            "COPY (SELECT id, v FROM public.wire_copy_out_probe ORDER BY id) TO STDOUT WITH (FORMAT text)",
+            b'T',
+            &format!("{proto_label}/3a_ro_query_text"),
+        );
+        assert_eq!(cnt, 5);
+        assert_eq!(ro_qry, s0);
+
+        // COPY FROM STDIN inside BEGIN READ ONLY must reject with 25006 BEFORE G -> E!
+        let ro_copy_in = query(
+            &mut conn_a,
+            "COPY public.wire_copy_out_probe (id, v) FROM STDIN WITH (FORMAT text)",
+        );
+        assert_eq!(
+            ro_copy_in.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'E', b'Z'],
+            "{proto_label}/3a_ro_copy_in_no_G: {ro_copy_in:?}"
+        );
+        assert_eq!(
+            error_state(&ro_copy_in[0].1),
+            Some("25006"),
+            "{proto_label}/3a_ro_copy_in_25006"
+        );
+        assert_eq!(ro_copy_in[1].1, b"E", "{proto_label}/3a_ro_copy_in_E");
+        query_ok(&mut conn_a, "ROLLBACK", b'I');
+
+        // 3b. Extended P/B/D/E/S path: BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY.
+        parse(
+            &mut conn_a,
+            "s_ro_begin",
+            "BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY",
+            &[],
+        );
+        bind_empty(&mut conn_a, "p_ro_begin", "s_ro_begin");
+        execute(&mut conn_a, "p_ro_begin");
+        send(&mut conn_a, b'S', &[]);
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'C', b"BEGIN\0".to_vec()));
+        assert_eq!(read(&mut conn_a), (b'Z', b"T".to_vec()));
+
+        let (ro_ext_out, cnt) = run_copy_out_text_extended(
+            &mut conn_a,
+            "COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT text)",
+            b'T',
+            &format!("{proto_label}/3b_ro_extended_copy_out"),
+        );
+        assert_eq!(cnt, 5);
+        assert_eq!(ro_ext_out, s0);
+
+        // Extended COPY FROM STDIN: Parse/Bind/Describe succeed, Execute rejects 25006 before G!
+        parse(
+            &mut conn_a,
+            "s_ro_in",
+            "COPY public.wire_copy_out_probe (id, v) FROM STDIN WITH (FORMAT text)",
+            &[],
+        );
+        bind_empty(&mut conn_a, "p_ro_in", "s_ro_in");
+        describe_portal(&mut conn_a, "p_ro_in");
+        execute(&mut conn_a, "p_ro_in");
+        send(&mut conn_a, b'S', &[]);
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'n', vec![]));
+        let (err_tag, err_body) = read(&mut conn_a);
+        assert_eq!(err_tag, b'E', "{proto_label}/3b_ro_ext_copy_in_no_G");
+        assert_eq!(
+            error_state(&err_body),
+            Some("25006"),
+            "{proto_label}/3b_ro_ext_copy_in_25006"
+        );
+        assert_eq!(read(&mut conn_a), (b'Z', b"E".to_vec()));
+        query_ok(&mut conn_a, "ROLLBACK", b'I');
+
+        // After ROLLBACK, read-only flag is cleared and COPY FROM STDIN succeeds again.
+        seed_copy_in_text(
+            &mut conn_a,
+            "COPY public.wire_copy_out_probe (id, v) FROM STDIN WITH (FORMAT text)",
+            b"77\tafter_ro_recovery\n",
+            1,
+        );
+        assert_eq!(
+            select_probe_map(&mut conn_b, "wire_copy_out_probe", b'I').get(&77),
+            Some(&Some("after_ro_recovery".to_owned())),
+            "{proto_label}/3b_after_ro_recovery_visible"
+        );
+        close_obj(&mut conn_a, b'S', "s_ro_begin");
+        close_obj(&mut conn_a, b'S', "s_ro_in");
+        send(&mut conn_a, b'S', &[]);
+        assert_eq!(read(&mut conn_a), (b'3', vec![]));
+        assert_eq!(read(&mut conn_a), (b'3', vec![]));
+        assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+        reset_probe_to_s0(&mut conn_a);
+
+        // =====================================================================
+        // 4. Extended portal snapshot timing (Execute vs Parse/Bind/Describe)
+        //    AND Extended implicit sync segment commit timing (c/C != commit).
+        // =====================================================================
+
+        // 4a. Autocommit (and READ COMMITTED): Parse + Bind + Describe BEFORE B commits,
+        //     then Execute AFTER B commits -> MUST see B's commit (snapshot at Execute!).
+        for (label, sql) in [
+            (
+                "4a_table",
+                "COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT text)",
+            ),
+            (
+                "4a_query",
+                "COPY (SELECT id, v FROM public.wire_copy_out_probe ORDER BY id) TO STDOUT WITH (FORMAT text)",
+            ),
+        ] {
+            reset_probe_to_s0(&mut conn_a);
+            parse(&mut conn_a, "s_timing", sql, &[]);
+            bind_empty(&mut conn_a, "p_timing", "s_timing");
+            describe_portal(&mut conn_a, "p_timing");
+            send(&mut conn_a, b'H', &[]); // Flush without Sync so portal stays alive!
+            assert_eq!(read(&mut conn_a), (b'1', vec![]));
+            assert_eq!(read(&mut conn_a), (b'2', vec![]));
+            assert_eq!(read(&mut conn_a), (b'n', vec![]));
+
+            // B commits AFTER Parse/Bind/Describe and BEFORE Execute!
+            query_ok(
+                &mut conn_b,
+                "UPDATE public.wire_copy_out_probe SET v = 'b_between_describe_and_exec' WHERE id = 2",
+                b'I',
+            );
+
+            execute(&mut conn_a, "p_timing");
+            send(&mut conn_a, b'S', &[]);
+            let (frames, copied) =
+                consume_copy_out_stream(&mut conn_a, false, &format!("{proto_label}/{label}"));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+            assert_eq!(copied, 5);
+            let mut map = BTreeMap::new();
+            for frame in &frames {
+                let (id, val) = decode_text_copy_row(frame);
+                map.insert(id, val);
+            }
+            assert_eq!(
+                map.get(&2),
+                Some(&Some("b_between_describe_and_exec".to_owned())),
+                "{proto_label}/{label}: snapshot must be taken at Execute, not Parse/Describe"
+            );
+            close_obj(&mut conn_a, b'S', "s_timing");
+            send(&mut conn_a, b'S', &[]);
+            assert_eq!(read(&mut conn_a), (b'3', vec![]));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+        }
+
+        // 4b. REPEATABLE READ: BEGIN -> Parse/Bind/Describe -> B commits -> Execute ->
+        //     MUST stay on the BEGIN transaction snapshot (NOT see B's commit).
+        reset_probe_to_s0(&mut conn_a);
+        query_ok(&mut conn_a, "BEGIN ISOLATION LEVEL REPEATABLE READ", b'T');
+        parse(
+            &mut conn_a,
+            "s_rr_timing",
+            "COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT text)",
+            &[],
+        );
+        bind_empty(&mut conn_a, "p_rr_timing", "s_rr_timing");
+        describe_portal(&mut conn_a, "p_rr_timing");
+        send(&mut conn_a, b'H', &[]);
+        assert_eq!(read(&mut conn_a), (b'1', vec![]));
+        assert_eq!(read(&mut conn_a), (b'2', vec![]));
+        assert_eq!(read(&mut conn_a), (b'n', vec![]));
+
+        query_ok(
+            &mut conn_b,
+            "UPDATE public.wire_copy_out_probe SET v = 'b_during_rr_portal' WHERE id = 2",
+            b'I',
+        );
+
+        execute(&mut conn_a, "p_rr_timing");
+        send(&mut conn_a, b'S', &[]);
+        let (frames, copied) =
+            consume_copy_out_stream(&mut conn_a, false, &format!("{proto_label}/4b_rr_portal"));
+        assert_eq!(read(&mut conn_a), (b'Z', b"T".to_vec()));
+        assert_eq!(copied, 5);
+        let mut map = BTreeMap::new();
+        for frame in &frames {
+            let (id, val) = decode_text_copy_row(frame);
+            map.insert(id, val);
+        }
+        assert_eq!(
+            map.get(&2),
+            Some(&Some(String::new())),
+            "{proto_label}/4b_rr_portal: RR Execute must still see BEGIN snapshot"
+        );
+        query_ok(&mut conn_a, "ROLLBACK", b'I');
+        close_obj(&mut conn_a, b'S', "s_rr_timing");
+        send(&mut conn_a, b'S', &[]);
+        assert_eq!(read(&mut conn_a), (b'3', vec![]));
+        assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+
+        // 4c. Extended implicit sync segment without BEGIN: c/C is NOT a commit proof!
+        //     Pipeline: UPDATE + COPY OUT + Flush (NO Sync yet) -> A receives c and
+        //     COPY 5 showing the updated row, while B STILL observes S0!
+        //     - Subcase fail-before-Sync: SELECT 1/0 + Sync rolls back -> B still S0!
+        //     - Subcase clean Sync: Sync commits -> NOW B observes the updated row!
+        for fail_before_sync in [true, false] {
+            reset_probe_to_s0(&mut conn_a);
+            parse(
+                &mut conn_a,
+                "s_imp_upd",
+                "UPDATE public.wire_copy_out_probe SET v = 'ext_imp_v2' WHERE id = 2",
+                &[],
+            );
+            bind_empty(&mut conn_a, "p_imp_upd", "s_imp_upd");
+            execute(&mut conn_a, "p_imp_upd");
+            parse(
+                &mut conn_a,
+                "s_imp_out",
+                "COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT text)",
+                &[],
+            );
+            bind_empty(&mut conn_a, "p_imp_out", "s_imp_out");
+            execute(&mut conn_a, "p_imp_out");
+            send(&mut conn_a, b'H', &[]); // Flush BEFORE Sync!
+
+            assert_eq!(read(&mut conn_a), (b'1', vec![]));
+            assert_eq!(read(&mut conn_a), (b'2', vec![]));
+            assert_eq!(read(&mut conn_a), (b'C', b"UPDATE 1\0".to_vec()));
+            assert_eq!(read(&mut conn_a), (b'1', vec![]));
+            assert_eq!(read(&mut conn_a), (b'2', vec![]));
+            let (frames, copied) = consume_copy_out_stream(
+                &mut conn_a,
+                false,
+                &format!("{proto_label}/4c_imp_sync/fail={fail_before_sync}"),
+            );
+            assert_eq!(copied, 5);
+            let mut map = BTreeMap::new();
+            for frame in &frames {
+                let (id, val) = decode_text_copy_row(frame);
+                map.insert(id, val);
+            }
+            assert_eq!(
+                map.get(&2),
+                Some(&Some("ext_imp_v2".to_owned())),
+                "{proto_label}/4c_imp_sync/fail={fail_before_sync}: A sees own implicit write"
+            );
+
+            // Even after receiving c and C: COPY 5, Sync has NOT arrived yet -> B STILL sees S0!
+            assert_eq!(
+                select_probe_map(&mut conn_b, "wire_copy_out_probe", b'I'),
+                s0,
+                "{proto_label}/4c_imp_sync/fail={fail_before_sync}: c/C must NOT commit before Sync"
+            );
+
+            if fail_before_sync {
+                parse(&mut conn_a, "s_imp_bad", "SELECT 1/0", &[]);
+                bind_empty(&mut conn_a, "p_imp_bad", "s_imp_bad");
+                execute(&mut conn_a, "p_imp_bad");
+                send(&mut conn_a, b'S', &[]);
+                let tail = read_until_ready(&mut conn_a);
+                assert!(
+                    tail.iter().any(|m| m.0 == b'E'),
+                    "{proto_label}/4c_imp_sync_fail: expected ErrorResponse"
+                );
+                assert_eq!(
+                    tail.last(),
+                    Some(&(b'Z', b"I".to_vec())),
+                    "{proto_label}/4c_imp_sync_fail: failed implicit tx must roll back to I"
+                );
+                assert_eq!(
+                    select_probe_map(&mut conn_b, "wire_copy_out_probe", b'I'),
+                    s0,
+                    "{proto_label}/4c_imp_sync_fail: B must STILL see S0 after Sync rollback"
+                );
+                close_obj(&mut conn_a, b'S', "s_imp_bad");
+            } else {
+                send(&mut conn_a, b'S', &[]);
+                assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+                let mut expected_committed = s0.clone();
+                expected_committed.insert(2, Some("ext_imp_v2".to_owned()));
+                assert_eq!(
+                    select_probe_map(&mut conn_b, "wire_copy_out_probe", b'I'),
+                    expected_committed,
+                    "{proto_label}/4c_imp_sync_commit: B must see write after Sync"
+                );
+            }
+            close_obj(&mut conn_a, b'S', "s_imp_upd");
+            close_obj(&mut conn_a, b'S', "s_imp_out");
+            send(&mut conn_a, b'S', &[]);
+            let close_tail = read_until_ready(&mut conn_a);
+            assert_eq!(close_tail.last(), Some(&(b'Z', b"I".to_vec())));
+        }
+
+        // =====================================================================
+        // 5. Aborted transaction gating (T -> E -> 25P02) for COPY OUT:
+        //    - Failure in BEGIN transitions T -> E;
+        //    - Simple table COPY OUT, Simple query COPY OUT, Extended Parse of
+        //      COPY OUT, and Execute of a pre-bound COPY OUT portal ALL reject
+        //      with 25P02 before H and keep Z=E;
+        //    - Prior UPDATE rolls back on ROLLBACK (and on COMMIT->ROLLBACK),
+        //      B sees S0 throughout, and fresh COPY OUT succeeds after recovery!
+        // =====================================================================
+        for (case_name, trigger_sql, expected_trigger_state, end_with_commit) in [
+            (
+                "missing_table_pre_h",
+                "COPY public.no_such_copy20_tbl TO STDOUT WITH (FORMAT text)",
+                "42P01",
+                false,
+            ),
+            (
+                "query_div_zero_pre_h",
+                "COPY (SELECT 1/0) TO STDOUT WITH (FORMAT text)",
+                "22012",
+                true,
+            ),
+        ] {
+            reset_probe_to_s0(&mut conn_a);
+            query_ok(&mut conn_a, "BEGIN", b'T');
+            query_ok(
+                &mut conn_a,
+                "UPDATE public.wire_copy_out_probe SET v = 'prior_before_abort' WHERE id = 2",
+                b'T',
+            );
+            // Prepare and bind a COPY OUT portal while still in T so we can test
+            // Execute-time 25P02 gating on a pre-bound portal after entering E!
+            parse(
+                &mut conn_a,
+                "s_prebound_out",
+                "COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT text)",
+                &[],
+            );
+            bind_empty(&mut conn_a, "p_prebound_out", "s_prebound_out");
+            send(&mut conn_a, b'S', &[]);
+            assert_eq!(read(&mut conn_a), (b'1', vec![]));
+            assert_eq!(read(&mut conn_a), (b'2', vec![]));
+            assert_eq!(read(&mut conn_a), (b'Z', b"T".to_vec()));
+
+            // Trigger T -> E.
+            let fail = query(&mut conn_a, trigger_sql);
+            assert_eq!(
+                fail.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/5_{case_name}/trigger_no_H"
+            );
+            assert_eq!(
+                error_state(&fail[0].1),
+                Some(expected_trigger_state),
+                "{proto_label}/5_{case_name}/trigger_state"
+            );
+            assert_eq!(fail[1].1, b"E", "{proto_label}/5_{case_name}/entered_E");
+
+            // Simple table COPY OUT in E -> 25P02 before H, stays E.
+            let blk_tbl = query(
+                &mut conn_a,
+                "COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT text)",
+            );
+            assert_eq!(
+                blk_tbl.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/5_{case_name}/simple_table_25P02_no_H"
+            );
+            assert_eq!(error_state(&blk_tbl[0].1), Some("25P02"));
+            assert_eq!(blk_tbl[1].1, b"E");
+
+            // Simple query COPY OUT in E -> 25P02 before H, stays E.
+            let blk_qry = query(
+                &mut conn_a,
+                "COPY (SELECT id, v FROM public.wire_copy_out_probe ORDER BY id) TO STDOUT WITH (FORMAT text)",
+            );
+            assert_eq!(
+                blk_qry.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/5_{case_name}/simple_query_25P02_no_H"
+            );
+            assert_eq!(error_state(&blk_qry[0].1), Some("25P02"));
+            assert_eq!(blk_qry[1].1, b"E");
+
+            // Extended Parse of COPY OUT in E -> 25P02 before H, stays E.
+            parse(
+                &mut conn_a,
+                "s_in_e",
+                "COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT text)",
+                &[],
+            );
+            bind_empty(&mut conn_a, "p_in_e", "s_in_e");
+            execute(&mut conn_a, "p_in_e");
+            send(&mut conn_a, b'S', &[]);
+            let blk_ext_parse = read_until_ready(&mut conn_a);
+            assert_eq!(
+                blk_ext_parse.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/5_{case_name}/ext_parse_25P02"
+            );
+            assert_eq!(error_state(&blk_ext_parse[0].1), Some("25P02"));
+            assert_eq!(blk_ext_parse[1].1, b"E");
+
+            // Execute of pre-bound COPY OUT portal in E -> 25P02 before H, stays E.
+            execute(&mut conn_a, "p_prebound_out");
+            send(&mut conn_a, b'S', &[]);
+            let blk_prebound = read_until_ready(&mut conn_a);
+            assert_eq!(
+                blk_prebound.iter().map(|m| m.0).collect::<Vec<_>>(),
+                vec![b'E', b'Z'],
+                "{proto_label}/5_{case_name}/ext_prebound_25P02_no_H"
+            );
+            assert_eq!(error_state(&blk_prebound[0].1), Some("25P02"));
+            assert_eq!(blk_prebound[1].1, b"E");
+
+            // B sees only S0 while A is in E.
+            assert_eq!(
+                select_probe_map(&mut conn_b, "wire_copy_out_probe", b'I'),
+                s0,
+                "{proto_label}/5_{case_name}/B_s0_while_A_in_E"
+            );
+
+            // End aborted tx: COMMIT must also report ROLLBACK and restore S0!
+            let end_msgs = query_ok(
+                &mut conn_a,
+                if end_with_commit { "COMMIT" } else { "ROLLBACK" },
+                b'I',
+            );
+            assert_eq!(
+                end_msgs[0],
+                (b'C', b"ROLLBACK\0".to_vec()),
+                "{proto_label}/5_{case_name}/end_aborted_reports_ROLLBACK"
+            );
+            assert_eq!(
+                select_probe_map(&mut conn_b, "wire_copy_out_probe", b'I'),
+                s0,
+                "{proto_label}/5_{case_name}/B_s0_after_rollback"
+            );
+
+            // Fresh COPY OUT succeeds cleanly immediately after recovery.
+            let (rec_rows, rec_cnt) = run_copy_out_text_simple(
+                &mut conn_a,
+                "COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT text)",
+                b'I',
+                &format!("{proto_label}/5_{case_name}/recovered_copy_out"),
+            );
+            assert_eq!(rec_cnt, 5);
+            assert_eq!(rec_rows, s0);
+
+            close_obj(&mut conn_a, b'S', "s_prebound_out");
+            send(&mut conn_a, b'S', &[]);
+            assert_eq!(read(&mut conn_a), (b'3', vec![]));
+            assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+        }
+
+        // =====================================================================
+        // 6. Multi-statement Simple Q:
+        //    - Explicit `BEGIN; UPDATE; COPY TO STDOUT` ends with Z=T and B=S0;
+        //    - Implicit `UPDATE; COPY TO STDOUT; SELECT 1/0` rolls back UPDATE
+        //      despite COPY OUT emitting c/C, ending with Z=I and B=S0!
+        // =====================================================================
+        reset_probe_to_s0(&mut conn_a);
+        send(
+            &mut conn_a,
+            b'Q',
+            b"BEGIN; UPDATE public.wire_copy_out_probe SET v = 'multi_tx_v2' WHERE id = 2; COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT text)\0",
+        );
+        assert_eq!(read(&mut conn_a), (b'C', b"BEGIN\0".to_vec()));
+        assert_eq!(read(&mut conn_a), (b'C', b"UPDATE 1\0".to_vec()));
+        let (multi_frames, multi_cnt) = consume_copy_out_stream(
+            &mut conn_a,
+            false,
+            &format!("{proto_label}/6a_multi_explicit"),
+        );
+        assert_eq!(read(&mut conn_a), (b'Z', b"T".to_vec()));
+        assert_eq!(multi_cnt, 5);
+        let mut multi_map = BTreeMap::new();
+        for f in &multi_frames {
+            let (id, val) = decode_text_copy_row(f);
+            multi_map.insert(id, val);
+        }
+        assert_eq!(multi_map.get(&2), Some(&Some("multi_tx_v2".to_owned())));
+        assert_eq!(
+            select_probe_map(&mut conn_b, "wire_copy_out_probe", b'I'),
+            s0,
+            "{proto_label}/6a_B_still_s0_before_rollback"
+        );
+        query_ok(&mut conn_a, "ROLLBACK", b'I');
+
+        // Multi-statement implicit block failure after COPY OUT c/C rolls back UPDATE.
+        send(
+            &mut conn_a,
+            b'Q',
+            b"UPDATE public.wire_copy_out_probe SET v = 'multi_imp_v2' WHERE id = 2; COPY public.wire_copy_out_probe TO STDOUT WITH (FORMAT text); SELECT 1/0\0",
+        );
+        assert_eq!(read(&mut conn_a), (b'C', b"UPDATE 1\0".to_vec()));
+        let (_imp_frames, imp_cnt) = consume_copy_out_stream(
+            &mut conn_a,
+            false,
+            &format!("{proto_label}/6b_multi_implicit_fail"),
+        );
+        assert_eq!(imp_cnt, 5);
+        let (err_tag, err_body) = read(&mut conn_a);
+        assert_eq!(err_tag, b'E');
+        assert_eq!(error_state(&err_body), Some("22012"));
+        assert_eq!(read(&mut conn_a), (b'Z', b"I".to_vec()));
+        assert_eq!(
+            select_probe_map(&mut conn_b, "wire_copy_out_probe", b'I'),
+            s0,
+            "{proto_label}/6b_B_still_s0_after_implicit_rollback"
+        );
+
+        close_pg(conn_a);
+        close_pg(conn_b);
+    }
+
+    // =========================================================================
+    // 7. Cleanup fixtures outside transaction & verify resource counts reset.
+    // =========================================================================
+    let mut cleanup = connect_pg(pg_addr, 196610);
+    query_ok(&mut cleanup, "DROP TABLE public.wire_copy_out_probe", b'I');
+    query_ok(&mut cleanup, "DROP TABLE public.wire_copy_out_snap", b'I');
+    close_pg(cleanup);
+    drop(conn_mysql);
+    server.0.close();
+    assert_eq!(pg_service.resource_counts(), (0, 0, 0));
+    assert!(TcpStream::connect(pg_addr).is_err());
+    assert!(TcpStream::connect(mysql_addr).is_err());
+}
+
+#[test]
+fn pg_lifecycle_09() {
+    use crate::conn::ConnectionDomain;
+    use crate::pg_client_integration_test::{mysql_handshake, mysql_query};
+    use crate::pg_conn::PgLifecycleResourceSnapshot;
+    use crate::pg_protocol::{PROTOCOL_VERSION, PROTOCOL_VERSION_30};
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::thread;
+    use std::time::Instant;
+
+    const TABLE: &str = "pg_lifecycle_09_probe";
+    const IO_TIMEOUT: Duration = Duration::from_secs(10);
+    const CONVERGENCE_TIMEOUT: Duration = Duration::from_secs(5);
+    const MAX_PREPARED_QUOTA: usize = 3;
+
+    struct Lifecycle09Driver;
+    impl crate::server::ServerDriver for Lifecycle09Driver {
+        fn name(&self) -> &str {
+            "tidb"
+        }
+    }
+    struct Lifecycle09Domain;
+    impl crate::server::Domain for Lifecycle09Domain {
+        fn server_id(&self) -> u64 {
+            1
+        }
+        fn start_timestamp(&self) -> i64 {
+            1
+        }
+    }
+
+    struct ObservedConnectionDomain {
+        inner: Arc<CanonicalConnectionDomain>,
+        allocated: Mutex<HashSet<u64>>,
+    }
+    impl ObservedConnectionDomain {
+        fn new(inner: Arc<CanonicalConnectionDomain>) -> Self {
+            Self {
+                inner,
+                allocated: Mutex::new(HashSet::new()),
+            }
+        }
+        fn allocated_count(&self) -> usize {
+            self.allocated.lock().unwrap().len()
+        }
+    }
+    impl ConnectionDomain for ObservedConnectionDomain {
+        fn next_connection_id(&self) -> u64 {
+            let id = self.inner.next_connection_id();
+            assert!(
+                self.allocated.lock().unwrap().insert(id),
+                "duplicate live connection id {id}"
+            );
+            id
+        }
+        fn release_connection_id(&self, connection_id: u64) {
+            self.inner.release_connection_id(connection_id);
+            assert!(
+                self.allocated.lock().unwrap().remove(&connection_id),
+                "double-released or unknown connection id {connection_id}"
+            );
+        }
+    }
+
+    struct DualServerGuard(Arc<crate::server::Server>);
+    impl Drop for DualServerGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+
+    fn error_severity(body: &[u8]) -> Option<&str> {
+        body.split(|byte| *byte == 0)
+            .find_map(|field| field.strip_prefix(b"S"))
+            .and_then(|sev| std::str::from_utf8(sev).ok())
+    }
+
+    fn connect_pg_with_key(
+        addr: std::net::SocketAddr,
+        version: u32,
+    ) -> (TcpStream, u32, Vec<u8>) {
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        sock.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+        let mut startup = version.to_be_bytes().to_vec();
+        startup.extend_from_slice(
+            b"user\0root\0database\0test\0client_encoding\0UTF8\0TimeZone\0UTC\0DateStyle\0ISO, MDY\0\0",
+        );
+        sock.write_all(&((startup.len() + 4) as u32).to_be_bytes())
+            .unwrap();
+        sock.write_all(&startup).unwrap();
+        sock.flush().unwrap();
+        assert_eq!(read(&mut sock).0, b'R', "expected AuthenticationOk");
+        let mut key_body = None;
+        loop {
+            let (tag, body) = read(&mut sock);
+            match tag {
+                b'S' => {}
+                b'K' => {
+                    assert!(key_body.is_none(), "duplicate BackendKeyData");
+                    key_body = Some(body);
+                }
+                b'Z' => {
+                    assert_eq!(body, b"I", "new PG connection must start in Idle (I)");
+                    break;
+                }
+                other => panic!("unexpected startup tag `{}`", other as char),
+            }
+        }
+        let key_body = key_body.expect("missing BackendKeyData");
+        let expected_len = if version == PROTOCOL_VERSION_30 { 8 } else { 36 };
+        assert_eq!(
+            key_body.len(),
+            expected_len,
+            "unexpected BackendKeyData length for version {version:#x}"
+        );
+        let pid = u32::from_be_bytes(key_body[..4].try_into().unwrap());
+        (sock, pid, key_body[4..].to_vec())
+    }
+
+    #[track_caller]
+    fn terminate_and_expect_eof(mut sock: TcpStream, label: &str) {
+        send(&mut sock, b'X', b"");
+        let mut buf = [0u8; 64];
+        match sock.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => panic!(
+                "{label}: Terminate must return immediate EOF without response frames, got {n} bytes: {:?}",
+                &buf[..n]
+            ),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                ) => {}
+            Err(err) => panic!("{label}: unexpected read error after Terminate: {err}"),
+        }
+        drop(sock);
+    }
+
+    #[track_caller]
+    fn query_ok(
+        sock: &mut TcpStream,
+        sql: &str,
+        expected_status: u8,
+        label: &str,
+    ) -> Vec<(u8, Vec<u8>)> {
+        let msgs = query(sock, sql);
+        assert!(
+            !msgs.iter().any(|m| m.0 == b'E'),
+            "{label}: unexpected error for `{sql}`: {msgs:?}"
+        );
+        assert_eq!(
+            msgs.last(),
+            Some(&(b'Z', vec![expected_status])),
+            "{label}: unexpected ReadyForQuery status for `{sql}`: {msgs:?}"
+        );
+        msgs
+    }
+
+    fn read_until_ready(sock: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+        let mut msgs = Vec::new();
+        loop {
+            let msg = read(sock);
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                return msgs;
+            }
+        }
+    }
+
+    fn bind_empty(sock: &mut TcpStream, portal: &str, stmt: &str) {
+        let mut body = [portal.as_bytes(), b"\0", stmt.as_bytes(), b"\0"].concat();
+        body.extend_from_slice(&0i16.to_be_bytes());
+        body.extend_from_slice(&0i16.to_be_bytes());
+        body.extend_from_slice(&0i16.to_be_bytes());
+        send(sock, b'B', &body);
+    }
+
+    fn describe_obj(sock: &mut TcpStream, kind: u8, name: &str) {
+        let mut body = vec![kind];
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        send(sock, b'D', &body);
+    }
+
+    fn execute_limit(sock: &mut TcpStream, portal: &str, max_rows: u32) {
+        let mut body = [portal.as_bytes(), b"\0"].concat();
+        body.extend_from_slice(&max_rows.to_be_bytes());
+        send(sock, b'E', &body);
+    }
+
+    fn close_obj(sock: &mut TcpStream, kind: u8, name: &str) {
+        let mut body = vec![kind];
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        send(sock, b'C', &body);
+    }
+
+    fn decode_data_row_text(body: &[u8]) -> Vec<Option<String>> {
+        let cols = u16::from_be_bytes(body[..2].try_into().unwrap()) as usize;
+        let mut pos = 2usize;
+        let mut values = Vec::with_capacity(cols);
+        for _ in 0..cols {
+            let len = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            if len == -1 {
+                values.push(None);
+            } else {
+                let end = pos + len as usize;
+                values.push(Some(
+                    std::str::from_utf8(&body[pos..end]).unwrap().to_owned(),
+                ));
+                pos = end;
+            }
+        }
+        assert_eq!(pos, body.len(), "trailing bytes in DataRow");
+        values
+    }
+
+    #[track_caller]
+    fn assert_probe_row_desc(body: &[u8], label: &str) {
+        let col_count = u16::from_be_bytes(body[..2].try_into().unwrap());
+        assert_eq!(col_count, 3, "{label}: expected 3 columns");
+        let mut cursor = 2usize;
+        let mut meta = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let nul = body[cursor..]
+                .iter()
+                .position(|&b| b == 0)
+                .expect("missing NUL in RowDescription")
+                + cursor;
+            let name = std::str::from_utf8(&body[cursor..nul]).unwrap().to_owned();
+            let type_oid = u32::from_be_bytes(body[nul + 7..nul + 11].try_into().unwrap());
+            let format = i16::from_be_bytes(body[nul + 17..nul + 19].try_into().unwrap());
+            meta.push((name, type_oid, format));
+            cursor = nul + 19;
+        }
+        assert_eq!(
+            cursor,
+            body.len(),
+            "{label}: trailing bytes in RowDescription"
+        );
+        assert_eq!(
+            meta,
+            vec![
+                ("id".to_owned(), 23u32, 0i16),
+                ("v".to_owned(), 23u32, 0i16),
+                ("note".to_owned(), 25u32, 0i16),
+            ],
+            "{label}: RowDescription column/OID/format mismatch"
+        );
+    }
+
+    fn s0_rows_with_v1(v1: i32) -> Vec<Vec<Option<String>>> {
+        vec![
+            vec![
+                Some("1".to_owned()),
+                Some(v1.to_string()),
+                Some("alpha".to_owned()),
+            ],
+            vec![Some("2".to_owned()), Some("20".to_owned()), None],
+            vec![
+                Some("3".to_owned()),
+                Some("30".to_owned()),
+                Some(String::new()),
+            ],
+            vec![
+                Some("4".to_owned()),
+                Some("40".to_owned()),
+                Some("é".to_owned()),
+            ],
+        ]
+    }
+
+    fn s0_mysql_rows() -> Vec<Vec<Option<Vec<u8>>>> {
+        vec![
+            vec![
+                Some(b"1".to_vec()),
+                Some(b"10".to_vec()),
+                Some(b"alpha".to_vec()),
+            ],
+            vec![Some(b"2".to_vec()), Some(b"20".to_vec()), None],
+            vec![Some(b"3".to_vec()), Some(b"30".to_vec()), Some(Vec::new())],
+            vec![
+                Some(b"4".to_vec()),
+                Some(b"40".to_vec()),
+                Some("é".as_bytes().to_vec()),
+            ],
+        ]
+    }
+
+    #[track_caller]
+    fn assert_pg_rows_exact(
+        sock: &mut TcpStream,
+        expected: &[Vec<Option<String>>],
+        expected_tx: u8,
+        label: &str,
+    ) {
+        let sql = format!("SELECT id, v, note FROM public.{TABLE} ORDER BY id");
+        let msgs = query_ok(sock, &sql, expected_tx, label);
+        let row_desc = msgs
+            .iter()
+            .find(|m| m.0 == b'T')
+            .expect("missing RowDescription");
+        assert_probe_row_desc(&row_desc.1, label);
+        assert_eq!(
+            path_rows(&msgs),
+            expected,
+            "{label}: PG row values/NULL mismatch"
+        );
+        let complete = msgs
+            .iter()
+            .find(|m| m.0 == b'C')
+            .expect("missing CommandComplete");
+        assert_eq!(
+            complete.1,
+            format!("SELECT {}\0", expected.len()).into_bytes(),
+            "{label}: CommandComplete mismatch"
+        );
+    }
+
+    #[track_caller]
+    fn assert_mysql_s0(conn_mysql: &mut TcpStream, label: &str) {
+        let rows = mysql_query(
+            conn_mysql,
+            &format!("SELECT id, v, note FROM test.{TABLE} ORDER BY id"),
+        );
+        assert_eq!(rows, s0_mysql_rows(), "{label}: MySQL read mismatch");
+    }
+
+    #[track_caller]
+    fn wait_pg_converged(
+        pg_service: &PgService,
+        observed_ids: &ObservedConnectionDomain,
+        expected_pg_conns: usize,
+        expected_total_ids: usize,
+        label: &str,
+    ) -> PgLifecycleResourceSnapshot {
+        let deadline = Instant::now() + CONVERGENCE_TIMEOUT;
+        loop {
+            let snap = pg_service.lifecycle_resource_snapshot();
+            let total_ids = observed_ids.allocated_count();
+            if snap.active == expected_pg_conns
+                && snap.sockets == expected_pg_conns
+                && snap.workers == expected_pg_conns
+                && snap.open_contexts == expected_pg_conns
+                && snap.allocated_connection_ids == expected_pg_conns
+                && snap.objects.active_statements == 0
+                && snap.objects.active_retired_statements == 0
+                && snap.objects.active_portals == 0
+                && snap.objects.active_streaming_portals == 0
+                && snap.objects.active_statement_bytes == 0
+                && snap.objects.active_portal_cached_bytes == 0
+                && total_ids == expected_total_ids
+            {
+                return snap;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "{label}: resources did not converge within {:?}; pg_snap={snap:?}, total_ids={total_ids} (expected pg={expected_pg_conns}, total_ids={expected_total_ids})",
+                    CONVERGENCE_TIMEOUT
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[track_caller]
+    fn active_xid_lock(sock: &mut TcpStream, label: &str) -> Option<String> {
+        let msgs = query_ok(
+            sock,
+            "SELECT transactionid FROM pg_catalog.pg_locks ORDER BY transactionid LIMIT 1",
+            b'I',
+            label,
+        );
+        path_rows(&msgs)
+            .into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next())
+            .flatten()
+    }
+
+    // -------------------------------------------------------------------------
+    // Dual-listener setup: shared canonical Domain (pessimistic mode + global
+    // prepared statement quota = 3) with observed ConnectionDomain and MySQL +
+    // PostgreSQL listeners.
+    // -------------------------------------------------------------------------
+    let (domain, _) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    domain.set_global_txn_mode("pessimistic");
+    let probe_session = astersql_session::runtime::ConcreteSession::new(domain.clone());
+    probe_session
+        .execute(&format!(
+            "SET @@global.max_prepared_stmt_count = {MAX_PREPARED_QUOTA}"
+        ))
+        .unwrap();
+
+    let driver = Arc::new(ConcreteSessionDriver::new_for_test(
+        domain.clone(),
+        BootstrapAuthMode::InsecureRootOnly,
+    ));
+    let observed_ids = Arc::new(ObservedConnectionDomain::new(Arc::new(
+        CanonicalConnectionDomain::new(domain.clone()),
+    )));
+    let server = crate::server::Server::new_test(
+        crate::server::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            postgres_port: Some(0),
+            status: crate::server::StatusConfig {
+                report_status: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(Lifecycle09Driver),
+    );
+    server
+        .set_connection_runtime(driver, observed_ids.clone())
+        .unwrap();
+    server.run(Arc::new(Lifecycle09Domain)).unwrap();
+
+    let server = DualServerGuard(server);
+    let pg_addr = server.0.postgres_listener_addr().unwrap();
+    let mysql_addr = server.0.listener_addr().unwrap();
+    let pg_service = server.0.postgres_service_for_test();
+
+    // Initial resource baseline must be strictly zero.
+    let initial_snap = wait_pg_converged(&pg_service, &observed_ids, 0, 0, "initial_baseline");
+    assert_eq!(initial_snap.peak_open_contexts, 0);
+    assert_eq!(initial_snap.peak_allocated_connection_ids, 0);
+    assert_eq!(initial_snap.objects.peak_statements, 0);
+    assert_eq!(initial_snap.objects.peak_portals, 0);
+
+    // Pre-existing MySQL connection kept open across all PG lifecycle rounds.
+    let mut conn_mysql = TcpStream::connect(mysql_addr).unwrap();
+    conn_mysql.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    conn_mysql.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    mysql_handshake(&mut conn_mysql);
+    assert_eq!(
+        mysql_query(&mut conn_mysql, "SELECT 1"),
+        vec![vec![Some(b"1".to_vec())]]
+    );
+    wait_pg_converged(&pg_service, &observed_ids, 0, 1, "after_mysql_connect");
+
+    // Seed real baseline S0 outside transaction.
+    let s0 = s0_rows_with_v1(10);
+    {
+        let (mut setup, _, _) = connect_pg_with_key(pg_addr, PROTOCOL_VERSION);
+        query_ok(
+            &mut setup,
+            &format!("CREATE TABLE public.{TABLE} (id INT PRIMARY KEY, v INT NOT NULL, note TEXT)"),
+            b'I',
+            "setup_create",
+        );
+        query_ok(
+            &mut setup,
+            &format!(
+                "INSERT INTO public.{TABLE} VALUES (1, 10, 'alpha'), (2, 20, NULL), (3, 30, ''), (4, 40, 'é')"
+            ),
+            b'I',
+            "setup_insert_s0",
+        );
+        assert_pg_rows_exact(&mut setup, &s0, b'I', "setup_verify_pg_s0");
+        assert_mysql_s0(&mut conn_mysql, "setup_verify_mysql_s0");
+        terminate_and_expect_eof(setup, "setup_terminate");
+    }
+    wait_pg_converged(&pg_service, &observed_ids, 0, 1, "post_setup_baseline");
+
+    let select_sql = format!("SELECT id, v, note FROM public.{TABLE} ORDER BY id");
+    let update_param_sql = format!("UPDATE public.{TABLE} SET v = $1 WHERE id = $2");
+    let srf_sql = "SELECT g.v AS v FROM generate_series(1::int4, 4::int4) g(v)";
+
+    for (proto_label, version) in [
+        ("proto_3_0", PROTOCOL_VERSION_30),
+        ("proto_3_2", PROTOCOL_VERSION),
+    ] {
+        // Persistent PG observer B for this protocol version.
+        let (mut conn_b, _pid_b, _secret_b) = connect_pg_with_key(pg_addr, version);
+        wait_pg_converged(
+            &pg_service,
+            &observed_ids,
+            1,
+            2,
+            &format!("{proto_label}/b_connected"),
+        );
+        assert_pg_rows_exact(&mut conn_b, &s0, b'I', &format!("{proto_label}/b_init_s0"));
+        assert_mysql_s0(&mut conn_mysql, &format!("{proto_label}/mysql_init_s0"));
+
+        // =====================================================================
+        // Scenario 1 & 2:
+        //   A opens explicit BEGIN, assigns XID, runs uncommitted UPDATE on
+        //   id=1 (acquiring pessimistic row lock + MDL + XID lock), prepares
+        //   3 statements (filling 100% of max_prepared_stmt_count=3), and
+        //   pauses BOTH a materialized table portal (p_tbl) and a live
+        //   streaming SRF portal (p_srf).
+        //
+        //   - Verify Close('P') and Close('S') ONLY free the target object,
+        //     keep A connected in T, keep row & XID locks held (blocked waiter
+        //     stays blocked!), do NOT stealth-commit or roll back, and free
+        //     prepared quota immediately on Close('S').
+        //   - Verify invalid Close('X', ...) returns 08P01 ERROR without
+        //     terminating the connection, and missing Close returns '3'.
+        //   - Verify Terminate ('X', empty) without Sync/ROLLBACK/Close closes
+        //     with immediate EOF (no Z/3/E/C), rolls back the UPDATE, releases
+        //     the row lock (unblocking the waiting UPDATE so it computes
+        //     10+100=110 rather than 111+100) and XID lock, reclaims all
+        //     context/socket/ID/worker/statement/portal/stream/cache counts,
+        //     leaves pre-existing MySQL healthy, and lets new A2 start in I
+        //     and reuse all 3 prepared-statement quota slots!
+        // =====================================================================
+        {
+            let (mut conn_a, pid_a, secret_a) = connect_pg_with_key(pg_addr, version);
+            query_ok(&mut conn_a, "BEGIN", b'T', &format!("{proto_label}/s1_begin"));
+            let xid_msgs = query_ok(
+                &mut conn_a,
+                "SELECT pg_catalog.txid_current()",
+                b'T',
+                &format!("{proto_label}/s1_xid"),
+            );
+            let a_xid = path_rows(&xid_msgs)[0][0]
+                .clone()
+                .expect("assigned txid_current");
+            assert_eq!(
+                active_xid_lock(&mut conn_b, &format!("{proto_label}/s1_b_sees_xid")),
+                Some(a_xid.clone()),
+                "{proto_label}: B must observe A's active XID lock"
+            );
+
+            let upd_msgs = query_ok(
+                &mut conn_a,
+                &format!("UPDATE public.{TABLE} SET v = 111 WHERE id = 1"),
+                b'T',
+                &format!("{proto_label}/s1_uncommitted_update"),
+            );
+            assert_eq!(upd_msgs[0], (b'C', b"UPDATE 1\0".to_vec()));
+            assert_pg_rows_exact(
+                &mut conn_b,
+                &s0,
+                b'I',
+                &format!("{proto_label}/s1_b_s0_before_close"),
+            );
+            assert_mysql_s0(&mut conn_mysql, &format!("{proto_label}/s1_mysql_s0_before"));
+
+            // Fill 100% of global prepared statement quota (3/3) on A.
+            parse(&mut conn_a, "s_tbl", &select_sql, &[]);
+            parse(&mut conn_a, "s_srf", srf_sql, &[]);
+            parse(&mut conn_a, "s_upd", &update_param_sql, &[23, 23]);
+            send(&mut conn_a, b'S', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![
+                    (b'1', vec![]),
+                    (b'1', vec![]),
+                    (b'1', vec![]),
+                    (b'Z', b"T".to_vec()),
+                ],
+                "{proto_label}/s1_parse_3_statements"
+            );
+
+            // Confirm global prepared statement quota (3/3) is genuinely exhausted.
+            parse(
+                &mut conn_b,
+                "b_over_quota",
+                &format!("SELECT id FROM public.{TABLE} WHERE id = $1"),
+                &[23],
+            );
+            send(&mut conn_b, b'S', b"");
+            let over_resp = read_until_ready(&mut conn_b);
+            assert_eq!(
+                over_resp.len(),
+                2,
+                "{proto_label}/s1_quota_full: expected ErrorResponse + Z, got {over_resp:?}"
+            );
+            assert_eq!(over_resp[0].0, b'E');
+            assert_eq!(over_resp[1], (b'Z', b"I".to_vec()));
+
+            // Bind & pause BOTH a materialized table portal (p_tbl) and a live
+            // streaming SRF portal (p_srf) on A with max_rows=1 + Flush.
+            bind_empty(&mut conn_a, "p_tbl", "s_tbl");
+            execute_limit(&mut conn_a, "p_tbl", 1);
+            bind_empty(&mut conn_a, "p_srf", "s_srf");
+            execute_limit(&mut conn_a, "p_srf", 1);
+            send(&mut conn_a, b'H', b"");
+
+            assert_eq!(read(&mut conn_a), (b'2', vec![]));
+            let (tbl_row_tag, tbl_row_body) = read(&mut conn_a);
+            assert_eq!(tbl_row_tag, b'D');
+            assert_eq!(
+                decode_data_row_text(&tbl_row_body),
+                vec![
+                    Some("1".to_owned()),
+                    Some("111".to_owned()),
+                    Some("alpha".to_owned()),
+                ],
+                "{proto_label}/s1_p_tbl_sees_uncommitted_v111"
+            );
+            assert_eq!(
+                read(&mut conn_a),
+                (b's', vec![]),
+                "{proto_label}/s1_p_tbl_suspended"
+            );
+
+            assert_eq!(read(&mut conn_a), (b'2', vec![]));
+            let (srf_row_tag, srf_row_body) = read(&mut conn_a);
+            assert_eq!(srf_row_tag, b'D');
+            assert_eq!(
+                decode_data_row_text(&srf_row_body),
+                vec![Some("1".to_owned())],
+                "{proto_label}/s1_p_srf_first_row"
+            );
+            assert_eq!(
+                read(&mut conn_a),
+                (b's', vec![]),
+                "{proto_label}/s1_p_srf_suspended"
+            );
+
+            let snap_before_close = pg_service.lifecycle_resource_snapshot();
+            assert_eq!(snap_before_close.active, 2);
+            assert_eq!(snap_before_close.sockets, 2);
+            assert_eq!(snap_before_close.open_contexts, 2);
+            assert_eq!(snap_before_close.allocated_connection_ids, 2);
+            assert_eq!(snap_before_close.objects.active_statements, 3);
+            assert_eq!(snap_before_close.objects.active_portals, 2);
+            assert_eq!(snap_before_close.objects.active_streaming_portals, 1);
+            assert!(snap_before_close.objects.active_statement_bytes > 0);
+            assert!(snap_before_close.objects.active_portal_cached_bytes > 0);
+            assert_eq!(observed_ids.allocated_count(), 3); // MySQL + B + A
+
+            // Spawn real concurrent lock waiter on id=1 BEFORE testing Close vs Terminate.
+            let (mut conn_waiter, pid_waiter, _) = connect_pg_with_key(pg_addr, version);
+            let waiter_sql = format!("UPDATE public.{TABLE} SET v = v + 100 WHERE id = 1");
+            let waiter_handle = thread::spawn(move || {
+                let msgs = query(&mut conn_waiter, &waiter_sql);
+                (conn_waiter, msgs)
+            });
+
+            // Deterministically wait until waiter is blocked in the real row lock table.
+            let lock_wait_deadline = Instant::now() + CONVERGENCE_TIMEOUT;
+            while probe_session.RuntimeLockWaitCount() == 0 {
+                assert!(
+                    Instant::now() < lock_wait_deadline,
+                    "{proto_label}: waiter did not enter real row-lock wait on id=1"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                pg_service.executing_for_test(pid_waiter),
+                "{proto_label}: waiter must be executing while blocked on A's row lock"
+            );
+
+            // 1a. Close('P', "p_tbl"): releases ONLY portal p_tbl; connection A stays
+            //     alive in T, statement s_tbl survives, p_srf stays streaming, row lock
+            //     and XID lock remain held (waiter stays blocked!), B still sees S0!
+            close_obj(&mut conn_a, b'P', "p_tbl");
+            send(&mut conn_a, b'S', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'3', vec![]), (b'Z', b"T".to_vec())],
+                "{proto_label}/s1a_close_portal_keeps_tx_T"
+            );
+            let snap_after_close_p = pg_service.lifecycle_resource_snapshot();
+            assert_eq!(snap_after_close_p.objects.active_statements, 3);
+            assert_eq!(snap_after_close_p.objects.active_portals, 1);
+            assert_eq!(snap_after_close_p.objects.active_streaming_portals, 1);
+            assert!(
+                snap_after_close_p.objects.active_portal_cached_bytes
+                    < snap_before_close.objects.active_portal_cached_bytes,
+                "{proto_label}/s1a_portal_cache_bytes_must_drop"
+            );
+            assert!(
+                probe_session.RuntimeLockWaitCount() >= 1,
+                "{proto_label}/s1a: Close('P') must NOT release A's row lock"
+            );
+            assert_eq!(
+                active_xid_lock(&mut conn_b, &format!("{proto_label}/s1a_xid_still_held")),
+                Some(a_xid.clone())
+            );
+            assert_pg_rows_exact(&mut conn_b, &s0, b'I', &format!("{proto_label}/s1a_b_s0"));
+
+            // Re-bind "p_tbl" from surviving statement "s_tbl" and pause again at row 1.
+            bind_empty(&mut conn_a, "p_tbl", "s_tbl");
+            execute_limit(&mut conn_a, "p_tbl", 1);
+            send(&mut conn_a, b'H', b"");
+            assert_eq!(read(&mut conn_a), (b'2', vec![]));
+            let (rebound_tag, rebound_body) = read(&mut conn_a);
+            assert_eq!(rebound_tag, b'D');
+            assert_eq!(
+                decode_data_row_text(&rebound_body),
+                vec![
+                    Some("1".to_owned()),
+                    Some("111".to_owned()),
+                    Some("alpha".to_owned()),
+                ]
+            );
+            assert_eq!(read(&mut conn_a), (b's', vec![]));
+            assert_eq!(pg_service.object_accounting_snapshot().active_portals, 2);
+
+            // 1b. Close('S', "s_upd"): frees 1 prepared statement handle and quota slot
+            //     without closing A or ending T or releasing locks!
+            close_obj(&mut conn_a, b'S', "s_upd");
+            send(&mut conn_a, b'S', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![(b'3', vec![]), (b'Z', b"T".to_vec())],
+                "{proto_label}/s1b_close_stmt_keeps_tx_T"
+            );
+            let snap_after_close_s = pg_service.lifecycle_resource_snapshot();
+            assert_eq!(snap_after_close_s.objects.active_statements, 2);
+            assert_eq!(snap_after_close_s.objects.active_portals, 2);
+            assert_eq!(snap_after_close_s.objects.active_streaming_portals, 1);
+            assert!(
+                snap_after_close_s.objects.active_statement_bytes
+                    < snap_before_close.objects.active_statement_bytes
+            );
+            assert!(
+                probe_session.RuntimeLockWaitCount() >= 1,
+                "{proto_label}/s1b: Close('S') must NOT release A's row lock"
+            );
+
+            // Released prepared quota slot is immediately reusable by B!
+            parse(
+                &mut conn_b,
+                "b_reuse_slot",
+                &format!("SELECT id FROM public.{TABLE} WHERE id = $1"),
+                &[23],
+            );
+            send(&mut conn_b, b'S', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_b),
+                vec![(b'1', vec![]), (b'Z', b"I".to_vec())],
+                "{proto_label}/s1b_b_reuses_closed_quota_slot"
+            );
+            close_obj(&mut conn_b, b'S', "b_reuse_slot");
+            send(&mut conn_b, b'S', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_b),
+                vec![(b'3', vec![]), (b'Z', b"I".to_vec())]
+            );
+
+            // Re-prepare s_upd on A so A once again fills 3/3 quota right before Terminate.
+            parse(&mut conn_a, "s_upd", &update_param_sql, &[23, 23]);
+            // 1c. Closing absent portal/statement returns CloseComplete ('3') with no error.
+            close_obj(&mut conn_a, b'P', "no_such_portal");
+            close_obj(&mut conn_a, b'S', "no_such_stmt");
+            send(&mut conn_a, b'S', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a),
+                vec![
+                    (b'1', vec![]),
+                    (b'3', vec![]),
+                    (b'3', vec![]),
+                    (b'Z', b"T".to_vec()),
+                ],
+                "{proto_label}/s1c_reprepare_and_absent_close"
+            );
+
+            // 1d. Invalid Close target ('X' inside Close message, NOT Terminate!)
+            //     must return ERROR 08P01 and keep connection B open and healthy.
+            close_obj(&mut conn_b, b'X', "not_a_terminate");
+            send(&mut conn_b, b'S', b"");
+            let bad_close = read_until_ready(&mut conn_b);
+            assert_eq!(bad_close.len(), 2);
+            assert_eq!(bad_close[0].0, b'E');
+            assert_eq!(error_severity(&bad_close[0].1), Some("ERROR"));
+            assert_eq!(error_state(&bad_close[0].1), Some("08P01"));
+            assert_eq!(bad_close[1], (b'Z', b"I".to_vec()));
+            assert_pg_rows_exact(&mut conn_b, &s0, b'I', &format!("{proto_label}/s1d_b_alive"));
+
+            // Peak accounting right before Terminate: 3 PG connections (B, A, waiter),
+            // 3 prepared statements, 2 paused portals (1 cached + 1 streaming).
+            let snap_before_term = pg_service.lifecycle_resource_snapshot();
+            assert_eq!(snap_before_term.active, 3);
+            assert_eq!(snap_before_term.sockets, 3);
+            assert_eq!(snap_before_term.open_contexts, 3);
+            assert_eq!(snap_before_term.allocated_connection_ids, 3);
+            assert_eq!(snap_before_term.objects.active_statements, 3);
+            assert_eq!(snap_before_term.objects.active_portals, 2);
+            assert_eq!(snap_before_term.objects.active_streaming_portals, 1);
+            assert!(snap_before_term.objects.active_portal_cached_bytes > 0);
+            assert!(snap_before_term.objects.active_statement_bytes > 0);
+            assert_eq!(observed_ids.allocated_count(), 4); // MySQL + B + A + waiter
+
+            // 2. Send Terminate ('X', empty) on A with NO Sync, NO ROLLBACK, NO Close!
+            terminate_and_expect_eof(conn_a, &format!("{proto_label}/s2_terminate_a"));
+
+            // Waiting UPDATE on id=1 must unblock immediately after A's rollback & lock release,
+            // and apply +100 onto S0's rolled-back v=10 (producing 110, NOT 211)!
+            let (conn_waiter, waiter_msgs) = waiter_handle.join().unwrap();
+            assert!(
+                !waiter_msgs.iter().any(|m| m.0 == b'E'),
+                "{proto_label}/s2_waiter_update_failed: {waiter_msgs:?}"
+            );
+            assert_eq!(waiter_msgs[0], (b'C', b"UPDATE 1\0".to_vec()));
+            assert_eq!(waiter_msgs.last(), Some(&(b'Z', b"I".to_vec())));
+            assert_eq!(probe_session.RuntimeLockWaitCount(), 0);
+
+            // B observes exact 110 (proving A rolled back to 10 AND released row lock) and
+            // no active XID lock remains in pg_locks!
+            assert_pg_rows_exact(
+                &mut conn_b,
+                &s0_rows_with_v1(110),
+                b'I',
+                &format!("{proto_label}/s2_b_confirms_rollback_and_lock_release"),
+            );
+            assert_eq!(
+                active_xid_lock(&mut conn_b, &format!("{proto_label}/s2_xid_lock_released")),
+                None,
+                "{proto_label}: A's XID lock must be released on Terminate"
+            );
+
+            // Restore id=1 back to S0 (v=10) and close waiter cleanly.
+            query_ok(
+                &mut conn_b,
+                &format!("UPDATE public.{TABLE} SET v = 10 WHERE id = 1"),
+                b'I',
+                &format!("{proto_label}/s2_restore_s0"),
+            );
+            terminate_and_expect_eof(conn_waiter, &format!("{proto_label}/s2_terminate_waiter"));
+            assert_pg_rows_exact(&mut conn_b, &s0, b'I', &format!("{proto_label}/s2_b_s0"));
+
+            // Existing MySQL connection continues real reads unaffected!
+            assert_mysql_s0(&mut conn_mysql, &format!("{proto_label}/s2_mysql_reads_s0"));
+
+            // Verify all PG context/socket/ID/worker and object counters converged to B-only!
+            let snap_after_term = wait_pg_converged(
+                &pg_service,
+                &observed_ids,
+                1,
+                2,
+                &format!("{proto_label}/s2_post_terminate_convergence"),
+            );
+            assert!(snap_after_term.peak_open_contexts >= 3);
+            assert!(snap_after_term.peak_allocated_connection_ids >= 3);
+            assert!(snap_after_term.objects.peak_statements >= 3);
+            assert!(snap_after_term.objects.peak_portals >= 2);
+            assert!(snap_after_term.objects.peak_statement_bytes > 0);
+            assert!(snap_after_term.objects.peak_portal_cached_bytes > 0);
+            assert_eq!(
+                pg_service.active_connection_id_for_test(pid_a),
+                None,
+                "{proto_label}: terminated A pid must be unregistered"
+            );
+
+            // New PG connection A2 starts clean in I with fresh cancel secret, sees S0,
+            // sees no leaked objects from A, and can allocate ALL 3 released quota slots!
+            let (mut conn_a2, _pid_a2, secret_a2) = connect_pg_with_key(pg_addr, version);
+            assert_ne!(
+                secret_a2, secret_a,
+                "{proto_label}: A2 must receive a fresh cancel secret"
+            );
+            assert_pg_rows_exact(&mut conn_a2, &s0, b'I', &format!("{proto_label}/s2_a2_s0"));
+
+            describe_obj(&mut conn_a2, b'S', "s_tbl");
+            send(&mut conn_a2, b'S', b"");
+            let missing_s = read_until_ready(&mut conn_a2);
+            assert_eq!(missing_s[0].0, b'E');
+            assert_eq!(error_state(&missing_s[0].1), Some("26000"));
+            assert_eq!(missing_s.last(), Some(&(b'Z', b"I".to_vec())));
+
+            describe_obj(&mut conn_a2, b'P', "p_tbl");
+            send(&mut conn_a2, b'S', b"");
+            let missing_p = read_until_ready(&mut conn_a2);
+            assert_eq!(missing_p[0].0, b'E');
+            assert_eq!(error_state(&missing_p[0].1), Some("34000"));
+            assert_eq!(missing_p.last(), Some(&(b'Z', b"I".to_vec())));
+
+            // Quota reuse proof: A2 allocates all 3 slots of max_prepared_stmt_count=3!
+            parse(&mut conn_a2, "a2_s1", &select_sql, &[]);
+            parse(&mut conn_a2, "a2_s2", srf_sql, &[]);
+            parse(&mut conn_a2, "a2_s3", &update_param_sql, &[23, 23]);
+            send(&mut conn_a2, b'S', b"");
+            assert_eq!(
+                read_until_ready(&mut conn_a2),
+                vec![
+                    (b'1', vec![]),
+                    (b'1', vec![]),
+                    (b'1', vec![]),
+                    (b'Z', b"I".to_vec()),
+                ],
+                "{proto_label}/s2_a2_reuses_all_3_prepared_slots"
+            );
+            assert_eq!(pg_service.object_accounting_snapshot().active_statements, 3);
+            terminate_and_expect_eof(conn_a2, &format!("{proto_label}/s2_terminate_a2"));
+            wait_pg_converged(
+                &pg_service,
+                &observed_ids,
+                1,
+                2,
+                &format!("{proto_label}/s2_after_a2_terminate"),
+            );
+        }
+
+        // =====================================================================
+        // Scenario 3: Extended implicit DML transaction (NO BEGIN, NO Sync)
+        //   with paused portal -> Terminate rolls back instead of committing.
+        // =====================================================================
+        {
+            let (mut conn_imp, _, _) = connect_pg_with_key(pg_addr, version);
+            parse(
+                &mut conn_imp,
+                "s_imp_u",
+                &format!("UPDATE public.{TABLE} SET v = 222 WHERE id = 1"),
+                &[],
+            );
+            bind_empty(&mut conn_imp, "p_imp_u", "s_imp_u");
+            execute_limit(&mut conn_imp, "p_imp_u", 0);
+            parse(&mut conn_imp, "s_imp_r", &select_sql, &[]);
+            bind_empty(&mut conn_imp, "p_imp_r", "s_imp_r");
+            execute_limit(&mut conn_imp, "p_imp_r", 1);
+            send(&mut conn_imp, b'H', b"");
+
+            assert_eq!(read(&mut conn_imp), (b'1', vec![]));
+            assert_eq!(read(&mut conn_imp), (b'2', vec![]));
+            assert_eq!(read(&mut conn_imp), (b'C', b"UPDATE 1\0".to_vec()));
+            assert_eq!(read(&mut conn_imp), (b'1', vec![]));
+            assert_eq!(read(&mut conn_imp), (b'2', vec![]));
+            let (r_tag, r_body) = read(&mut conn_imp);
+            assert_eq!(r_tag, b'D');
+            assert_eq!(
+                decode_data_row_text(&r_body),
+                vec![
+                    Some("1".to_owned()),
+                    Some("222".to_owned()),
+                    Some("alpha".to_owned()),
+                ]
+            );
+            assert_eq!(read(&mut conn_imp), (b's', vec![]));
+
+            assert_pg_rows_exact(&mut conn_b, &s0, b'I', &format!("{proto_label}/s3_b_before"));
+            let imp_obj = pg_service.object_accounting_snapshot();
+            assert_eq!(imp_obj.active_statements, 2);
+            assert_eq!(imp_obj.active_portals, 2);
+            assert!(imp_obj.active_portal_cached_bytes > 0);
+
+            terminate_and_expect_eof(conn_imp, &format!("{proto_label}/s3_terminate_implicit"));
+            assert_pg_rows_exact(&mut conn_b, &s0, b'I', &format!("{proto_label}/s3_b_after"));
+            assert_mysql_s0(&mut conn_mysql, &format!("{proto_label}/s3_mysql_after"));
+            wait_pg_converged(
+                &pg_service,
+                &observed_ids,
+                1,
+                2,
+                &format!("{proto_label}/s3_converged"),
+            );
+        }
+
+        // =====================================================================
+        // Scenario 4: Failed/aborted extended state (E + extended.failed=true,
+        //   waiting for Sync) with prepared statements and paused portal ->
+        //   Terminate closes immediately with EOF (no Sync, no Z) and rolls back.
+        // =====================================================================
+        {
+            let (mut conn_fail, _, _) = connect_pg_with_key(pg_addr, version);
+            query_ok(&mut conn_fail, "BEGIN", b'T', &format!("{proto_label}/s4_begin"));
+            query_ok(
+                &mut conn_fail,
+                &format!("UPDATE public.{TABLE} SET v = 333 WHERE id = 1"),
+                b'T',
+                &format!("{proto_label}/s4_upd"),
+            );
+            parse(&mut conn_fail, "s_fail_r", &select_sql, &[]);
+            bind_empty(&mut conn_fail, "p_fail_r", "s_fail_r");
+            execute_limit(&mut conn_fail, "p_fail_r", 1);
+            parse(
+                &mut conn_fail,
+                "s_fail_dup",
+                &format!("INSERT INTO public.{TABLE} VALUES (1, 999, 'dup')"),
+                &[],
+            );
+            bind_empty(&mut conn_fail, "p_fail_dup", "s_fail_dup");
+            execute_limit(&mut conn_fail, "p_fail_dup", 0);
+            send(&mut conn_fail, b'H', b"");
+
+            assert_eq!(read(&mut conn_fail), (b'1', vec![]));
+            assert_eq!(read(&mut conn_fail), (b'2', vec![]));
+            assert_eq!(read(&mut conn_fail).0, b'D');
+            assert_eq!(read(&mut conn_fail), (b's', vec![]));
+            assert_eq!(read(&mut conn_fail), (b'1', vec![]));
+            assert_eq!(read(&mut conn_fail), (b'2', vec![]));
+            let (err_tag, err_body) = read(&mut conn_fail);
+            assert_eq!(err_tag, b'E');
+            assert_eq!(error_state(&err_body), Some("23505"));
+
+            // Now extended.failed == true and tx is aborted (E); Terminate WITHOUT Sync!
+            terminate_and_expect_eof(conn_fail, &format!("{proto_label}/s4_terminate_in_failed"));
+            assert_pg_rows_exact(&mut conn_b, &s0, b'I', &format!("{proto_label}/s4_b_after"));
+            assert_mysql_s0(&mut conn_mysql, &format!("{proto_label}/s4_mysql_after"));
+            wait_pg_converged(
+                &pg_service,
+                &observed_ids,
+                1,
+                2,
+                &format!("{proto_label}/s4_converged"),
+            );
+        }
+
+        // =====================================================================
+        // Scenario 5: Malformed Terminate ('X' with non-empty body) while
+        //   holding uncommitted UPDATE + prepared statement + paused portal ->
+        //   rejects with FATAL 08P01, closes socket, rolls back, releases locks
+        //   and all tracked resources.
+        // =====================================================================
+        {
+            let (mut conn_bad_x, _, _) = connect_pg_with_key(pg_addr, version);
+            query_ok(&mut conn_bad_x, "BEGIN", b'T', &format!("{proto_label}/s5_begin"));
+            query_ok(
+                &mut conn_bad_x,
+                &format!("UPDATE public.{TABLE} SET v = 444 WHERE id = 1"),
+                b'T',
+                &format!("{proto_label}/s5_upd"),
+            );
+            parse(&mut conn_bad_x, "s_bx", &select_sql, &[]);
+            bind_empty(&mut conn_bad_x, "p_bx", "s_bx");
+            execute_limit(&mut conn_bad_x, "p_bx", 1);
+            send(&mut conn_bad_x, b'H', b"");
+            assert_eq!(read(&mut conn_bad_x), (b'1', vec![]));
+            assert_eq!(read(&mut conn_bad_x), (b'2', vec![]));
+            assert_eq!(read(&mut conn_bad_x).0, b'D');
+            assert_eq!(read(&mut conn_bad_x), (b's', vec![]));
+
+            // Send invalid non-empty Terminate frame (length 5, 1 extra byte).
+            send(&mut conn_bad_x, b'X', b"x");
+            let (fatal_tag, fatal_body) = read(&mut conn_bad_x);
+            assert_eq!(fatal_tag, b'E', "{proto_label}/s5_expected_fatal_error");
+            assert_eq!(error_severity(&fatal_body), Some("FATAL"));
+            assert_eq!(error_state(&fatal_body), Some("08P01"));
+            let mut eof = [0u8; 8];
+            match conn_bad_x.read(&mut eof) {
+                Ok(0) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                    ) => {}
+                other => panic!("{proto_label}/s5_expected_eof_after_fatal: {other:?}"),
+            }
+            drop(conn_bad_x);
+
+            assert_pg_rows_exact(&mut conn_b, &s0, b'I', &format!("{proto_label}/s5_b_after"));
+            query_ok(
+                &mut conn_b,
+                &format!("UPDATE public.{TABLE} SET v = 10 WHERE id = 1"),
+                b'I',
+                &format!("{proto_label}/s5_b_write_confirms_lock_free"),
+            );
+            assert_mysql_s0(&mut conn_mysql, &format!("{proto_label}/s5_mysql_after"));
+            wait_pg_converged(
+                &pg_service,
+                &observed_ids,
+                1,
+                2,
+                &format!("{proto_label}/s5_converged"),
+            );
+        }
+
+        // =====================================================================
+        // Scenario 6: 3 repeated full Terminate cycles confirming deterministic
+        //   quota reuse and zero resource drift across consecutive rounds.
+        // =====================================================================
+        for round in 0..3 {
+            let round_label = format!("{proto_label}/s6_round_{round}");
+            let (mut conn_r, _, _) = connect_pg_with_key(pg_addr, version);
+            query_ok(&mut conn_r, "BEGIN", b'T', &format!("{round_label}/begin"));
+            query_ok(
+                &mut conn_r,
+                &format!("UPDATE public.{TABLE} SET v = {} WHERE id = 1", 500 + round),
+                b'T',
+                &format!("{round_label}/upd"),
+            );
+            parse(&mut conn_r, "r_s1", &select_sql, &[]);
+            parse(&mut conn_r, "r_s2", srf_sql, &[]);
+            parse(&mut conn_r, "r_s3", &update_param_sql, &[23, 23]);
+            bind_empty(&mut conn_r, "r_p1", "r_s1");
+            execute_limit(&mut conn_r, "r_p1", 1);
+            bind_empty(&mut conn_r, "r_p2", "r_s2");
+            execute_limit(&mut conn_r, "r_p2", 1);
+            send(&mut conn_r, b'H', b"");
+            assert_eq!(read(&mut conn_r), (b'1', vec![]));
+            assert_eq!(read(&mut conn_r), (b'1', vec![]));
+            assert_eq!(read(&mut conn_r), (b'1', vec![]));
+            assert_eq!(read(&mut conn_r), (b'2', vec![]));
+            assert_eq!(read(&mut conn_r).0, b'D');
+            assert_eq!(read(&mut conn_r), (b's', vec![]));
+            assert_eq!(read(&mut conn_r), (b'2', vec![]));
+            assert_eq!(read(&mut conn_r).0, b'D');
+            assert_eq!(read(&mut conn_r), (b's', vec![]));
+
+            let round_obj = pg_service.object_accounting_snapshot();
+            assert_eq!(round_obj.active_statements, MAX_PREPARED_QUOTA);
+            assert_eq!(round_obj.active_portals, 2);
+            assert_eq!(round_obj.active_streaming_portals, 1);
+
+            terminate_and_expect_eof(conn_r, &format!("{round_label}/terminate"));
+            assert_pg_rows_exact(&mut conn_b, &s0, b'I', &format!("{round_label}/b_s0"));
+            assert_mysql_s0(&mut conn_mysql, &format!("{round_label}/mysql_s0"));
+            wait_pg_converged(
+                &pg_service,
+                &observed_ids,
+                1,
+                2,
+                &format!("{round_label}/converged"),
+            );
+        }
+
+        // Close observer B for this protocol version and verify full PG zero convergence.
+        terminate_and_expect_eof(conn_b, &format!("{proto_label}/terminate_b"));
+        wait_pg_converged(
+            &pg_service,
+            &observed_ids,
+            0,
+            1,
+            &format!("{proto_label}/all_pg_closed"),
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Cleanup fixture outside transaction & verify full dual-listener teardown.
+    // -------------------------------------------------------------------------
+    {
+        let (mut cleanup, _, _) = connect_pg_with_key(pg_addr, PROTOCOL_VERSION);
+        query_ok(
+            &mut cleanup,
+            &format!("DROP TABLE public.{TABLE}"),
+            b'I',
+            "cleanup_drop_table",
+        );
+        terminate_and_expect_eof(cleanup, "cleanup_terminate");
+    }
+    wait_pg_converged(&pg_service, &observed_ids, 0, 1, "post_cleanup_pg_zero");
+
+    // Pre-existing MySQL connection is STILL alive after all PG rounds!
+    assert_eq!(
+        mysql_query(&mut conn_mysql, "SELECT 1"),
+        vec![vec![Some(b"1".to_vec())]]
+    );
+    drop(conn_mysql);
+    drop(probe_session);
+
+    server.0.close();
+    let final_snap = pg_service.lifecycle_resource_snapshot();
+    assert_eq!(final_snap.active, 0);
+    assert_eq!(final_snap.sockets, 0);
+    assert_eq!(final_snap.workers, 0);
+    assert_eq!(final_snap.open_contexts, 0);
+    assert_eq!(final_snap.allocated_connection_ids, 0);
+    assert_eq!(final_snap.objects.active_statements, 0);
+    assert_eq!(final_snap.objects.active_retired_statements, 0);
+    assert_eq!(final_snap.objects.active_portals, 0);
+    assert_eq!(final_snap.objects.active_streaming_portals, 0);
+    assert_eq!(final_snap.objects.active_statement_bytes, 0);
+    assert_eq!(final_snap.objects.active_portal_cached_bytes, 0);
+    assert_eq!(observed_ids.allocated_count(), 0);
+    assert!(TcpStream::connect(pg_addr).is_err());
+    assert!(TcpStream::connect(mysql_addr).is_err());
+}

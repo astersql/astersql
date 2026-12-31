@@ -1492,11 +1492,25 @@ fn assert_session_error_packet(
 #[test]
 fn materialized_view_maintenance_error_packets() {
     for (code, message) in [
-        (8182, "materialized view advisory lock conflict: another purge or materialized view cutover is running for materialized view log on test.t_mv_source_info, please retry later"),
-        (8183, "refresh materialized view test.mv_source_info fast: input log baseline has changed; run COMPLETE refresh to rebuild it"),
-        (8183, "refresh materialized view test.mv_source_info fast: source has no materialized view log; cannot perform FAST refresh"),
+        (
+            8182,
+            "materialized view advisory lock conflict: another purge or materialized view cutover is running for materialized view log on test.t_mv_source_info, please retry later",
+        ),
+        (
+            8183,
+            "refresh materialized view test.mv_source_info fast: input log baseline has changed; run COMPLETE refresh to rebuild it",
+        ),
+        (
+            8183,
+            "refresh materialized view test.mv_source_info fast: source has no materialized view log; cannot perform FAST refresh",
+        ),
     ] {
-        assert_session_error_packet(&format!("[executor:{code}]{message}"), code, b"HY000", message);
+        assert_session_error_packet(
+            &format!("[executor:{code}]{message}"),
+            code,
+            b"HY000",
+            message,
+        );
     }
 }
 
@@ -1895,4 +1909,135 @@ fn TestAuthSessionTokenPlugin() {
         context.close().unwrap();
     }
     sessionstates::ResetSigningCertForTest();
+}
+
+#[test]
+fn mysql_error_code_and_state_coexist_settings_and_stmt_mappings() {
+    assert_eq!(
+        mysql_error_code_and_state(&ConnError::Session(
+            "Unknown or incorrect time zone: 'Mars/Phobos'".into()
+        )),
+        (1298, b"HY000")
+    );
+    assert_eq!(
+        mysql_error_code_and_state(&ConnError::Session(
+            "Variable 'sql_mode' can't be set to the value of 'INVALID_MODE'".into()
+        )),
+        (1231, b"42000")
+    );
+    assert_eq!(
+        mysql_error_code_and_state(&ConnError::Session(
+            "prepared statement 42 not found".into()
+        )),
+        (1243, b"HY000")
+    );
+}
+
+#[test]
+fn mysql_prepared_cast_signed_returns_longlong_metadata_and_binary_row() {
+    fn parse_lenenc_str(pkt: &[u8], pos: &mut usize) -> String {
+        let len = usize::from(pkt[*pos]);
+        *pos += 1;
+        let out = std::str::from_utf8(&pkt[*pos..*pos + len])
+            .unwrap()
+            .to_owned();
+        *pos += len;
+        out
+    }
+
+    fn assert_signed_longlong_col(pkt: &[u8], expected_name: &str) {
+        let mut pos = 0;
+        let catalog = parse_lenenc_str(pkt, &mut pos);
+        let schema = parse_lenenc_str(pkt, &mut pos);
+        let table = parse_lenenc_str(pkt, &mut pos);
+        let org_table = parse_lenenc_str(pkt, &mut pos);
+        let name = parse_lenenc_str(pkt, &mut pos);
+        let org_name = parse_lenenc_str(pkt, &mut pos);
+        assert_eq!(catalog, "def");
+        assert_eq!(schema, "");
+        assert_eq!(table, "");
+        assert_eq!(org_table, "");
+        assert_eq!(name, expected_name);
+        assert_eq!(org_name, "");
+        assert_eq!(pkt[pos], 0x0c);
+        pos += 1;
+        let charset = u16::from_le_bytes(pkt[pos..pos + 2].try_into().unwrap());
+        let length = u32::from_le_bytes(pkt[pos + 2..pos + 6].try_into().unwrap());
+        let type_code = pkt[pos + 6];
+        let flags = u16::from_le_bytes(pkt[pos + 7..pos + 9].try_into().unwrap());
+        let decimals = pkt[pos + 9];
+        assert_eq!(charset, 63, "expected binary charset 63");
+        // Go TiDB parser sets Flen = 22 for CAST(... AS SIGNED) (MySQL 8.0 uses 21).
+        assert_eq!(length, 22, "expected TiDB signed BIGINT display length 22");
+        assert_eq!(type_code, 0x08, "expected MYSQL_TYPE_LONGLONG (8)");
+        assert_eq!(flags & 0x0020, 0, "expected signed (no UNSIGNED_FLAG)");
+        assert_ne!(flags & 0x0080, 0, "expected BINARY_FLAG (0x80)");
+        assert_eq!(decimals, 0, "expected decimals 0");
+    }
+
+    let (domain, _native) = astersql_session::runtime::CreateAnalyzeSession().unwrap();
+    let (conn, _peer, packets) =
+        crate::conn_stmt_test::sql_response_connection_in_domain(domain.clone(), 0);
+
+    // 1) COM_STMT_PREPARE: SELECT CAST(? AS SIGNED) AS v
+    packets.lock().unwrap().packets.clear();
+    conn.dispatch(b"\x16SELECT CAST(? AS SIGNED) AS v").unwrap();
+    let stmt_id = {
+        let pkts = packets.lock().unwrap();
+        // PREPARE_OK, param_def, EOF, col_def, EOF
+        assert_eq!(pkts.packets.len(), 5, "unexpected prepare packet count");
+        let ok = &pkts.packets[0];
+        assert_eq!(ok[0], 0x00);
+        let stmt_id = u32::from_le_bytes(ok[1..5].try_into().unwrap());
+        let num_cols = u16::from_le_bytes(ok[5..7].try_into().unwrap());
+        let num_params = u16::from_le_bytes(ok[7..9].try_into().unwrap());
+        assert_eq!((num_cols, num_params), (1, 1));
+        assert_signed_longlong_col(&pkts.packets[3], "v");
+        stmt_id
+    };
+
+    // 2) COM_STMT_EXECUTE with signed int64 = 33
+    packets.lock().unwrap().packets.clear();
+    let mut exec_33 = vec![Command::StmtExecute as u8];
+    exec_33.extend_from_slice(&stmt_id.to_le_bytes());
+    exec_33.extend_from_slice(&[0, 1, 0, 0, 0]); // flags=0, iteration_count=1
+    exec_33.push(0x00); // null_bitmap
+    exec_33.push(0x01); // new_params_bound_flag
+    exec_33.extend_from_slice(&[0x08, 0x00]); // MYSQL_TYPE_LONGLONG signed
+    exec_33.extend_from_slice(&33i64.to_le_bytes());
+    conn.dispatch(&exec_33).unwrap();
+    {
+        let pkts = packets.lock().unwrap();
+        // col_count(1), col_def, EOF, binary_row, EOF
+        assert_eq!(pkts.packets.len(), 5, "unexpected exec_33 packet count");
+        assert_eq!(pkts.packets[0], vec![1]);
+        assert_signed_longlong_col(&pkts.packets[1], "v");
+        let mut expected_row = vec![0x00, 0x00];
+        expected_row.extend_from_slice(&33i64.to_le_bytes());
+        assert_eq!(pkts.packets[3], expected_row);
+    }
+
+    // 3) COM_STMT_EXECUTE with SQL NULL
+    packets.lock().unwrap().packets.clear();
+    let mut exec_null = vec![Command::StmtExecute as u8];
+    exec_null.extend_from_slice(&stmt_id.to_le_bytes());
+    exec_null.extend_from_slice(&[0, 1, 0, 0, 0]);
+    exec_null.push(0x01); // null_bitmap: param 0 is NULL
+    exec_null.push(0x01); // new_params_bound_flag
+    exec_null.extend_from_slice(&[0x08, 0x00]); // MYSQL_TYPE_LONGLONG signed
+    conn.dispatch(&exec_null).unwrap();
+    {
+        let pkts = packets.lock().unwrap();
+        assert_eq!(pkts.packets.len(), 5, "unexpected exec_null packet count");
+        assert_eq!(pkts.packets[0], vec![1]);
+        assert_signed_longlong_col(&pkts.packets[1], "v");
+        // Binary row: 0x00 header + null_bitmap with bit (0 + 2) = 0x04 set, no value bytes
+        assert_eq!(pkts.packets[3], vec![0x00, 0x04]);
+    }
+
+    let mut close = vec![Command::StmtClose as u8];
+    close.extend_from_slice(&stmt_id.to_le_bytes());
+    conn.dispatch(&close).unwrap();
+    conn.Close().unwrap();
+    domain.close();
 }

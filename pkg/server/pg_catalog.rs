@@ -389,6 +389,145 @@ fn check_catalog_cancel(cancel: &CancellationToken) -> ConnResult<()> {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CatalogTraversalBarrierStage {
+    /// Inside `class_rows_with_cancel` while traversing real database relation
+    /// models before the `pg_class` scan finishes.
+    ProviderScan,
+    /// Inside `CatalogQuery::execute_rows` while traversing a real JOIN loop.
+    JoinTraversal,
+    /// Inside `CatalogQuery::project` while traversing rows for WHERE/projection.
+    FilterProjection,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct CatalogTraversalBarrierEvent {
+    pub(crate) database: String,
+    pub(crate) stage: CatalogTraversalBarrierStage,
+    pub(crate) detail: String,
+    pub(crate) rows_seen: usize,
+    pub(crate) cancel_token_addr: usize,
+}
+
+#[cfg(test)]
+struct CatalogTraversalBarrierState {
+    target_database: Option<String>,
+    stage: CatalogTraversalBarrierStage,
+    target_detail: Option<String>,
+    min_rows_seen: usize,
+    wake_on_cancel: bool,
+    entered: std::sync::mpsc::SyncSender<CatalogTraversalBarrierEvent>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static CATALOG_TRAVERSAL_BARRIER: std::sync::Mutex<Option<CatalogTraversalBarrierState>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) struct CatalogTraversalBarrierGuard {
+    _private: (),
+}
+
+#[cfg(test)]
+impl Drop for CatalogTraversalBarrierGuard {
+    fn drop(&mut self) {
+        let mut slot = CATALOG_TRAVERSAL_BARRIER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = None;
+    }
+}
+
+/// Install a deterministic one-shot traversal barrier inside `pg_catalog`
+/// execution. When `wake_on_cancel` is true, the barrier wakes strictly from
+/// `catalog_cancel` (`cancel.is_cancelled()`), proving independent token
+/// propagation without depending on `SQLKiller`.
+#[cfg(test)]
+pub(crate) fn install_catalog_traversal_barrier(
+    target_database: Option<&str>,
+    stage: CatalogTraversalBarrierStage,
+    target_detail: Option<&str>,
+    min_rows_seen: usize,
+    wake_on_cancel: bool,
+) -> (
+    CatalogTraversalBarrierGuard,
+    std::sync::mpsc::Receiver<CatalogTraversalBarrierEvent>,
+    std::sync::mpsc::SyncSender<()>,
+) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let mut slot = CATALOG_TRAVERSAL_BARRIER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = Some(CatalogTraversalBarrierState {
+        target_database: target_database.map(str::to_owned),
+        stage,
+        target_detail: target_detail.map(str::to_owned),
+        min_rows_seen,
+        wake_on_cancel,
+        entered: entered_tx,
+        release: release_rx,
+    });
+    (
+        CatalogTraversalBarrierGuard { _private: () },
+        entered_rx,
+        release_tx,
+    )
+}
+
+#[cfg(test)]
+fn maybe_pause_catalog_traversal_barrier(
+    database: &str,
+    stage: CatalogTraversalBarrierStage,
+    detail: &str,
+    rows_seen: usize,
+    cancel: &CancellationToken,
+) {
+    let pending = {
+        let mut slot = CATALOG_TRAVERSAL_BARRIER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matches = slot.as_ref().is_some_and(|state| {
+            state.stage == stage
+                && state
+                    .target_database
+                    .as_ref()
+                    .is_none_or(|expected| expected == database)
+                && state
+                    .target_detail
+                    .as_ref()
+                    .is_none_or(|expected| expected == detail)
+                && rows_seen >= state.min_rows_seen
+        });
+        if matches { slot.take() } else { None }
+    };
+    if let Some(state) = pending {
+        let event = CatalogTraversalBarrierEvent {
+            database: database.to_owned(),
+            stage,
+            detail: detail.to_owned(),
+            rows_seen,
+            cancel_token_addr: cancel as *const CancellationToken as usize,
+        };
+        let _ = state.entered.send(event);
+        loop {
+            if state.wake_on_cancel && cancel.is_cancelled() {
+                break;
+            }
+            match state
+                .release
+                .recv_timeout(std::time::Duration::from_millis(5))
+            {
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        }
+    }
+}
+
 pub(crate) const DATABASES_SQL: &str = r#"select N.oid::bigint as id,
        datname as name, D.description, datistemplate as is_template,
        datallowconn as allow_connections,
@@ -3085,7 +3224,15 @@ impl CatalogQuery {
             scope.select.joins.truncate(index + 1);
             let right = providers[index + 1].as_ref();
             let mut joined = Vec::new();
-            for left in rows {
+            for (left_index, left) in rows.into_iter().enumerate() {
+                #[cfg(test)]
+                maybe_pause_catalog_traversal_barrier(
+                    &execution.database,
+                    CatalogTraversalBarrierStage::JoinTraversal,
+                    &join.relation.name,
+                    left_index,
+                    execution.cancel,
+                );
                 check_catalog_cancel(execution.cancel)?;
                 let mut matched = false;
                 let lateral;
@@ -4068,8 +4215,11 @@ impl CatalogQuery {
                     .database_role_names
                     .borrow()
                     .iter()
-                    .map(|(oid, name)| vec![Value::Signed(*oid), Value::Text(name.clone())])
-                    .collect()
+                    .map(|(oid, name)| {
+                        check_catalog_cancel(cancel)?;
+                        Ok(vec![Value::Signed(*oid), Value::Text(name.clone())])
+                    })
+                    .collect::<ConnResult<Vec<_>>>()?
             }
             "pg_shadow" => {
                 if context.pg_role_administrator()? {
@@ -4091,6 +4241,7 @@ impl CatalogQuery {
                 let facts = execution.role_facts()?;
                 let mut rows = Vec::new();
                 for edge in facts.iter().flat_map(|f| &f.memberships) {
+                    check_catalog_cancel(cancel)?;
                     if edge.oid == 0 {
                         return Err(database_identity_unavailable(
                             "native membership options are unknown",
@@ -4119,11 +4270,12 @@ impl CatalogQuery {
                     .into_iter()
                     .filter(|f| name == "pg_roles" || f.can_login == Some(true))
                     .map(|f| {
+                        check_catalog_cancel(cancel)?;
                         // Slots 3..6 are explicit PG defaults only for PG declarations.
                         // The hidden availability flag makes unknown legacy projections refuse.
                         let known = Value::Text(f.attributes.is_some().to_string());
                         let attrs = f.attributes.unwrap_or_default();
-                        vec![
+                        Ok(vec![
                             Value::Signed(f.oid),
                             Value::Text(f.name),
                             f.can_login
@@ -4146,9 +4298,9 @@ impl CatalogQuery {
                             attrs
                                 .connection_limit
                                 .map_or(Value::Null, |v| Value::Signed(v.into())),
-                        ]
+                        ])
                     })
-                    .collect()
+                    .collect::<ConnResult<Vec<_>>>()?
             }
             "pg_depend" => sequence_dependency_rows(
                 snapshot
@@ -4520,8 +4672,9 @@ impl CatalogQuery {
                 })?;
                 let schemas = snapshot.AllSchemas();
                 if name == "pg_class" {
-                    let mut rows = class_rows(snapshot.as_ref(), database)?;
+                    let mut rows = class_rows_with_cancel(snapshot.as_ref(), database, cancel)?;
                     for model in context.pg_local_temporary_models()? {
+                        check_catalog_cancel(cancel)?;
                         let (namespace, label) = model
                             .PostgreSQLNamespace
                             .as_ref()
@@ -4537,7 +4690,7 @@ impl CatalogQuery {
                     }
                     rows
                 } else if name == "pg_namespace" {
-                    namespace_rows_for_context(context, snapshot.as_ref(), database)?
+                    namespace_rows_for_context(context, snapshot.as_ref(), database, cancel)?
                 } else {
                     let facts = execution
                         .database_facts()?
@@ -4560,6 +4713,7 @@ impl CatalogQuery {
                                 ))
                         })
                         .map(|schema| {
+                            check_catalog_cancel(cancel)?;
                             // Both projections refer to the same native database object.
                             let oid = namespace_oid(schema.id).map_err(|_| {
                                 database_identity_unavailable(
@@ -4645,6 +4799,7 @@ impl CatalogQuery {
         };
         if name == "pg_attribute" {
             for column in SYSTEM_CATALOG_ATTRIBUTES {
+                check_catalog_cancel(cancel)?;
                 let oid = crate::pg_oid::SYSTEM_RELATIONS
                     .iter()
                     .find(|(relation, _)| *relation == column.relation)
@@ -7129,7 +7284,15 @@ impl CatalogQuery {
         let database = execution.database.as_str();
         let snapshot = execution.snapshot.as_deref();
         let mut selected = Vec::new();
-        for row in rows {
+        for (row_index, row) in rows.into_iter().enumerate() {
+            #[cfg(test)]
+            maybe_pause_catalog_traversal_barrier(
+                database,
+                CatalogTraversalBarrierStage::FilterProjection,
+                &self.select.from.name,
+                row_index,
+                execution.cancel,
+            );
             check_catalog_cancel(execution.cancel)?;
             if let Some(filter) = &self.select.filter {
                 if !matches!(self.evaluate(filter, &row, execution)?, Value::Text(s) if s == "true")
@@ -7366,6 +7529,7 @@ impl CatalogQuery {
         projected
             .into_iter()
             .map(|row| {
+                check_catalog_cancel(execution.cancel)?;
                 row.into_iter()
                     .zip(&self.select.projections)
                     .map(|(value, projection)| {
@@ -8048,6 +8212,15 @@ pub(crate) fn class_rows(
     snapshot: &dyn astersql_infoschema::InfoSchema,
     database: &str,
 ) -> ConnResult<Vec<Vec<Value>>> {
+    class_rows_with_cancel(snapshot, database, &CancellationToken::new())
+}
+
+fn class_rows_with_cancel(
+    snapshot: &dyn astersql_infoschema::InfoSchema,
+    database: &str,
+    cancel: &CancellationToken,
+) -> ConnResult<Vec<Vec<Value>>> {
+    check_catalog_cancel(cancel)?;
     let mut rows: Vec<_> = crate::pg_oid::SYSTEM_RELATIONS
         .iter()
         .map(|(name, oid)| {
@@ -8071,6 +8244,7 @@ pub(crate) fn class_rows(
     // retain their separate 22003 numeric-overflow contract.
     let namespace =
         crate::pg_oid::namespace_oid(schema.id).map_err(|_| ConnError::UnsupportedCommand(0))?;
+    let mut user_tables_seen = 0usize;
     for table in snapshot
         .SchemaTableInfos(&schema.name)
         .map_err(|e| ConnError::Session(e.to_string()))?
@@ -8082,6 +8256,16 @@ pub(crate) fn class_rows(
         if model.State != astersql_meta_model::StatePublic {
             continue;
         }
+        #[cfg(test)]
+        maybe_pause_catalog_traversal_barrier(
+            database,
+            CatalogTraversalBarrierStage::ProviderScan,
+            "pg_class",
+            user_tables_seen,
+            cancel,
+        );
+        check_catalog_cancel(cancel)?;
+        user_tables_seen += 1;
         let namespace = model
             .PostgreSQLNamespace
             .as_ref()
@@ -8148,6 +8332,7 @@ pub(crate) fn class_rows(
         }
         rows.push(relation);
         for index in &indexes {
+            check_catalog_cancel(cancel)?;
             if index.State == astersql_meta_model::StatePublic {
                 let mut relation = class_row(
                     crate::pg_oid::index_oid(model.ID, index.ID)
@@ -11695,26 +11880,32 @@ pub(crate) fn namespace_names(context: &dyn TiDBContext) -> ConnResult<Vec<Strin
     let snapshot = context
         .schema_snapshot()
         .ok_or_else(|| ConnError::Session("schema snapshot is unavailable".into()))?;
-    Ok(
-        namespace_rows_for_context(context, snapshot.as_ref(), database)?
-            .into_iter()
-            .filter_map(|row| match row.into_iter().nth(1) {
-                Some(Value::Text(name)) => Some(name),
-                _ => None,
-            })
-            .collect(),
-    )
+    Ok(namespace_rows_for_context(
+        context,
+        snapshot.as_ref(),
+        database,
+        &CancellationToken::new(),
+    )?
+    .into_iter()
+    .filter_map(|row| match row.into_iter().nth(1) {
+        Some(Value::Text(name)) => Some(name),
+        _ => None,
+    })
+    .collect())
 }
 
 fn namespace_rows_for_context(
     context: &dyn TiDBContext,
     snapshot: &dyn astersql_infoschema::InfoSchema,
     database: &str,
+    cancel: &CancellationToken,
 ) -> ConnResult<Vec<Vec<Value>>> {
+    check_catalog_cancel(cancel)?;
     if let Some(facts) = context.pg_namespace_facts() {
         return facts?
             .into_iter()
             .map(|fact| {
+                check_catalog_cancel(cancel)?;
                 let mut row = namespace_row(
                     if fact.name == "pg_catalog" {
                         11
