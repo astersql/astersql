@@ -4681,6 +4681,21 @@ impl ConcreteSession {
             .map(|(field, name)| {
                 let expr = field.Expr.as_ref()?;
                 if self.sql_dialect() == ast::SqlDialect::MySQL
+                    && let Some(tp) = super::control::mysql_cast_int_field_type(expr)
+                {
+                    return Some(ConcreteResultField {
+                        column: astersql_meta_model::ColumnInfo {
+                            FieldType: tp,
+                            ..Default::default()
+                        },
+                        column_as_name: ast::NewCIStr(name),
+                        table_name: Default::default(),
+                        table_as_name: Default::default(),
+                        db_name: Default::default(),
+                        column_origin: None,
+                    });
+                }
+                if self.sql_dialect() == ast::SqlDialect::MySQL
                     && matches!(expr.Kind, ast::ExprKind::Value(_))
                 {
                     return self.mysql_function_result_type(expr, &[]).ok().map(|tp| {

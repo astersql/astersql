@@ -2776,7 +2776,7 @@ impl ConcreteSession {
         };
 
         if !bindings.is_empty() {
-            use astersql_planner_core_operator_physicalop::{PointGetPlan, BatchPointGetPlan};
+            use astersql_planner_core_operator_physicalop::{BatchPointGetPlan, PointGetPlan};
             let point = if physical.as_any().is::<PointGetPlan>() {
                 physical.as_any_mut().downcast_mut::<PointGetPlan>()
             } else {
@@ -2815,7 +2815,7 @@ impl ConcreteSession {
                     )
                     .map_err(|e| SessionError::new(e.to_string()))?;
                     let ty = mask.GetType(ctx.GetEvalCtx());
-                    use astersql_parser_mysql::r#type::{TypeFloat, HasNotNullFlag};
+                    use astersql_parser_mysql::r#type::{HasNotNullFlag, TypeFloat};
                     if !ty.Equal(&column.FieldType)
                         || column.GetType() == TypeFloat
                         || HasNotNullFlag(ty.GetFlag()) != HasNotNullFlag(column.GetFlag())
@@ -3649,6 +3649,7 @@ pub(super) fn validate_function_visibility(
                             | "json_extract"
                             | "soundex"
                             | "tidb_version"
+                            | "version"
                     )
                     && astersql_expression::formal_registry::funcs
                         .get(&FnName.L)

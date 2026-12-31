@@ -170,6 +170,19 @@ fn owner_privilege_default() -> bool {
     true
 }
 
+pub(super) struct PgViewOwnerGuard<'a> {
+    session: &'a ConcreteSession,
+    active: bool,
+}
+
+impl Drop for PgViewOwnerGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.session.pg_view_owner_stack.borrow_mut().pop();
+        }
+    }
+}
+
 impl ConcreteSession {
     /// Keep connection-local path separate from the native current database.
     pub fn pg_search_path(&self, path: Vec<String>) {
@@ -178,12 +191,45 @@ impl ConcreteSession {
 
     // Authentication establishes the login identity. SET ROLE verifies shared
     // membership before replacing this actor; ACL evaluation also expands its closure.
+    // While expanding a PG SECURITY DEFINER view, the active view owner's identity
+    // takes precedence on the scoped stack.
     pub(super) fn pg_schema_identity(&self) -> String {
+        if let Some(owner) = self.pg_view_owner_stack.borrow().last() {
+            return owner.clone();
+        }
         self.active_roles
             .borrow()
             .first()
             .map(|r| r.Username.clone())
             .unwrap_or_else(|| self.login_user.clone().unwrap_or_else(|| "root".into()))
+    }
+
+    pub(super) fn enter_pg_view_owner(
+        &self,
+        owner_oid: Option<i64>,
+    ) -> SessionResult<PgViewOwnerGuard<'_>> {
+        let Some(owner_oid) = owner_oid else {
+            return Ok(PgViewOwnerGuard {
+                session: self,
+                active: false,
+            });
+        };
+        let actor = self.pg_schema_identity();
+        let roles = if actor == "root" {
+            self.pg_namespace_role_identities()?
+        } else {
+            self.pg_role_facts()?
+        };
+        let owner_name = roles
+            .iter()
+            .find(|r| r.oid == owner_oid)
+            .map(|r| r.name.clone())
+            .ok_or_else(|| namespace_error("42704", "role does not exist"))?;
+        self.pg_view_owner_stack.borrow_mut().push(owner_name);
+        Ok(PgViewOwnerGuard {
+            session: self,
+            active: true,
+        })
     }
 
     fn pg_namespaces(
@@ -1514,13 +1560,26 @@ impl ConcreteSession {
         name: &str,
         create: bool,
     ) -> SessionResult<String> {
-        if !create
-            && schema.is_none()
-            && self
-                .local_temporary_table(&self.current_database(), name)
-                .is_some()
-        {
-            return Ok(name.to_owned());
+        if !create {
+            let db = self.current_database();
+            let is_own_temp_schema = match schema {
+                None => true,
+                Some("pg_temp") => true,
+                Some(explicit) => self
+                    .state
+                    .borrow()
+                    .pg_temporary_namespaces
+                    .get(&db)
+                    .is_some_and(|(id, _)| explicit == format!("pg_temp_{id}")),
+            };
+            if is_own_temp_schema {
+                if self.local_temporary_table(&db, name).is_some() {
+                    return Ok(name.to_owned());
+                }
+                if schema.is_some() {
+                    return Err(namespace_error("42P01", "relation does not exist"));
+                }
+            }
         }
         let facts = self.pg_namespace_facts()?;
         let path = if let Some(schema) = schema {

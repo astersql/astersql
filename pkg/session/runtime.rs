@@ -63,7 +63,9 @@ mod dispatch;
 mod stats_json;
 pub use stats_json::table_stats_json;
 mod dml;
-pub use dml::pg_conflict_arbiter;
+pub use dml::{
+    PgCopyInColumn, PgCopyInTarget, PgCopyOutCell, PgCopyOutTarget, pg_conflict_arbiter,
+};
 mod dxf_session;
 mod explain_analyze;
 mod explain_query;

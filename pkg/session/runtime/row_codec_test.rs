@@ -804,3 +804,89 @@ fn pg_varchar_index_datum_keeps_declared_no_padding_collation() {
         assert_eq!(new, old, "C/UTF8 keys retain every byte: {value:?}");
     }
 }
+
+#[test]
+fn pg_varchar_unique_backfill_and_index_scan_bounds() {
+    let (domain, native) = super::CreateAnalyzeSession().unwrap();
+    native.pg_register_bootstrap_role().unwrap();
+    let mut pg = super::ConcreteSession::new_with_dialect(
+        domain.clone(),
+        astersql_parser_ast::SqlDialect::PostgreSQL,
+    );
+    pg.SetAuthenticatedUser("root".into(), false);
+    pg.pg_initialize_standard_schema().unwrap();
+    pg.execute("CREATE DATABASE pg_cmp_unit").unwrap();
+    pg.state
+        .borrow_mut()
+        .databases
+        .insert("pg_cmp_unit".to_owned());
+    pg.state.borrow_mut().current_database = "pg_cmp_unit".to_owned();
+    pg.session_vars.SetCurrentDB("pg_cmp_unit");
+
+    // Composite key ('a-', 1) vs ('a', -1) must not collide during UNIQUE backfill.
+    pg.execute("CREATE TABLE pg_cmp_t (id integer PRIMARY KEY, note varchar(30), k integer)")
+        .unwrap();
+    assert_eq!(
+        domain
+            .table_by_name("pg_cmp_unit", "pg_cmp_t")
+            .unwrap()
+            .Columns[1]
+            .GetCollate(),
+        "utf8mb4_0900_bin"
+    );
+    pg.execute(
+        "INSERT INTO pg_cmp_t VALUES (1,'a-',1),(2,'a',-1),(3,'10',3),(4,'2',4),(5,'A',5),(6,'a ',6),(7,'é',7),(8,NULL,8)",
+    )
+    .unwrap();
+    pg.execute("CREATE UNIQUE INDEX pg_cmp_uq_pair ON pg_cmp_t(note, k)")
+        .unwrap();
+    pg.execute("CREATE UNIQUE INDEX pg_cmp_uq_note ON pg_cmp_t(note)")
+        .unwrap();
+
+    let collect = |sql: &str| -> Vec<String> {
+        let mut sets = pg.execute(sql).unwrap();
+        let mut out = Vec::new();
+        while let Some(row) = sets[0].Next().unwrap() {
+            out.push(row[0].clone());
+        }
+        out
+    };
+
+    // Lexical C/UTF8 ordering ('10' < '2' < 'A' < 'a' < 'a ' < 'a-' < 'é' < NULL).
+    assert_eq!(
+        collect("SELECT id FROM pg_cmp_t ORDER BY note"),
+        vec!["3", "4", "5", "2", "6", "1", "7", "8"]
+    );
+    // LIMIT must not push down into KV forward scan when NULLS LAST disagrees with KV NULLS FIRST.
+    assert_eq!(
+        collect("SELECT id FROM pg_cmp_t ORDER BY note LIMIT 5"),
+        vec!["3", "4", "5", "2", "6"]
+    );
+    // Range scan with `<` must start at MinNotNull and exclude NULL rows.
+    assert_eq!(
+        collect("SELECT id FROM pg_cmp_t WHERE note < 'a ' ORDER BY note LIMIT 6"),
+        vec!["3", "4", "5", "2"]
+    );
+
+    // Duplicate backfill must fail before publishing the index.
+    pg.execute("CREATE TABLE pg_cmp_dup (id integer PRIMARY KEY, note varchar(30))")
+        .unwrap();
+    pg.execute("INSERT INTO pg_cmp_dup VALUES (1,'a'),(2,'a '),(3,'a ')")
+        .unwrap();
+    let err = pg
+        .execute("CREATE UNIQUE INDEX pg_cmp_dup_uq ON pg_cmp_dup(note)")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Duplicate entry"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !domain
+            .table_by_name("pg_cmp_unit", "pg_cmp_dup")
+            .unwrap()
+            .Indices
+            .iter()
+            .any(|index| index.Name.O == "pg_cmp_dup_uq")
+    );
+    domain.close();
+}

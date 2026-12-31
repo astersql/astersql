@@ -3598,7 +3598,8 @@ impl ConcreteSession {
                 {
                     continue;
                 }
-                let mut value = if strict_sql_mode
+                let mut value = if (strict_sql_mode
+                    || self.sql_dialect() == ast::SqlDialect::PostgreSQL)
                     && column.PostgreSQLIdentity.is_none()
                     && column.GetDefaultValue().is_none()
                     && !column.DefaultIsExpr
@@ -3609,6 +3610,7 @@ impl ConcreteSession {
                 }
                 .or_else(|| {
                     (!strict_sql_mode
+                        && self.sql_dialect() != ast::SqlDialect::PostgreSQL
                         && column.GetType() == astersql_parser_mysql::r#type::TypeTiDBVectorFloat32
                         && astersql_parser_mysql::r#type::HasNotNullFlag(column.GetFlag())
                         && column.GetDefaultValue().is_none())
@@ -3616,6 +3618,7 @@ impl ConcreteSession {
                 });
                 if value.is_none()
                     && !strict_sql_mode
+                    && self.sql_dialect() != ast::SqlDialect::PostgreSQL
                     && astersql_parser_mysql::r#type::HasNotNullFlag(column.GetFlag())
                 {
                     value = Some("0".to_owned());
@@ -3637,6 +3640,8 @@ impl ConcreteSession {
                     if plan.Ignore {
                         self.set_warning_with_code(1364, message);
                         value = Some("0".to_owned());
+                    } else if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
+                        return Err(super::query::pg_union_error(&message, "23502"));
                     } else {
                         return Err(SessionError::new(message));
                     }
@@ -6063,4 +6068,1747 @@ pub(super) fn pg_conflict_check_constraints(
         }
     }
     Ok(())
+}
+
+/// Resolved target column metadata for a PostgreSQL COPY IN session handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PgCopyInColumn {
+    pub name: String,
+    pub pg_oid: u32,
+    pub not_null: bool,
+}
+
+/// Prepared relation metadata returned when opening a PostgreSQL COPY IN handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PgCopyInTarget {
+    pub database: String,
+    pub physical_table: String,
+    pub columns: Vec<PgCopyInColumn>,
+}
+
+/// Active PostgreSQL COPY IN write handle stored inside the owning session.
+/// Accumulates validated typed rows (never SQL strings) and applies them
+/// atomically through `execute_relational_insert_with_load_counts` on finish.
+pub(super) struct PgCopyInHandle {
+    database: String,
+    physical_table: String,
+    display_table: String,
+    columns: Vec<(astersql_meta_model::ColumnInfo, u32)>,
+    staged_rows: Vec<Vec<ast::ExprNode>>,
+}
+
+fn pg_copy_in_cast_expr(
+    text: String,
+    field_type: u8,
+    function_type: ast::CastFunctionType,
+) -> ast::ExprNode {
+    ast::ExprNode {
+        Kind: ast::ExprKind::Cast {
+            Expr: Box::new(ast::NewValueExpr(text, "utf8mb4", "utf8mb4_bin")),
+            Tp: astersql_parser_types::NewFieldType(field_type),
+            FunctionType: function_type,
+            ExplicitCharSet: false,
+        },
+        ..Default::default()
+    }
+}
+
+fn pg_copy_in_column_oid(column: &astersql_meta_model::ColumnInfo) -> SessionResult<u32> {
+    use astersql_parser_mysql::r#type::*;
+    if column.FieldType.PostgreSQLArrayElement().is_some()
+        || column.FieldType.PostgreSQLRecordFields().is_some()
+    {
+        return Err(super::pg_schema::namespace_error(
+            "0A000",
+            &format!(
+                "COPY FROM STDIN is not supported for column \"{}\" of this type",
+                column.Name.O
+            ),
+        ));
+    }
+    if let Some(oid) = column.FieldType.PostgreSQLTextOid()
+        && matches!(oid, 25 | 1042 | 1043)
+    {
+        return Ok(oid);
+    }
+    let flags = column.GetFlag();
+    if flags & IsBooleanFlag != 0 {
+        return Ok(16);
+    }
+    let unsigned = HasUnsignedFlag(flags);
+    match column.GetType() {
+        TypeShort if !unsigned => Ok(21),
+        TypeLong if !unsigned => Ok(23),
+        TypeLonglong if !unsigned => Ok(20),
+        TypeFloat => Ok(700),
+        TypeDouble => Ok(701),
+        TypeNewDecimal => Ok(1700),
+        TypeDate | TypeNewDate => Ok(1082),
+        TypeDuration => Ok(1083),
+        TypeDatetime | TypeTimestamp => Ok(1114),
+        TypePgTimestampTz => Ok(1184),
+        TypePgInterval => Ok(1186),
+        TypePgJson => Ok(114),
+        TypePgJsonb => Ok(3802),
+        // Note: TypePgUuid (OID 2950) does not yet have row storage/scan support
+        // in row_codec.rs / relational_scan.rs, so reject it pre-G with 0A000
+        // rather than accepting G and failing in Datum::ConvertTo.
+        TypeVarchar | TypeVarString | TypeString | TypeBlob | TypeTinyBlob | TypeMediumBlob
+        | TypeLongBlob => {
+            if column.GetCharset() == "binary" {
+                Ok(17)
+            } else {
+                Ok(25)
+            }
+        }
+        _ => Err(super::pg_schema::namespace_error(
+            "0A000",
+            &format!(
+                "COPY FROM STDIN is not supported for column \"{}\" of this type",
+                column.Name.O
+            ),
+        )),
+    }
+}
+
+fn pg_copy_system_relation_rejection(table: &str) -> Option<(&'static str, String)> {
+    if matches!(
+        table,
+        "pg_indexes"
+            | "pg_settings"
+            | "pg_roles"
+            | "pg_user"
+            | "pg_shadow"
+            | "pg_views"
+            | "pg_tables"
+            | "pg_matviews"
+            | "pg_sequences"
+            | "pg_locks"
+            | "pg_stat_activity"
+    ) {
+        return Some(("42809", format!("cannot copy to view \"{table}\"")));
+    }
+    if super::pg_table::PG_SYSTEM_RELATIONS
+        .iter()
+        .any(|(name, _)| *name == table)
+    {
+        return Some((
+            "42501",
+            format!("permission denied: \"{table}\" is a system catalog"),
+        ));
+    }
+    None
+}
+
+fn pg_copy_is_information_schema_view(table: &str) -> bool {
+    matches!(
+        table,
+        "schemata"
+            | "tables"
+            | "views"
+            | "columns"
+            | "table_constraints"
+            | "key_column_usage"
+            | "referential_constraints"
+            | "constraint_column_usage"
+    )
+}
+
+impl ConcreteSession {
+    fn pg_has_index_named(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        name: &str,
+    ) -> SessionResult<bool> {
+        let facts = self.pg_namespace_facts()?;
+        let schemas: Vec<String> = if let Some(schema) = schema {
+            let Some(fact) = facts.iter().find(|f| f.name == schema && f.usage) else {
+                return Ok(false);
+            };
+            vec![fact.name.clone()]
+        } else {
+            let actor = self.pg_schema_identity();
+            self.state
+                .borrow()
+                .pg_search_path
+                .iter()
+                .filter_map(|entry| {
+                    let candidate = if entry == "$user" { &actor } else { entry };
+                    facts
+                        .iter()
+                        .find(|fact| fact.name == *candidate && fact.usage)
+                        .map(|fact| fact.name.clone())
+                })
+                .collect()
+        };
+        let snapshot = self.domain.info_schema();
+        let Ok(tables) = snapshot.SchemaTableInfos(&astersql_infoschema::CiString::new(database))
+        else {
+            return Ok(false);
+        };
+        for schema_name in schemas {
+            if schema_name == "pg_catalog" {
+                continue;
+            }
+            let Some(fact) = facts.iter().find(|f| f.name == schema_name) else {
+                continue;
+            };
+            let target_ns = if schema_name == "public" {
+                None
+            } else {
+                Some(fact.id)
+            };
+            for tbl in &tables {
+                let Some(model) = tbl.model_meta.as_ref() else {
+                    continue;
+                };
+                if model.State != astersql_meta_model::StatePublic {
+                    continue;
+                }
+                let model_ns = model.PostgreSQLNamespace.as_ref().map(|(id, _)| *id);
+                if model_ns != target_ns {
+                    continue;
+                }
+                if model.Indices.iter().any(|idx| {
+                    idx.State == astersql_meta_model::StatePublic && idx.Name.O == name
+                }) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Open a PostgreSQL COPY IN handle on this session after resolving the
+    /// relation, verifying object kind/columns/privileges/types before `G`.
+    pub fn pg_copy_in_begin(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+        table: &str,
+        columns: Option<&[(String, bool)]>,
+    ) -> SessionResult<PgCopyInTarget> {
+        *self.pg_copy_in.borrow_mut() = None;
+        self.begin_pg_date_statement();
+
+        let current_db = self.current_database();
+        if current_db.is_empty() {
+            return Err(super::pg_schema::namespace_error(
+                "3D000",
+                "no current database selected",
+            ));
+        }
+        if let Some(requested_db) = database
+            && requested_db != current_db
+        {
+            return Err(super::pg_schema::namespace_error(
+                "0A000",
+                "cross-database references are not implemented",
+            ));
+        }
+
+        if schema == Some("pg_catalog") {
+            let facts = self.pg_namespace_facts()?;
+            let fact = facts
+                .iter()
+                .find(|f| f.name == "pg_catalog")
+                .ok_or_else(|| {
+                    super::pg_schema::namespace_error("42P01", "relation does not exist")
+                })?;
+            if !fact.usage {
+                return Err(super::pg_schema::namespace_error(
+                    "42501",
+                    "permission denied for schema",
+                ));
+            }
+            if let Some((state, message)) = pg_copy_system_relation_rejection(table) {
+                return Err(super::pg_schema::namespace_error(state, &message));
+            }
+            return Err(super::pg_schema::namespace_error(
+                "42P01",
+                "relation does not exist",
+            ));
+        }
+
+        if schema == Some("information_schema") {
+            let facts = self.pg_namespace_facts()?;
+            let fact = facts
+                .iter()
+                .find(|f| f.name == "information_schema")
+                .ok_or_else(|| {
+                    super::pg_schema::namespace_error("42P01", "relation does not exist")
+                })?;
+            if !fact.usage {
+                return Err(super::pg_schema::namespace_error(
+                    "42501",
+                    "permission denied for schema",
+                ));
+            }
+            if pg_copy_is_information_schema_view(table) {
+                return Err(super::pg_schema::namespace_error(
+                    "42809",
+                    &format!("cannot copy to view \"{table}\""),
+                ));
+            }
+        }
+
+        let physical = match self.pg_bind_relation(schema, table, false) {
+            Ok(physical) => physical,
+            Err(error) => {
+                if error
+                    .pg_function_error()
+                    .is_some_and(|e| e.state == "42P01")
+                {
+                    if self.pg_has_index_named(&current_db, schema, table)? {
+                        return Err(super::pg_schema::namespace_error(
+                            "42809",
+                            &format!("cannot copy to non-table relation \"{table}\""),
+                        ));
+                    }
+                    if schema.is_none()
+                        && let Some((state, message)) = pg_copy_system_relation_rejection(table)
+                    {
+                        return Err(super::pg_schema::namespace_error(state, &message));
+                    }
+                }
+                return Err(error);
+            }
+        };
+
+        let table_info = self
+            .resolve_runtime_table(&current_db, &physical)
+            .ok_or_else(|| super::pg_schema::namespace_error("42P01", "relation does not exist"))?;
+        if table_info.IsView() || table_info.PostgreSQLView.is_some() {
+            return Err(super::pg_schema::namespace_error(
+                "42809",
+                &format!("cannot copy to view \"{table}\""),
+            ));
+        }
+        if table_info.Sequence.is_some() {
+            return Err(super::pg_schema::namespace_error(
+                "42809",
+                &format!("cannot copy to sequence \"{table}\""),
+            ));
+        }
+        if table_info.Partition.is_some() {
+            return Err(super::pg_schema::namespace_error(
+                "0A000",
+                &format!("COPY FROM STDIN is not supported for partitioned table \"{table}\""),
+            ));
+        }
+
+        let mut selected_columns = Vec::new();
+        if let Some(requested) = columns {
+            let mut seen = HashSet::new();
+            for (col_name, _quoted) in requested {
+                let col_info = table_info
+                    .Columns
+                    .iter()
+                    .find(|c| {
+                        c.State == astersql_meta_model::StatePublic
+                            && !c.Hidden
+                            && c.Name.O == *col_name
+                    })
+                    .ok_or_else(|| {
+                        super::pg_schema::namespace_error(
+                            "42703",
+                            &format!(
+                                "column \"{col_name}\" of relation \"{table}\" does not exist"
+                            ),
+                        )
+                    })?;
+                if col_info.IsGenerated() {
+                    return Err(super::pg_schema::namespace_error(
+                        "0A000",
+                        &format!("cannot copy to generated column \"{}\"", col_info.Name.O),
+                    ));
+                }
+                if !seen.insert(col_info.ID) {
+                    return Err(super::pg_schema::namespace_error(
+                        "42701",
+                        &format!("column \"{}\" specified more than once", col_info.Name.O),
+                    ));
+                }
+                selected_columns.push(col_info.clone());
+            }
+        } else {
+            for col_info in table_info.Columns.iter().filter(|c| {
+                c.State == astersql_meta_model::StatePublic && !c.Hidden && !c.IsGenerated()
+            }) {
+                selected_columns.push(col_info.clone());
+            }
+        }
+
+        // Enforce real PG table/column INSERT privileges before checking column
+        // capability gates and before emitting G.
+        if self.pg_table_model_access(&table_info, 1)? == Some(false) {
+            let col_names = selected_columns
+                .iter()
+                .map(|col| col.Name.O.clone())
+                .collect::<Vec<_>>();
+            if col_names.is_empty() || !self.pg_column_model_access(&table_info, &col_names, 1)? {
+                return Err(super::pg_schema::namespace_error(
+                    "42501",
+                    &format!("permission denied for table {table}"),
+                ));
+            }
+        }
+
+        let mut resolved = Vec::with_capacity(selected_columns.len());
+        for col_info in selected_columns {
+            let oid = pg_copy_in_column_oid(&col_info)?;
+            resolved.push((col_info, oid));
+        }
+
+        let target_columns = resolved
+            .iter()
+            .map(|(col, oid)| PgCopyInColumn {
+                name: col.Name.O.clone(),
+                pg_oid: *oid,
+                not_null: astersql_parser_mysql::r#type::HasNotNullFlag(col.GetFlag()),
+            })
+            .collect();
+
+        *self.pg_copy_in.borrow_mut() = Some(PgCopyInHandle {
+            database: current_db.clone(),
+            physical_table: physical.clone(),
+            display_table: table.to_owned(),
+            columns: resolved,
+            staged_rows: Vec::new(),
+        });
+
+        Ok(PgCopyInTarget {
+            database: current_db,
+            physical_table: physical,
+            columns: target_columns,
+        })
+    }
+
+    fn pg_copy_in_convert_cell(
+        &self,
+        table_name: &str,
+        column: &astersql_meta_model::ColumnInfo,
+        pg_oid: u32,
+        raw: Option<&str>,
+    ) -> SessionResult<ast::ExprNode> {
+        let Some(text) = raw else {
+            if astersql_parser_mysql::r#type::HasNotNullFlag(column.GetFlag()) {
+                return Err(super::pg_schema::namespace_error(
+                    "23502",
+                    &format!(
+                        "null value in column \"{}\" of relation \"{table_name}\" violates not-null constraint",
+                        column.Name.O
+                    ),
+                ));
+            }
+            return Ok(ast::ExprNode::NullValue());
+        };
+        if text.contains('\0') {
+            return Err(super::pg_schema::namespace_error(
+                "22021",
+                "invalid byte sequence for encoding \"UTF8\": 0x00",
+            ));
+        }
+        match pg_oid {
+            16 => {
+                let parsed = match text
+                    .trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "t" | "tr" | "tru" | "true" | "y" | "ye" | "yes" | "on" | "1" => true,
+                    "f" | "fa" | "fal" | "fals" | "false" | "n" | "no" | "of" | "off" | "0" => {
+                        false
+                    }
+                    _ => {
+                        return Err(super::pg_schema::namespace_error(
+                            "22P02",
+                            &format!("invalid input syntax for type boolean: \"{text}\""),
+                        ));
+                    }
+                };
+                Ok(ast::NewValueExpr(parsed, "utf8mb4", "utf8mb4_bin"))
+            }
+            21 => {
+                let value = astersql_expression::pg_cast_int2(Some(text))
+                    .map_err(|e| super::pg_schema::namespace_error(e.sqlstate(), &e.to_string()))?
+                    .expect("non-null int2");
+                Ok(ast::NewValueExpr(i64::from(value), "utf8mb4", "utf8mb4_bin"))
+            }
+            23 => {
+                let value = astersql_expression::pg_cast_int4(Some(text))
+                    .map_err(|e| super::pg_schema::namespace_error(e.sqlstate(), &e.to_string()))?
+                    .expect("non-null int4");
+                Ok(ast::NewValueExpr(i64::from(value), "utf8mb4", "utf8mb4_bin"))
+            }
+            20 => {
+                let value = astersql_expression::pg_cast_int8(Some(text))
+                    .map_err(|e| super::pg_schema::namespace_error(e.sqlstate(), &e.to_string()))?
+                    .expect("non-null int8");
+                Ok(ast::NewValueExpr(value, "utf8mb4", "utf8mb4_bin"))
+            }
+            700 => {
+                let value = astersql_expression::pg_cast_float4(Some(text))
+                    .map_err(|e| super::pg_schema::namespace_error(e.sqlstate(), &e.to_string()))?
+                    .expect("non-null float4");
+                Ok(ast::NewValueExpr(value, "utf8mb4", "utf8mb4_bin"))
+            }
+            701 => {
+                let value = astersql_expression::pg_cast_float8(Some(text))
+                    .map_err(|e| super::pg_schema::namespace_error(e.sqlstate(), &e.to_string()))?
+                    .expect("non-null float8");
+                Ok(ast::NewValueExpr(value, "utf8mb4", "utf8mb4_bin"))
+            }
+            1700 => {
+                let numeric: astersql_types::pg_numeric::PgNumeric = text
+                    .parse()
+                    .map_err(|e: astersql_types::pg_numeric::PgNumericError| {
+                        super::pg_schema::namespace_error(e.sqlstate(), &e.to_string())
+                    })?;
+                Ok(ast::NewValueExpr(
+                    ast::ValueDatum::Decimal(numeric.to_string()),
+                    "utf8mb4",
+                    "utf8mb4_bin",
+                ))
+            }
+            25 | 1042 | 1043 => Ok(ast::NewValueExpr(
+                text.to_owned(),
+                "utf8mb4",
+                "utf8mb4_bin",
+            )),
+            17 => {
+                let bytes = astersql_types::pg_array::bytea_text_input(text.as_bytes())
+                    .map_err(|e| super::pg_schema::namespace_error(e.0, e.1))?;
+                Ok(ast::NewValueExpr(
+                    ast::ValueDatum::Bytes(bytes),
+                    "binary",
+                    "binary",
+                ))
+            }
+            1082 => {
+                let date_ctx = self.pg_date_context(None)?;
+                let date =
+                    astersql_types::pg_temporal::PgDate::parse_with_context(text, date_ctx)
+                        .map_err(|e| {
+                            super::pg_schema::namespace_error(e.sqlstate(), &e.to_string())
+                        })?;
+                Ok(ast::NewValueExpr(
+                    date.to_string(),
+                    "utf8mb4",
+                    "utf8mb4_bin",
+                ))
+            }
+            1083 => {
+                let time: astersql_types::pg_temporal::PgTime = text.parse().map_err(
+                    |e: astersql_types::pg_temporal::PgTemporalError| {
+                        super::pg_schema::namespace_error(e.sqlstate(), &e.to_string())
+                    },
+                )?;
+                Ok(ast::NewValueExpr(
+                    time.to_string(),
+                    "utf8mb4",
+                    "utf8mb4_bin",
+                ))
+            }
+            1114 => {
+                let date_ctx = self.pg_date_context(None)?;
+                let ts =
+                    astersql_types::pg_temporal::PgTimestamp::parse_with_context(text, date_ctx)
+                        .map_err(|e| {
+                            super::pg_schema::namespace_error(e.sqlstate(), &e.to_string())
+                        })?;
+                Ok(ast::NewValueExpr(ts.to_string(), "utf8mb4", "utf8mb4_bin"))
+            }
+            1184 => {
+                let ts = self.pg_timestamptz_input(text)?;
+                Ok(ast::NewValueExpr(ts.to_string(), "utf8mb4", "utf8mb4_bin"))
+            }
+            1186 => {
+                let interval: astersql_types::pg_temporal::PgInterval = text.parse().map_err(
+                    |e: astersql_types::pg_temporal::PgTemporalError| {
+                        super::pg_schema::namespace_error(e.sqlstate(), &e.to_string())
+                    },
+                )?;
+                Ok(ast::NewValueExpr(
+                    interval.to_string(),
+                    "utf8mb4",
+                    "utf8mb4_bin",
+                ))
+            }
+            2950 => {
+                let uuid: astersql_types::pg_uuid::PgUuid =
+                    text.parse().map_err(|e: astersql_types::pg_uuid::PgUuidError| {
+                        super::pg_schema::namespace_error(e.sqlstate(), &e.to_string())
+                    })?;
+                Ok(ast::NewValueExpr(
+                    uuid.to_string(),
+                    "utf8mb4",
+                    "utf8mb4_bin",
+                ))
+            }
+            114 => {
+                let json = astersql_types::pg_json::PgJson::from_bytes(text.as_bytes())
+                    .map_err(|e| super::pg_schema::namespace_error(e.sqlstate(), &e.to_string()))?;
+                Ok(ast::NewValueExpr(
+                    json.as_str().to_owned(),
+                    "utf8mb4",
+                    "utf8mb4_bin",
+                ))
+            }
+            3802 => {
+                let jsonb = astersql_types::pg_jsonb::PgJsonb::from_bytes(text.as_bytes())
+                    .map_err(|e| super::pg_schema::namespace_error(e.sqlstate(), &e.to_string()))?;
+                Ok(ast::NewValueExpr(
+                    jsonb.as_str().to_owned(),
+                    "utf8mb4",
+                    "utf8mb4_bin",
+                ))
+            }
+            _ => Err(super::pg_schema::namespace_error(
+                "0A000",
+                &format!(
+                    "COPY FROM STDIN is not supported for column \"{}\" of this type",
+                    column.Name.O
+                ),
+            )),
+        }
+    }
+
+    /// Validate and stage decoded COPY IN text rows into the active handle
+    /// without committing per packet. Any conversion error aborts the handle.
+    pub fn pg_copy_in_push_rows(&self, rows: &[Vec<Option<String>>]) -> SessionResult<()> {
+        let (display_table, columns) = {
+            let guard = self.pg_copy_in.borrow();
+            let Some(handle) = guard.as_ref() else {
+                return Err(super::pg_schema::namespace_error(
+                    "XX000",
+                    "no active PostgreSQL COPY IN handle",
+                ));
+            };
+            (handle.display_table.clone(), handle.columns.clone())
+        };
+
+        let mut converted_batch = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.len() != columns.len() {
+                *self.pg_copy_in.borrow_mut() = None;
+                let msg = if row.len() < columns.len() {
+                    format!(
+                        "missing data for column \"{}\"",
+                        columns[row.len()].0.Name.O
+                    )
+                } else {
+                    "extra data after last expected column".to_owned()
+                };
+                return Err(super::pg_schema::namespace_error("22P04", &msg));
+            }
+            let mut expr_row = Vec::with_capacity(columns.len());
+            for ((col_info, oid), cell) in columns.iter().zip(row.iter()) {
+                match self.pg_copy_in_convert_cell(&display_table, col_info, *oid, cell.as_deref())
+                {
+                    Ok(expr) => expr_row.push(expr),
+                    Err(error) => {
+                        *self.pg_copy_in.borrow_mut() = None;
+                        return Err(error);
+                    }
+                }
+            }
+            converted_batch.push(expr_row);
+        }
+
+        let mut guard = self.pg_copy_in.borrow_mut();
+        let Some(handle) = guard.as_mut() else {
+            return Err(super::pg_schema::namespace_error(
+                "XX000",
+                "no active PostgreSQL COPY IN handle",
+            ));
+        };
+        handle.staged_rows.extend(converted_batch);
+        Ok(())
+    }
+
+    fn pg_copy_in_convert_binary_cell(
+        &self,
+        table_name: &str,
+        column: &astersql_meta_model::ColumnInfo,
+        pg_oid: u32,
+        raw: Option<&[u8]>,
+    ) -> SessionResult<ast::ExprNode> {
+        let Some(bytes) = raw else {
+            if astersql_parser_mysql::r#type::HasNotNullFlag(column.GetFlag()) {
+                return Err(super::pg_schema::namespace_error(
+                    "23502",
+                    &format!(
+                        "null value in column \"{}\" of relation \"{table_name}\" violates not-null constraint",
+                        column.Name.O
+                    ),
+                ));
+            }
+            return Ok(ast::ExprNode::NullValue());
+        };
+        match pg_oid {
+            16 => match bytes {
+                [] => Err(super::pg_schema::namespace_error(
+                    "08P01",
+                    "insufficient data left in boolean field",
+                )),
+                [byte] => Ok(ast::NewValueExpr(*byte != 0, "utf8mb4", "utf8mb4_bin")),
+                _ => Err(super::pg_schema::namespace_error(
+                    "22P03",
+                    "incorrect binary data format",
+                )),
+            },
+            21 => {
+                if bytes.len() < 2 {
+                    return Err(super::pg_schema::namespace_error(
+                        "08P01",
+                        "insufficient data left in int2 field",
+                    ));
+                }
+                let arr: [u8; 2] = bytes.try_into().map_err(|_| {
+                    super::pg_schema::namespace_error("22P03", "incorrect binary data format")
+                })?;
+                let value = i16::from_be_bytes(arr);
+                Ok(ast::NewValueExpr(i64::from(value), "utf8mb4", "utf8mb4_bin"))
+            }
+            23 => {
+                if bytes.len() < 4 {
+                    return Err(super::pg_schema::namespace_error(
+                        "08P01",
+                        "insufficient data left in int4 field",
+                    ));
+                }
+                let arr: [u8; 4] = bytes.try_into().map_err(|_| {
+                    super::pg_schema::namespace_error("22P03", "incorrect binary data format")
+                })?;
+                let value = i32::from_be_bytes(arr);
+                Ok(ast::NewValueExpr(i64::from(value), "utf8mb4", "utf8mb4_bin"))
+            }
+            20 => {
+                if bytes.len() < 8 {
+                    return Err(super::pg_schema::namespace_error(
+                        "08P01",
+                        "insufficient data left in int8 field",
+                    ));
+                }
+                let arr: [u8; 8] = bytes.try_into().map_err(|_| {
+                    super::pg_schema::namespace_error("22P03", "incorrect binary data format")
+                })?;
+                let value = i64::from_be_bytes(arr);
+                Ok(ast::NewValueExpr(value, "utf8mb4", "utf8mb4_bin"))
+            }
+            700 => {
+                let bits = astersql_types::pg_array::float4_binary_input(bytes)
+                    .map_err(|(state, msg)| super::pg_schema::namespace_error(state, msg))?;
+                let value = f32::from_bits(bits);
+                if value.is_finite() && !(value == 0.0 && value.is_sign_negative()) {
+                    Ok(ast::NewValueExpr(value, "utf8mb4", "utf8mb4_bin"))
+                } else {
+                    Ok(pg_copy_in_cast_expr(
+                        astersql_types::pg_array::float4_text(bits),
+                        astersql_parser_mysql::r#type::TypeFloat,
+                        ast::CastFunctionType::PostgreSQLFloat4,
+                    ))
+                }
+            }
+            701 => {
+                let bits = astersql_types::pg_array::float8_binary_input(bytes)
+                    .map_err(|(state, msg)| super::pg_schema::namespace_error(state, msg))?;
+                let value = f64::from_bits(bits);
+                if value.is_finite() && !(value == 0.0 && value.is_sign_negative()) {
+                    Ok(ast::NewValueExpr(value, "utf8mb4", "utf8mb4_bin"))
+                } else {
+                    Ok(pg_copy_in_cast_expr(
+                        astersql_types::pg_array::float8_text(bits),
+                        astersql_parser_mysql::r#type::TypeDouble,
+                        ast::CastFunctionType::PostgreSQLFloat8,
+                    ))
+                }
+            }
+            1700 => {
+                let numeric = astersql_types::pg_numeric::PgNumeric::from_binary(bytes)
+                    .map_err(|e| super::pg_schema::namespace_error(e.sqlstate(), &e.to_string()))?;
+                Ok(ast::NewValueExpr(
+                    ast::ValueDatum::Decimal(numeric.to_string()),
+                    "utf8mb4",
+                    "utf8mb4_bin",
+                ))
+            }
+            25 | 1042 | 1043 => {
+                let text = std::str::from_utf8(bytes).map_err(|_| {
+                    super::pg_schema::namespace_error(
+                        "22021",
+                        "invalid byte sequence for encoding \"UTF8\"",
+                    )
+                })?;
+                if text.contains('\0') {
+                    return Err(super::pg_schema::namespace_error(
+                        "22021",
+                        "invalid byte sequence for encoding \"UTF8\": 0x00",
+                    ));
+                }
+                Ok(ast::NewValueExpr(
+                    text.to_owned(),
+                    "utf8mb4",
+                    "utf8mb4_bin",
+                ))
+            }
+            17 => Ok(ast::NewValueExpr(
+                ast::ValueDatum::Bytes(bytes.to_vec()),
+                "binary",
+                "binary",
+            )),
+            1082 => {
+                let date = astersql_types::pg_temporal::PgDate::from_binary(bytes)
+                    .map_err(|e| super::pg_schema::namespace_error(e.sqlstate(), &e.to_string()))?;
+                Ok(pg_copy_in_cast_expr(
+                    date.to_string(),
+                    astersql_parser_mysql::r#type::TypeDate,
+                    ast::CastFunctionType::Cast,
+                ))
+            }
+            1083 => {
+                let time = astersql_types::pg_temporal::PgTime::from_binary(bytes)
+                    .map_err(|e| super::pg_schema::namespace_error(e.sqlstate(), &e.to_string()))?
+                    .round_precision(column.GetDecimal());
+                Ok(ast::NewValueExpr(
+                    time.to_string(),
+                    "utf8mb4",
+                    "utf8mb4_bin",
+                ))
+            }
+            1114 => {
+                let ts = astersql_types::pg_temporal::PgTimestamp::from_binary(bytes)
+                    .and_then(|v| v.round_precision(column.GetDecimal()))
+                    .map_err(|e| super::pg_schema::namespace_error(e.sqlstate(), &e.to_string()))?;
+                Ok(pg_copy_in_cast_expr(
+                    ts.to_string(),
+                    astersql_parser_mysql::r#type::TypeDatetime,
+                    ast::CastFunctionType::Cast,
+                ))
+            }
+            1184 => {
+                let ts = astersql_types::pg_temporal::PgTimestampTz::from_binary(bytes)
+                    .and_then(|v| v.round_precision(column.GetDecimal()))
+                    .map_err(|e| super::pg_schema::namespace_error(e.sqlstate(), &e.to_string()))?;
+                Ok(pg_copy_in_cast_expr(
+                    ts.to_string(),
+                    astersql_parser_mysql::r#type::TypePgTimestampTz,
+                    ast::CastFunctionType::Cast,
+                ))
+            }
+            1186 => {
+                let interval = astersql_types::pg_temporal::PgInterval::from_binary(bytes)
+                    .and_then(|v| v.apply_typmod(column.GetFlen(), column.GetDecimal()))
+                    .map_err(|e| super::pg_schema::namespace_error(e.sqlstate(), &e.to_string()))?;
+                Ok(pg_copy_in_cast_expr(
+                    interval.to_string(),
+                    astersql_parser_mysql::r#type::TypePgInterval,
+                    ast::CastFunctionType::Cast,
+                ))
+            }
+            114 => {
+                let json = astersql_types::pg_json::PgJson::from_bytes(bytes)
+                    .map_err(|e| super::pg_schema::namespace_error(e.sqlstate(), &e.to_string()))?;
+                Ok(ast::NewValueExpr(
+                    json.as_str().to_owned(),
+                    "utf8mb4",
+                    "utf8mb4_bin",
+                ))
+            }
+            3802 => {
+                let Some((&version, document)) = bytes.split_first() else {
+                    return Err(super::pg_schema::namespace_error(
+                        "08P01",
+                        "insufficient data left in JSONB field",
+                    ));
+                };
+                if version != 1 {
+                    return Err(super::pg_schema::namespace_error(
+                        "XX000",
+                        &format!("unsupported jsonb version number {version}"),
+                    ));
+                }
+                let jsonb = astersql_types::pg_jsonb::PgJsonb::from_bytes(document)
+                    .map_err(|e| super::pg_schema::namespace_error(e.sqlstate(), &e.to_string()))?;
+                Ok(ast::NewValueExpr(
+                    jsonb.as_str().to_owned(),
+                    "utf8mb4",
+                    "utf8mb4_bin",
+                ))
+            }
+            _ => Err(super::pg_schema::namespace_error(
+                "0A000",
+                &format!(
+                    "COPY FROM STDIN is not supported for column \"{}\" of this type",
+                    column.Name.O
+                ),
+            )),
+        }
+    }
+
+    /// Validate and stage decoded COPY IN binary rows into the active handle
+    /// without committing per packet or falling back to text codecs.
+    /// Any conversion error aborts the handle.
+    pub fn pg_copy_in_push_binary_rows(
+        &self,
+        rows: &[Vec<Option<Vec<u8>>>],
+    ) -> SessionResult<()> {
+        let (display_table, columns) = {
+            let guard = self.pg_copy_in.borrow();
+            let Some(handle) = guard.as_ref() else {
+                return Err(super::pg_schema::namespace_error(
+                    "XX000",
+                    "no active PostgreSQL COPY IN handle",
+                ));
+            };
+            (handle.display_table.clone(), handle.columns.clone())
+        };
+
+        let mut converted_batch = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.len() != columns.len() {
+                *self.pg_copy_in.borrow_mut() = None;
+                return Err(super::pg_schema::namespace_error(
+                    "22P04",
+                    &format!(
+                        "row field count is {}, expected {}",
+                        row.len(),
+                        columns.len()
+                    ),
+                ));
+            }
+            let mut expr_row = Vec::with_capacity(columns.len());
+            for ((col_info, oid), cell) in columns.iter().zip(row.iter()) {
+                match self.pg_copy_in_convert_binary_cell(
+                    &display_table,
+                    col_info,
+                    *oid,
+                    cell.as_deref(),
+                ) {
+                    Ok(expr) => expr_row.push(expr),
+                    Err(error) => {
+                        *self.pg_copy_in.borrow_mut() = None;
+                        return Err(error);
+                    }
+                }
+            }
+            converted_batch.push(expr_row);
+        }
+
+        let mut guard = self.pg_copy_in.borrow_mut();
+        let Some(handle) = guard.as_mut() else {
+            return Err(super::pg_schema::namespace_error(
+                "XX000",
+                "no active PostgreSQL COPY IN handle",
+            ));
+        };
+        handle.staged_rows.extend(converted_batch);
+        Ok(())
+    }
+
+    /// Atomically apply all staged COPY IN rows through `execute_relational_insert_with_load_counts`.
+    pub fn pg_copy_in_finish(&self) -> SessionResult<u64> {
+        let Some(handle) = self.pg_copy_in.borrow_mut().take() else {
+            return Err(super::pg_schema::namespace_error(
+                "XX000",
+                "no active PostgreSQL COPY IN handle",
+            ));
+        };
+        if self.sql_killer.HandleSignal().is_err() {
+            return Err(SessionError::new("Query execution was interrupted"));
+        }
+        if self.state.borrow().transaction_stale_read_ts.is_some() {
+            return Err(SessionError::new(
+                "cannot execute write statement in a read-only staleness transaction",
+            ));
+        }
+        if handle.staged_rows.is_empty() {
+            return Ok(0);
+        }
+        let table_refs = ast::TableRefsClause {
+            TableRefs: ast::Join {
+                Left: Some(Box::new(ast::ResultSetNode::TableSource(
+                    ast::TableSource {
+                        Source: ast::TableName {
+                            Schema: ast::NewCIStr(handle.database),
+                            Name: ast::NewCIStr(handle.physical_table.clone()),
+                            PostgreSQLParts: vec![ast::PostgreSQLIdentifier {
+                                Original: handle.physical_table.clone(),
+                                Decoded: handle.physical_table.clone(),
+                                Quoted: true,
+                                Lookup: handle.physical_table,
+                                Span: (0, 0),
+                            }],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ))),
+                ..Default::default()
+            },
+        };
+        let insert_columns = handle
+            .columns
+            .iter()
+            .map(|(col, _)| ast::ColumnName {
+                Name: col.Name.clone(),
+                PostgreSQLParts: vec![ast::PostgreSQLIdentifier {
+                    Original: col.Name.O.clone(),
+                    Decoded: col.Name.O.clone(),
+                    Quoted: true,
+                    Lookup: col.Name.L.clone(),
+                    Span: (0, 0),
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let insert = ast::InsertStmt {
+            Table: Some(table_refs),
+            Columns: insert_columns,
+            Lists: handle.staged_rows,
+            PostgreSQLOverrideSystem: true,
+            ..Default::default()
+        };
+        let plan = crate::dml_runtime::PlanInsert(&insert)?;
+        let (copied_rows, _) =
+            self.execute_relational_insert_with_load_counts(&insert, plan, false, None, None)?;
+        Ok(copied_rows)
+    }
+
+    /// Release any active COPY IN handle without applying staged rows.
+    pub fn pg_copy_in_abort(&self) {
+        *self.pg_copy_in.borrow_mut() = None;
+    }
+}
+
+/// Single cell read by a PostgreSQL COPY OUT streaming session handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PgCopyOutCell {
+    Null,
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+/// Prepared relation metadata returned when opening a PostgreSQL COPY OUT handle.
+#[derive(Clone, Debug)]
+pub struct PgCopyOutTarget {
+    pub database: String,
+    pub physical_table: String,
+    pub fields: Vec<ConcreteResultField>,
+}
+
+enum PgCopyOutSnapshot {
+    /// Fixed MVCC snapshot version (autocommit statement snapshot, stale/explicit
+    /// read_ts, or read-only READ-COMMITTED statement snapshot).
+    Version(kv::Version),
+    /// Active REPEATABLE-READ transaction (`state.transaction.as_ref()` merges
+    /// the transaction snapshot with its local write buffer).
+    ActiveTransaction,
+    /// Active READ-COMMITTED transaction with local writes in this table's
+    /// record ranges: streams from the statement's latest snapshot version while
+    /// merging the transaction's local mem-buffer delta (empty value = tombstone).
+    ReadCommittedOverlay {
+        version: kv::Version,
+        local_writes: BTreeMap<Vec<u8>, Vec<u8>>,
+    },
+}
+
+/// Active PostgreSQL COPY OUT streaming read handle owned by the session.
+/// Reads real rows incrementally in bounded KV cursor chunks without
+/// materializing the full table.
+pub(super) struct PgCopyOutHandle {
+    table: astersql_meta_model::TableInfo,
+    fields: HashMap<i64, Box<astersql_tablecodec::types::FieldType>>,
+    selected_columns: Vec<astersql_meta_model::ColumnInfo>,
+    ranges: VecDeque<(kv::Key, kv::Key)>,
+    snapshot: PgCopyOutSnapshot,
+}
+
+fn pg_copy_out_system_relation_rejection(table: &str) -> Option<(&'static str, String)> {
+    if matches!(
+        table,
+        "pg_indexes"
+            | "pg_settings"
+            | "pg_roles"
+            | "pg_user"
+            | "pg_shadow"
+            | "pg_views"
+            | "pg_tables"
+            | "pg_matviews"
+            | "pg_sequences"
+            | "pg_locks"
+            | "pg_stat_activity"
+    ) {
+        return Some(("42809", format!("cannot copy from view \"{table}\"")));
+    }
+    if super::pg_table::PG_SYSTEM_RELATIONS
+        .iter()
+        .any(|(name, _)| *name == table)
+    {
+        return Some((
+            "0A000",
+            format!("COPY TO STDOUT from system catalog \"{table}\" is not supported"),
+        ));
+    }
+    None
+}
+
+fn read_copy_out_chunk_from_retriever(
+    retriever: &dyn kv::Retriever,
+    ranges: &mut VecDeque<(kv::Key, kv::Key)>,
+    limit: usize,
+) -> SessionResult<Vec<(kv::Key, Vec<u8>)>> {
+    let mut out = Vec::with_capacity(limit.min(256));
+    while out.len() < limit {
+        let Some((lower, upper)) = ranges.front_mut() else {
+            break;
+        };
+        if lower.Cmp(upper) >= 0 {
+            ranges.pop_front();
+            continue;
+        }
+        let mut iterator = retriever
+            .Iter(lower.clone(), Some(upper.clone()))
+            .map_err(|error| session_error("scan COPY TO rows", error))?;
+        let mut exhausted_range = true;
+        let mut last_key: Option<kv::Key> = None;
+        while iterator.Valid() {
+            let key = iterator.Key();
+            let val = iterator.Value();
+            last_key = Some(key.clone());
+            out.push((key, val));
+            if out.len() >= limit {
+                exhausted_range = false;
+                break;
+            }
+            if let Err(error) = iterator.Next() {
+                iterator.Close();
+                return Err(session_error("advance COPY TO rows", error));
+            }
+        }
+        iterator.Close();
+        if exhausted_range {
+            ranges.pop_front();
+        } else if let Some(key) = last_key {
+            *lower = key.Next();
+        } else {
+            ranges.pop_front();
+        }
+    }
+    Ok(out)
+}
+
+fn read_copy_out_chunk_rc_overlay(
+    snapshot: &dyn kv::Retriever,
+    local_writes: &BTreeMap<Vec<u8>, Vec<u8>>,
+    ranges: &mut VecDeque<(kv::Key, kv::Key)>,
+    limit: usize,
+) -> SessionResult<Vec<(kv::Key, Vec<u8>)>> {
+    let mut out = Vec::with_capacity(limit.min(256));
+    while out.len() < limit {
+        let Some((lower, upper)) = ranges.front_mut() else {
+            break;
+        };
+        if lower.Cmp(upper) >= 0 {
+            ranges.pop_front();
+            continue;
+        }
+        let mut snap_iter = snapshot
+            .Iter(lower.clone(), Some(upper.clone()))
+            .map_err(|error| session_error("scan COPY TO RC snapshot rows", error))?;
+        let mut local_iter = local_writes
+            .range(lower.0.clone()..upper.0.clone())
+            .peekable();
+        let mut exhausted_range = true;
+        let mut last_key: Option<kv::Key> = None;
+        while out.len() < limit {
+            let snap_valid = snap_iter.Valid();
+            let local_peek = local_iter.peek().copied();
+            match (snap_valid, local_peek) {
+                (false, None) => break,
+                (true, None) => {
+                    let key = snap_iter.Key();
+                    let val = snap_iter.Value();
+                    last_key = Some(key.clone());
+                    out.push((key, val));
+                    if out.len() >= limit {
+                        exhausted_range = false;
+                        break;
+                    }
+                    if let Err(error) = snap_iter.Next() {
+                        snap_iter.Close();
+                        return Err(session_error("advance COPY TO RC snapshot rows", error));
+                    }
+                }
+                (false, Some((lk, lv))) => {
+                    local_iter.next();
+                    if !lv.is_empty() {
+                        let key = kv::Key(lk.clone());
+                        last_key = Some(key.clone());
+                        out.push((key, lv.clone()));
+                        if out.len() >= limit {
+                            exhausted_range = false;
+                            break;
+                        }
+                    }
+                }
+                (true, Some((lk, lv))) => {
+                    let sk = snap_iter.Key();
+                    match lk.as_slice().cmp(sk.0.as_slice()) {
+                        std::cmp::Ordering::Less => {
+                            local_iter.next();
+                            if !lv.is_empty() {
+                                let key = kv::Key(lk.clone());
+                                last_key = Some(key.clone());
+                                out.push((key, lv.clone()));
+                                if out.len() >= limit {
+                                    exhausted_range = false;
+                                    break;
+                                }
+                            }
+                        }
+                        std::cmp::Ordering::Equal => {
+                            local_iter.next();
+                            if let Err(error) = snap_iter.Next() {
+                                snap_iter.Close();
+                                return Err(session_error(
+                                    "advance COPY TO RC snapshot rows",
+                                    error,
+                                ));
+                            }
+                            if !lv.is_empty() {
+                                let key = kv::Key(lk.clone());
+                                last_key = Some(key.clone());
+                                out.push((key, lv.clone()));
+                                if out.len() >= limit {
+                                    exhausted_range = false;
+                                    break;
+                                }
+                            }
+                        }
+                        std::cmp::Ordering::Greater => {
+                            let sv = snap_iter.Value();
+                            last_key = Some(sk.clone());
+                            out.push((sk, sv));
+                            if out.len() >= limit {
+                                exhausted_range = false;
+                                break;
+                            }
+                            if let Err(error) = snap_iter.Next() {
+                                snap_iter.Close();
+                                return Err(session_error(
+                                    "advance COPY TO RC snapshot rows",
+                                    error,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        snap_iter.Close();
+        if exhausted_range {
+            ranges.pop_front();
+        } else if let Some(key) = last_key {
+            *lower = key.Next();
+        } else {
+            ranges.pop_front();
+        }
+    }
+    Ok(out)
+}
+
+impl ConcreteSession {
+    /// Open a PostgreSQL COPY OUT streaming read handle after resolving the
+    /// relation, verifying object kind, columns, and SELECT privileges before `H`.
+    pub fn pg_copy_out_begin(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+        table: &str,
+        columns: Option<&[(String, bool)]>,
+    ) -> SessionResult<PgCopyOutTarget> {
+        *self.pg_copy_out.borrow_mut() = None;
+        self.sql_killer
+            .HandleSignal()
+            .map_err(|error| session_error("COPY TO interrupted", error))?;
+        self.begin_pg_date_statement();
+
+        let current_db = self.current_database();
+        if current_db.is_empty() {
+            return Err(super::pg_schema::namespace_error(
+                "3D000",
+                "no current database selected",
+            ));
+        }
+        if let Some(requested_db) = database
+            && requested_db != current_db
+        {
+            return Err(super::pg_schema::namespace_error(
+                "0A000",
+                "cross-database references are not implemented",
+            ));
+        }
+
+        if schema == Some("pg_catalog") {
+            let facts = self.pg_namespace_facts()?;
+            let fact = facts
+                .iter()
+                .find(|f| f.name == "pg_catalog")
+                .ok_or_else(|| {
+                    super::pg_schema::namespace_error("42P01", "relation does not exist")
+                })?;
+            if !fact.usage {
+                return Err(super::pg_schema::namespace_error(
+                    "42501",
+                    "permission denied for schema",
+                ));
+            }
+            if let Some((state, message)) = pg_copy_out_system_relation_rejection(table) {
+                return Err(super::pg_schema::namespace_error(state, &message));
+            }
+            return Err(super::pg_schema::namespace_error(
+                "42P01",
+                "relation does not exist",
+            ));
+        }
+
+        if schema == Some("information_schema") {
+            let facts = self.pg_namespace_facts()?;
+            let fact = facts
+                .iter()
+                .find(|f| f.name == "information_schema")
+                .ok_or_else(|| {
+                    super::pg_schema::namespace_error("42P01", "relation does not exist")
+                })?;
+            if !fact.usage {
+                return Err(super::pg_schema::namespace_error(
+                    "42501",
+                    "permission denied for schema",
+                ));
+            }
+            if pg_copy_is_information_schema_view(table) {
+                return Err(super::pg_schema::namespace_error(
+                    "42809",
+                    &format!("cannot copy from view \"{table}\""),
+                ));
+            }
+        }
+
+        let physical = match self.pg_bind_relation(schema, table, false) {
+            Ok(physical) => physical,
+            Err(error) => {
+                if error
+                    .pg_function_error()
+                    .is_some_and(|e| e.state == "42P01")
+                {
+                    if self.pg_has_index_named(&current_db, schema, table)? {
+                        return Err(super::pg_schema::namespace_error(
+                            "42809",
+                            &format!("cannot copy from non-table relation \"{table}\""),
+                        ));
+                    }
+                    if schema.is_none()
+                        && let Some((state, message)) = pg_copy_out_system_relation_rejection(table)
+                    {
+                        return Err(super::pg_schema::namespace_error(state, &message));
+                    }
+                }
+                return Err(error);
+            }
+        };
+
+        let table_info = self
+            .resolve_runtime_table(&current_db, &physical)
+            .ok_or_else(|| super::pg_schema::namespace_error("42P01", "relation does not exist"))?;
+        if table_info.IsView() || table_info.PostgreSQLView.is_some() {
+            return Err(super::pg_schema::namespace_error(
+                "42809",
+                &format!("cannot copy from view \"{table}\""),
+            ));
+        }
+        if table_info.Sequence.is_some() {
+            return Err(super::pg_schema::namespace_error(
+                "42809",
+                &format!("cannot copy from sequence \"{table}\""),
+            ));
+        }
+        if table_info.Partition.is_some() {
+            return Err(super::pg_schema::namespace_error(
+                "0A000",
+                &format!("COPY TO STDOUT is not supported for partitioned table \"{table}\""),
+            ));
+        }
+
+        let mut selected_columns = Vec::new();
+        if let Some(requested) = columns {
+            let mut seen = HashSet::new();
+            for (col_name, _quoted) in requested {
+                let col_info = table_info
+                    .Columns
+                    .iter()
+                    .find(|c| {
+                        c.State == astersql_meta_model::StatePublic
+                            && !c.Hidden
+                            && c.Name.O == *col_name
+                    })
+                    .ok_or_else(|| {
+                        super::pg_schema::namespace_error(
+                            "42703",
+                            &format!(
+                                "column \"{col_name}\" of relation \"{table}\" does not exist"
+                            ),
+                        )
+                    })?;
+                if !seen.insert(col_info.ID) {
+                    return Err(super::pg_schema::namespace_error(
+                        "42701",
+                        &format!("column \"{}\" specified more than once", col_info.Name.O),
+                    ));
+                }
+                selected_columns.push(col_info.clone());
+            }
+        } else {
+            for col_info in table_info.Columns.iter().filter(|c| {
+                c.State == astersql_meta_model::StatePublic && !c.Hidden && !c.IsGenerated()
+            }) {
+                selected_columns.push(col_info.clone());
+            }
+        }
+
+        // Enforce real PG table/column SELECT privileges (bit 2) before checking
+        // generated-column / type-capability gates and before emitting H.
+        match self.pg_table_model_access(&table_info, 2)? {
+            Some(true) => {}
+            Some(false) => {
+                let col_names = selected_columns
+                    .iter()
+                    .map(|col| col.Name.O.clone())
+                    .collect::<Vec<_>>();
+                if col_names.is_empty()
+                    || !self.pg_column_model_access(&table_info, &col_names, 2)?
+                {
+                    return Err(super::pg_schema::namespace_error(
+                        "42501",
+                        &format!("permission denied for table {table}"),
+                    ));
+                }
+            }
+            None => {
+                if self.local_temporary_table(&current_db, &physical).is_some() {
+                    let owner = table_info.PostgreSQLOwner.ok_or_else(|| {
+                        super::pg_schema::namespace_error(
+                            "0A000",
+                            "temporary relation owner is unavailable",
+                        )
+                    })?;
+                    let facts = self.pg_role_facts()?;
+                    let actor = self.pg_schema_identity();
+                    let member = facts
+                        .iter()
+                        .find(|f| f.name == actor)
+                        .ok_or_else(|| {
+                            super::pg_schema::namespace_error("42704", "role does not exist")
+                        })?
+                        .oid;
+                    if actor != "root"
+                        && !super::pg_database::pg_role_reachable(&facts, member, owner, "USAGE")?
+                    {
+                        return Err(super::pg_schema::namespace_error(
+                            "42501",
+                            &format!("permission denied for table {table}"),
+                        ));
+                    }
+                } else if let (Some(user), Some(host)) = (
+                    self.login_user.as_deref(),
+                    self.authenticated_host.as_deref(),
+                ) {
+                    let privileges = runtime_privilege_handle(&self.domain).Get();
+                    let active_roles = self.active_roles.borrow();
+                    if !privileges.RequestVerification(
+                        &active_roles,
+                        user,
+                        host,
+                        &current_db,
+                        &physical,
+                        "",
+                        astersql_privilege_privileges::SelectPriv,
+                    ) {
+                        return Err(super::pg_schema::namespace_error(
+                            "42501",
+                            &format!("permission denied for table {table}"),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if columns.is_some() {
+            for col_info in &selected_columns {
+                if col_info.IsGenerated() {
+                    return Err(super::pg_schema::namespace_error(
+                        "0A000",
+                        &format!("cannot copy from generated column \"{}\"", col_info.Name.O),
+                    ));
+                }
+            }
+        }
+
+        let result_fields: Vec<ConcreteResultField> = selected_columns
+            .iter()
+            .map(|col_info| ConcreteResultField {
+                column_origin: relational_column_origin(&table_info, col_info),
+                column: col_info.clone(),
+                column_as_name: ast::NewCIStr(&col_info.Name.O),
+                table_name: table_info.Name.clone(),
+                table_as_name: table_info.Name.clone(),
+                db_name: ast::NewCIStr(&current_db),
+            })
+            .collect();
+
+        let ranges: VecDeque<(kv::Key, kv::Key)> = relational_row_scan_ranges(&table_info, None)
+            .into_iter()
+            .map(|(lower, upper, _)| (lower, upper))
+            .collect();
+
+        let snapshot = {
+            let state = self.state.borrow();
+            if let Some(read_ts) = state
+                .transaction_stale_read_ts
+                .or(state.snapshot_read_ts)
+                .or(state.session_stale_read_ts)
+                .or_else(|| {
+                    (state.enable_external_ts_read && state.external_read_ts != 0)
+                        .then_some(state.external_read_ts)
+                })
+            {
+                PgCopyOutSnapshot::Version(kv::NewVersion(read_ts))
+            } else if state.transaction.is_some()
+                && state
+                    .transaction_isolation
+                    .replace(['-', '_', ' '], "")
+                    .eq_ignore_ascii_case("READCOMMITTED")
+            {
+                drop(state);
+                let version = self
+                    .domain
+                    .storage()
+                    .with_storage(|store| self.latest_relational_version(store))?;
+                let state = self.state.borrow();
+                let mut local_writes = BTreeMap::new();
+                if let Some(transaction) = state.transaction.as_ref() {
+                    let buffer = transaction.GetMemBuffer();
+                    if buffer.Len() != 0 {
+                        // Extract ONLY the transaction's local mem-buffer delta
+                        // (including delete tombstones as empty Vec<u8>) rather
+                        // than calling `buffer.Iter`, which on mockstorage scans
+                        // the full start_ts snapshot merged with writes.
+                        buffer.InspectStage(kv::InvalidStagingHandle, &mut |key, _flags, value| {
+                            if ranges.iter().any(|(lower, upper)| {
+                                key.0.as_slice() >= lower.0.as_slice()
+                                    && key.0.as_slice() < upper.0.as_slice()
+                            }) {
+                                local_writes.insert(key.0, value);
+                            }
+                        });
+                    }
+                }
+                if local_writes.is_empty() {
+                    PgCopyOutSnapshot::Version(version)
+                } else {
+                    PgCopyOutSnapshot::ReadCommittedOverlay {
+                        version,
+                        local_writes,
+                    }
+                }
+            } else if state.transaction.is_some() {
+                PgCopyOutSnapshot::ActiveTransaction
+            } else {
+                drop(state);
+                let version = self.domain.storage().with_storage(|store| {
+                    store
+                        .CurrentVersion("global")
+                        .map_err(|error| session_error("get COPY TO snapshot version", error))
+                })?;
+                PgCopyOutSnapshot::Version(version)
+            }
+        };
+
+        let fields: HashMap<i64, Box<astersql_tablecodec::types::FieldType>> = table_info
+            .Columns
+            .iter()
+            .map(|column| (column.ID, Box::new(column.FieldType.clone())))
+            .collect();
+
+        *self.pg_copy_out.borrow_mut() = Some(PgCopyOutHandle {
+            table: table_info,
+            fields,
+            selected_columns,
+            ranges,
+            snapshot,
+        });
+
+        Ok(PgCopyOutTarget {
+            database: current_db,
+            physical_table: physical,
+            fields: result_fields,
+        })
+    }
+
+    fn decode_pg_copy_out_row(
+        &self,
+        table: &astersql_meta_model::TableInfo,
+        fields: &HashMap<i64, Box<astersql_tablecodec::types::FieldType>>,
+        selected_columns: &[astersql_meta_model::ColumnInfo],
+        key: kv::Key,
+        value: &[u8],
+    ) -> SessionResult<Vec<PgCopyOutCell>> {
+        let (_, handle) =
+            astersql_tablecodec::DecodeRecordKey(astersql_tablecodec::kv::Key(key.0))
+                .map_err(|error| session_error("decode COPY TO record key", error))?;
+        let (_, row) = decode_relational_row_value(table, fields, handle.as_ref(), value)?;
+        let mut cells = Vec::with_capacity(selected_columns.len());
+        for column in selected_columns {
+            let raw = row.get(&column.Name.L).and_then(Option::as_ref).cloned();
+            let cell = match raw {
+                None => PgCopyOutCell::Null,
+                Some(val) => {
+                    if column.GetType() == astersql_parser_mysql::r#type::TypePgTimestampTz {
+                        match self
+                            .pg_timestamptz_relational_value(Some(val), column.GetDecimal())?
+                        {
+                            Some(formatted) => PgCopyOutCell::Text(formatted),
+                            None => PgCopyOutCell::Null,
+                        }
+                    } else if is_binary_string_column(column) {
+                        let bytes =
+                            binary_runtime_bytes(&val).unwrap_or_else(|| val.into_bytes());
+                        PgCopyOutCell::Bytes(bytes)
+                    } else if column.GetType() == astersql_parser_mysql::r#type::TypeLong
+                        && column.FieldType.IsPostgreSQLDeclaration()
+                    {
+                        let n = astersql_expression::pg_cast_int4(Some(&val)).map_err(|error| {
+                            SessionError::with_source(
+                                error.to_string(),
+                                astersql_errors::SharedError::new(error),
+                            )
+                        })?;
+                        match n {
+                            Some(v) => PgCopyOutCell::Text(v.to_string()),
+                            None => PgCopyOutCell::Null,
+                        }
+                    } else if column.GetType() == astersql_parser_mysql::r#type::TypeBit {
+                        if let Some(hex) = val
+                            .strip_prefix("0x")
+                            .or_else(|| val.strip_prefix("0X"))
+                            && hex.len() % 2 == 0
+                            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                        {
+                            let bytes = hex
+                                .as_bytes()
+                                .chunks(2)
+                                .map(|chunk| {
+                                    let high = (chunk[0] as char).to_digit(16).unwrap_or(0);
+                                    let low = (chunk[1] as char).to_digit(16).unwrap_or(0);
+                                    ((high << 4) | low) as u8
+                                })
+                                .collect::<Vec<_>>();
+                            PgCopyOutCell::Text(String::from_utf8_lossy(&bytes).into_owned())
+                        } else {
+                            PgCopyOutCell::Text(val)
+                        }
+                    } else {
+                        PgCopyOutCell::Text(val)
+                    }
+                }
+            };
+            cells.push(cell);
+        }
+        Ok(cells)
+    }
+
+    /// Read the next bounded chunk of real rows from the active COPY OUT handle.
+    /// Returns an empty `Vec` once the table scan is exhausted and releases the handle.
+    pub fn pg_copy_out_next_batch(
+        &self,
+        max_rows: usize,
+    ) -> SessionResult<Vec<Vec<PgCopyOutCell>>> {
+        self.sql_killer
+            .HandleSignal()
+            .map_err(|error| session_error("COPY TO interrupted", error))?;
+        let Some(mut handle) = self.pg_copy_out.borrow_mut().take() else {
+            return Ok(Vec::new());
+        };
+        if handle.ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch_limit = max_rows.max(1);
+        let raw_entries = match &handle.snapshot {
+            PgCopyOutSnapshot::Version(version) => {
+                let version = *version;
+                self.domain.storage().with_storage(|store| {
+                    let snapshot = self.cached_table_snapshot(store, &handle.table, version);
+                    read_copy_out_chunk_from_retriever(
+                        snapshot.as_ref(),
+                        &mut handle.ranges,
+                        batch_limit,
+                    )
+                })?
+            }
+            PgCopyOutSnapshot::ActiveTransaction => {
+                let state = self.state.borrow();
+                let Some(transaction) = state.transaction.as_ref() else {
+                    return Err(SessionError::new(
+                        "COPY TO transaction is no longer active",
+                    ));
+                };
+                read_copy_out_chunk_from_retriever(
+                    transaction.as_ref(),
+                    &mut handle.ranges,
+                    batch_limit,
+                )?
+            }
+            PgCopyOutSnapshot::ReadCommittedOverlay {
+                version,
+                local_writes,
+            } => {
+                let version = *version;
+                self.domain.storage().with_storage(|store| {
+                    let snapshot = self.cached_table_snapshot(store, &handle.table, version);
+                    read_copy_out_chunk_rc_overlay(
+                        snapshot.as_ref(),
+                        local_writes,
+                        &mut handle.ranges,
+                        batch_limit,
+                    )
+                })?
+            }
+        };
+
+        let mut rows = Vec::with_capacity(raw_entries.len());
+        for (key, value) in raw_entries {
+            self.sql_killer
+                .HandleSignal()
+                .map_err(|error| session_error("COPY TO interrupted", error))?;
+            rows.push(self.decode_pg_copy_out_row(
+                &handle.table,
+                &handle.fields,
+                &handle.selected_columns,
+                key,
+                &value,
+            )?);
+        }
+
+        if !handle.ranges.is_empty() {
+            *self.pg_copy_out.borrow_mut() = Some(handle);
+        }
+        Ok(rows)
+    }
+
+    /// Release any active COPY OUT handle.
+    pub fn pg_copy_out_close(&self) {
+        *self.pg_copy_out.borrow_mut() = None;
+    }
 }

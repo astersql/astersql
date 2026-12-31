@@ -2400,45 +2400,103 @@ impl ConcreteSession {
             .domain
             .stats_table(database, table_name)
             .ok_or_else(|| SessionError::new(format!("unknown table {database}.{table_name}")))?;
-        let columns = constraint
+        let parts = constraint
             .Keys
             .iter()
             .map(|part| {
-                part.Column
-                    .as_ref()
-                    .map(|column| column.Name.L.clone())
-                    .ok_or_else(|| {
-                        SessionError::new(
-                            "UNIQUE expression index validation requires a materialized column",
-                        )
+                let column = part.Column.as_ref().ok_or_else(|| {
+                    SessionError::new(
+                        "UNIQUE expression index validation requires a materialized column",
+                    )
+                })?;
+                let matched = if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
+                    let lookup = column
+                        .PostgreSQLParts
+                        .last()
+                        .map_or(column.Name.O.as_str(), |segment| segment.Lookup.as_str());
+                    table.Columns.iter().find(|candidate| {
+                        candidate.Name.O == lookup
+                            && candidate.State == astersql_meta_model::StatePublic
+                            && !candidate.Hidden
                     })
+                } else {
+                    table
+                        .Columns
+                        .iter()
+                        .find(|candidate| candidate.Name.L == column.Name.L)
+                };
+                let row_key = matched
+                    .map(|candidate| candidate.Name.L.clone())
+                    .unwrap_or_else(|| column.Name.L.clone());
+                Ok((row_key, part.Length, matched))
             })
             .collect::<SessionResult<Vec<_>>>()?;
         let condition = constraint
             .Option
             .as_ref()
             .and_then(|option| option.Condition.as_ref());
+        let flags = self.dml_type_flags();
         let mut seen = HashSet::new();
         for (_, row) in self.scan_registered_table(&table)? {
             if condition.is_some_and(|expr| !row_matches_simple_where(&row, expr)) {
                 continue;
             }
-            let values = columns
-                .iter()
-                .map(|column| row.get(column).cloned().flatten())
-                .collect::<Vec<_>>();
-            if values.iter().any(Option::is_none) {
+            let mut datums = Vec::with_capacity(parts.len());
+            let mut display_values = Vec::with_capacity(parts.len());
+            let mut has_null = false;
+            for (row_key, length, column) in &parts {
+                let Some(value) = row.get(row_key).cloned().flatten() else {
+                    has_null = true;
+                    break;
+                };
+                display_values.push(value.clone());
+                let datum = if let Some(column) = column {
+                    let mut datum = if is_binary_string_column(column)
+                        && let Some(bytes) = binary_runtime_bytes(&value)
+                    {
+                        astersql_types::datum::NewBytesDatum(bytes)
+                    } else {
+                        runtime_value_to_datum(Some(&value), column, flags)?
+                    };
+                    if *length >= 0 {
+                        let limit = *length as usize;
+                        match datum.Kind() {
+                            astersql_types::datum::KindString => {
+                                let truncated: String =
+                                    datum.GetString().chars().take(limit).collect();
+                                datum = astersql_types::datum::NewCollationStringDatum(
+                                    truncated,
+                                    datum.Collation(),
+                                );
+                            }
+                            astersql_types::datum::KindBytes => {
+                                let mut bytes = datum.GetBytes();
+                                bytes.truncate(limit);
+                                datum = astersql_types::datum::NewBytesDatum(bytes);
+                            }
+                            _ => {}
+                        }
+                    }
+                    datum
+                } else {
+                    astersql_types::datum::NewStringDatum(value)
+                };
+                datums.push(datum);
+            }
+            if has_null {
                 if constraint.Tp == ast::ConstraintType::PrimaryKey {
                     return Err(SessionError::new("[ddl:1138]Invalid use of NULL value"));
                 }
                 continue;
             }
-            let key = values
-                .into_iter()
-                .map(Option::unwrap)
-                .collect::<Vec<_>>()
-                .join("-");
-            if !seen.insert(key.clone()) {
+            let encoded = astersql_tablecodec::codec::EncodeKey(
+                astersql_tablecodec::time::UTC,
+                Vec::new(),
+                datums,
+            )
+            .map_err(|error| session_error("encode unique index validation values", error))?;
+            if !seen.insert(encoded) {
+                let key = display_values.join("-");
                 return Err(SessionError::new(format!(
                     "[kv:1062]Duplicate entry '{key}' for key '{table_name}.{}'",
                     constraint.Name
@@ -5052,6 +5110,11 @@ impl ConcreteSession {
                         handled_additive_spec = true;
                         continue;
                     }
+                    let index_completion_xid = (self.sql_dialect() == ast::SqlDialect::PostgreSQL
+                        && table.ExactName
+                        && !prepared_index.IsColumnarIndex())
+                    .then(|| self.pg_transaction_xid())
+                    .transpose()?;
                     self.domain
                         .stage_pending_add_index(
                             database,
@@ -5085,9 +5148,7 @@ impl ConcreteSession {
                                     database,
                                     indexed_table.ID,
                                     index.ID,
-                                    (self.sql_dialect() == ast::SqlDialect::PostgreSQL)
-                                        .then(|| self.pg_transaction_xid())
-                                        .transpose()?,
+                                    index_completion_xid,
                                 )
                                 .map_err(|error| {
                                     session_error("publish synchronous index completion", error)

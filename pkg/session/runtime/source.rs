@@ -765,13 +765,18 @@ impl ConcreteSession {
                 ))
             })?;
         if let Some(view) = table.View.as_ref() {
-            if table.PostgreSQLView.is_some()
-                && !self.information_schema_table_visible(database, &table.Name.O)
-            {
-                return Err(super::pg_schema::namespace_error(
-                    "42501",
-                    "permission denied for view",
-                ));
+            if table.PostgreSQLView.is_some() {
+                let view_allowed = match self.pg_table_model_access(&table, 2)? {
+                    Some(true) => true,
+                    Some(false) => self.pg_column_model_access(&table, &[], 2)?,
+                    None => self.information_schema_table_visible(database, &table.Name.O),
+                };
+                if !view_allowed {
+                    return Err(super::pg_schema::namespace_error(
+                        "42501",
+                        "permission denied for view",
+                    ));
+                }
             }
             let bound_sql;
             let definition = if let Some(bound) = &table.PostgreSQLView {
@@ -808,7 +813,13 @@ impl ConcreteSession {
                 )
                 .map_err(|error| SessionError::with_source(error.to_string(), error))?;
             }
+            let _pg_view_owner = if table.PostgreSQLView.is_some() {
+                Some(self.enter_pg_view_owner(table.PostgreSQLOwner)?)
+            } else {
+                None
+            };
             let mut result = self.execute_insert_select_node(create.Select.as_ref())?;
+            drop(_pg_view_owner);
             let view_columns = if view.Cols.is_empty() {
                 table
                     .Columns
@@ -2227,7 +2238,7 @@ impl ConcreteSession {
                 .any(|expr| {
                     matches!(expr.Kind, ast::ExprKind::Like { .. })
                     || matches!(&expr.Kind, ast::ExprKind::Function { FnName, Schema, .. }
-                    if Schema.L.is_empty() && matches!(FnName.L.as_str(), "coalesce" | "nullif" | "ifnull" | "date_format" | "json_extract" | "soundex" | "tidb_version")) || matches!(&expr.Kind, ast::ExprKind::Binary { Op, .. } if matches!(Op.as_str(), "/" | "div" | "DIV"))
+                    if Schema.L.is_empty() && matches!(FnName.L.as_str(), "coalesce" | "nullif" | "ifnull" | "concat" | "date_format" | "json_extract" | "soundex" | "tidb_version")) || matches!(&expr.Kind, ast::ExprKind::Binary { Op, .. } if matches!(Op.as_str(), "/" | "div" | "DIV"))
                 }) {
             self.relational_select_source_fields(select)?
         } else {

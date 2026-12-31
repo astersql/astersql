@@ -765,6 +765,12 @@ pub struct ConcreteSessionInner {
     pub(super) cte_scopes: RefCell<Vec<HashMap<String, InsertSelectRows>>>,
     /// Immutable source rows shared by the bounded writable-CTE branches.
     pub(super) pg_move_read_view: RefCell<Option<(i64, Rc<Vec<RelationalRow>>)>>,
+    /// Active PostgreSQL COPY IN write handle owned by this session.
+    pub(super) pg_copy_in: RefCell<Option<super::dml::PgCopyInHandle>>,
+    /// Active PostgreSQL COPY OUT streaming read handle owned by this session.
+    pub(super) pg_copy_out: RefCell<Option<super::dml::PgCopyOutHandle>>,
+    /// Scoped view-owner identity overrides while expanding SECURITY DEFINER PG views.
+    pub(super) pg_view_owner_stack: RefCell<Vec<String>>,
     pub(crate) session_vars: Arc<astersql_sessionctx_variable::session::SessionVars>,
     /// Retain the Domain queue across statement contexts and SQL executions.
     pub(super) stats_sync_load: SessionStatsSyncLoadAdapter,
@@ -2055,6 +2061,9 @@ impl ConcreteSession {
                 mdl_policy_schemas: RefCell::new(HashMap::new()),
                 cte_scopes: RefCell::new(Vec::new()),
                 pg_move_read_view: RefCell::new(None),
+                pg_copy_in: RefCell::new(None),
+                pg_copy_out: RefCell::new(None),
+                pg_view_owner_stack: RefCell::new(Vec::new()),
                 import_files: RefCell::new(Default::default()),
                 session_vars: Arc::new(session_vars),
                 time_zone: RefCell::new(RuntimeTimeZone::Named(chrono_tz::UTC)),
@@ -4270,7 +4279,15 @@ impl ConcreteSession {
             if base.View.is_some() || base.Sequence.is_some() {
                 return Err(unsupported());
             }
-            if !self.information_schema_table_visible(&database, &base.Name.O) {
+            let view_source_allowed = match self.pg_table_model_access(&base, 2)? {
+                Some(true) => true,
+                Some(false) => {
+                    let cols = self.pg_select_columns_in_scope(select, source, &base);
+                    self.pg_column_model_access(&base, &cols, 2)?
+                }
+                None => self.information_schema_table_visible(&database, &base.Name.O),
+            };
+            if !view_source_allowed {
                 return Err(super::pg_schema::namespace_error(
                     "42501",
                     "permission denied for view source",

@@ -587,63 +587,93 @@ pub(super) fn table_name_parts(input: &str) -> SessionResult<Vec<String>> {
         }
     }
 }
-pub(super) fn pg_select_columns(
-    statement: &ast::SelectStmt,
-    table_source: &ast::TableSource,
-    model: &TableInfo,
-) -> Vec<String> {
-    struct References {
-        names: Vec<String>,
-        table: String,
-        alias: String,
-        all: bool,
+fn collect_from_join<'a>(
+    join: &'a ast::Join,
+    on_exprs: &mut Vec<&'a ast::ExprNode>,
+    using_cols: &mut Vec<&'a ast::ColumnName>,
+    function_exprs: &mut Vec<&'a ast::ExprNode>,
+    lateral_queries: &mut Vec<&'a ast::NodeRef>,
+    all_derived: &mut Vec<&'a ast::NodeRef>,
+) {
+    if let Some(left) = join.Left.as_deref() {
+        collect_from_result_set_node(
+            left,
+            on_exprs,
+            using_cols,
+            function_exprs,
+            lateral_queries,
+            all_derived,
+        );
     }
-    impl ast::Visitor for References {
-        fn enter(&mut self, node: &dyn ast::Node) -> bool {
-            if let Some(field) = node.as_any().downcast_ref::<ast::SelectField>() {
-                if let Some(wildcard) = &field.WildCard {
-                    if wildcard.Table.O.is_empty()
-                        || wildcard.Table.O == self.table
-                        || wildcard.Table.O == self.alias
-                    {
-                        self.all = true;
-                    }
+    if let Some(right) = join.Right.as_deref() {
+        collect_from_result_set_node(
+            right,
+            on_exprs,
+            using_cols,
+            function_exprs,
+            lateral_queries,
+            all_derived,
+        );
+    }
+    if let Some(on) = join.On.as_ref() {
+        on_exprs.push(on);
+    }
+    for col in &join.Using {
+        using_cols.push(col);
+    }
+}
+
+fn collect_from_result_set_node<'a>(
+    node: &'a ast::ResultSetNode,
+    on_exprs: &mut Vec<&'a ast::ExprNode>,
+    using_cols: &mut Vec<&'a ast::ColumnName>,
+    function_exprs: &mut Vec<&'a ast::ExprNode>,
+    lateral_queries: &mut Vec<&'a ast::NodeRef>,
+    all_derived: &mut Vec<&'a ast::NodeRef>,
+) {
+    match node {
+        ast::ResultSetNode::Join(join) => collect_from_join(
+            join,
+            on_exprs,
+            using_cols,
+            function_exprs,
+            lateral_queries,
+            all_derived,
+        ),
+        ast::ResultSetNode::TableSource(source) => {
+            if let Some(func) = source.FunctionSource.as_ref() {
+                function_exprs.push(func);
+            }
+            if let Some(query) = source.QuerySource.as_ref() {
+                all_derived.push(query);
+                if source.Lateral {
+                    lateral_queries.push(query);
                 }
             }
-            false
         }
-        fn leave(&mut self, _: &dyn ast::Node) -> bool {
-            true
-        }
-        fn enter_column_name(&mut self, c: &ast::ColumnName) -> bool {
-            if c.Table.O.is_empty() || c.Table.O == self.table || c.Table.O == self.alias {
-                self.names.push(c.Name.O.clone());
+    }
+}
+
+fn collect_all_table_sources<'a>(
+    node: &'a ast::ResultSetNode,
+    out: &mut Vec<&'a ast::TableSource>,
+) {
+    match node {
+        ast::ResultSetNode::TableSource(source) => out.push(source),
+        ast::ResultSetNode::Join(join) => {
+            if let Some(left) = join.Left.as_deref() {
+                collect_all_table_sources(left, out);
             }
-            false
+            if let Some(right) = join.Right.as_deref() {
+                collect_all_table_sources(right, out);
+            }
         }
     }
-    let mut references = References {
-        names: Vec::new(),
-        table: table_source.Source.Name.O.clone(),
-        alias: table_source.AsName.O.clone(),
-        all: statement.Fields.Fields.iter().any(|f| {
-            f.WildCard.as_ref().is_some_and(|w| {
-                w.Table.O.is_empty()
-                    || w.Table.O == table_source.Source.Name.O
-                    || w.Table.O == table_source.AsName.O
-            })
-        }),
-    };
-    ast::Node::accept(statement, &mut references);
-    if references.all {
-        references.names = model
-            .Columns
-            .iter()
-            .filter(|c| c.State == astersql_meta_model::StatePublic && !c.Hidden)
-            .map(|c| c.Name.O.clone())
-            .collect();
-    }
-    references.names
+}
+
+struct InnerSelectScope {
+    qualifiers: HashSet<String>,
+    columns: HashSet<String>,
 }
 
 impl ConcreteSession {
@@ -1010,6 +1040,12 @@ impl ConcreteSession {
                                 );
                             }
                         }
+                        if let Some(version) = model
+                            .PostgreSQLCatalogRowVersions
+                            .get_mut(&format!("a:{id}"))
+                        {
+                            version.1 = xid;
+                        }
                     }
                 }
                 Ok(())
@@ -1107,12 +1143,250 @@ impl ConcreteSession {
         if !reads.0 {
             return Ok(());
         }
-        self.pg_require_select_columns(&select)
+        self.pg_require_query_select_access(&select)
     }
+
+    pub(super) fn pg_select_columns_in_scope(
+        &self,
+        statement: &ast::SelectStmt,
+        table_source: &ast::TableSource,
+        model: &TableInfo,
+    ) -> Vec<String> {
+        let table = table_source.Source.Name.O.as_str();
+        let alias = table_source.AsName.O.as_str();
+        if statement.Fields.Fields.iter().any(|f| {
+            f.WildCard.as_ref().is_some_and(|w| {
+                w.Table.O.is_empty()
+                    || w.Table.O == table
+                    || (!alias.is_empty() && w.Table.O == alias)
+            })
+        }) {
+            return model
+                .Columns
+                .iter()
+                .filter(|c| c.State == astersql_meta_model::StatePublic && !c.Hidden)
+                .map(|c| c.Name.O.clone())
+                .collect();
+        }
+
+        struct ScopedReferences<'a> {
+            session: &'a ConcreteSession,
+            model: &'a TableInfo,
+            table: &'a str,
+            alias: &'a str,
+            names: Vec<String>,
+            inner_scopes: Vec<InnerSelectScope>,
+        }
+
+        impl ScopedReferences<'_> {
+            fn build_inner_scope(&self, select: &ast::SelectStmt) -> InnerSelectScope {
+                let mut qualifiers = HashSet::new();
+                let mut columns = HashSet::new();
+                let mut sources = Vec::new();
+                if let Some(from) = &select.From {
+                    if let Some(left) = from.TableRefs.Left.as_deref() {
+                        collect_all_table_sources(left, &mut sources);
+                    }
+                    if let Some(right) = from.TableRefs.Right.as_deref() {
+                        collect_all_table_sources(right, &mut sources);
+                    }
+                }
+                for source in sources {
+                    if !source.AsName.O.is_empty() {
+                        qualifiers.insert(source.AsName.O.clone());
+                    } else if !source.Source.Name.O.is_empty() {
+                        qualifiers.insert(source.Source.Name.O.clone());
+                    }
+                    for col in &source.ColumnNames {
+                        columns.insert(col.O.clone());
+                    }
+                    if let Some(query) = source.QuerySource.as_ref() {
+                        if source.ColumnNames.is_empty() {
+                            let _ = query.with_node(|node| {
+                                if let Some(inner) = node.as_any().downcast_ref::<ast::SelectStmt>()
+                                {
+                                    for field in &inner.Fields.Fields {
+                                        if !field.AsName.O.is_empty() {
+                                            columns.insert(field.AsName.O.clone());
+                                        } else if let Some(expr) = field.Expr.as_ref()
+                                            && let ast::ExprKind::Column(c) = &expr.Kind
+                                        {
+                                            columns.insert(c.Name.O.clone());
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    } else if source.FunctionSource.is_none() {
+                        let database = if source.Source.Schema.O.is_empty() {
+                            self.session.current_database()
+                        } else {
+                            source.Source.Schema.O.clone()
+                        };
+                        let inner_model = self
+                            .session
+                            .local_temporary_table(&database, relation_name(&source.Source))
+                            .or_else(|| {
+                                self.session
+                                    .mdl_stats_table(&database, relation_name(&source.Source))
+                                    .map(|(_, m)| m)
+                            });
+                        if let Some(inner_model) = inner_model {
+                            for col in inner_model.Columns.iter().filter(|c| {
+                                c.State == astersql_meta_model::StatePublic && !c.Hidden
+                            }) {
+                                columns.insert(col.Name.O.clone());
+                            }
+                        }
+                    }
+                }
+                InnerSelectScope {
+                    qualifiers,
+                    columns,
+                }
+            }
+        }
+
+        impl ast::Visitor for ScopedReferences<'_> {
+            fn enter(&mut self, node: &dyn ast::Node) -> bool {
+                if let Some(select) = node.as_any().downcast_ref::<ast::SelectStmt>() {
+                    let scope = self.build_inner_scope(select);
+                    self.inner_scopes.push(scope);
+                }
+                false
+            }
+            fn leave(&mut self, node: &dyn ast::Node) -> bool {
+                if node.as_any().is::<ast::SelectStmt>() {
+                    self.inner_scopes.pop();
+                }
+                true
+            }
+            fn enter_column_name(&mut self, c: &ast::ColumnName) -> bool {
+                if self.inner_scopes.is_empty() {
+                    if c.Table.O.is_empty()
+                        || c.Table.O == self.table
+                        || (!self.alias.is_empty() && c.Table.O == self.alias)
+                    {
+                        self.names.push(c.Name.O.clone());
+                    }
+                } else if !c.Table.O.is_empty() {
+                    if !self
+                        .inner_scopes
+                        .iter()
+                        .any(|scope| scope.qualifiers.contains(&c.Table.O))
+                        && (c.Table.O == self.table
+                            || (!self.alias.is_empty() && c.Table.O == self.alias))
+                    {
+                        self.names.push(c.Name.O.clone());
+                    }
+                } else if !self
+                    .inner_scopes
+                    .iter()
+                    .any(|scope| scope.columns.contains(&c.Name.O))
+                    && self.model.Columns.iter().any(|col| {
+                        col.State == astersql_meta_model::StatePublic
+                            && !col.Hidden
+                            && col.Name.O == c.Name.O
+                    })
+                {
+                    self.names.push(c.Name.O.clone());
+                }
+                false
+            }
+        }
+
+        let mut references = ScopedReferences {
+            session: self,
+            model,
+            table,
+            alias,
+            names: Vec::new(),
+            inner_scopes: Vec::new(),
+        };
+
+        for field in &statement.Fields.Fields {
+            if let Some(expr) = field.Expr.as_ref() {
+                ast::Node::accept(expr, &mut references);
+            }
+        }
+        if let Some(where_expr) = statement.Where.as_ref() {
+            ast::Node::accept(where_expr, &mut references);
+        }
+        for item in &statement.GroupBy {
+            ast::Node::accept(&item.Expr, &mut references);
+        }
+        if let Some(having) = statement.Having.as_ref() {
+            ast::Node::accept(having, &mut references);
+        }
+        for item in &statement.OrderBy {
+            ast::Node::accept(&item.Expr, &mut references);
+        }
+        for row in &statement.Lists {
+            for expr in &row.Values {
+                ast::Node::accept(expr, &mut references);
+            }
+        }
+        for spec in &statement.WindowSpecs {
+            for item in &spec.PartitionBy {
+                ast::Node::accept(&item.Expr, &mut references);
+            }
+            for item in &spec.OrderBy {
+                ast::Node::accept(&item.Expr, &mut references);
+            }
+        }
+        if let Some(from) = &statement.From {
+            let mut on_exprs = Vec::new();
+            let mut using_cols = Vec::new();
+            let mut function_exprs = Vec::new();
+            let mut lateral_queries = Vec::new();
+            let mut all_derived = Vec::new();
+            collect_from_join(
+                &from.TableRefs,
+                &mut on_exprs,
+                &mut using_cols,
+                &mut function_exprs,
+                &mut lateral_queries,
+                &mut all_derived,
+            );
+            for expr in on_exprs {
+                ast::Node::accept(expr, &mut references);
+            }
+            for col in using_cols {
+                ast::Visitor::enter_column_name(&mut references, col);
+            }
+            for expr in function_exprs {
+                ast::Node::accept(expr, &mut references);
+            }
+            for query in lateral_queries {
+                let _ = query.with_node(|node| ast::Node::accept(node, &mut references));
+            }
+        }
+        references.names
+    }
+
     pub(super) fn pg_require_select_columns(&self, select: &ast::SelectStmt) -> SessionResult<()> {
         if self.sql_dialect() != ast::SqlDialect::PostgreSQL {
             return Ok(());
         }
+        let mut visible_ctes = HashSet::new();
+        for scope in self.cte_scopes.borrow().iter() {
+            for name in scope.keys() {
+                visible_ctes.insert(name.clone());
+            }
+        }
+        if let Some(with) = select.With.as_ref() {
+            for cte in &with.borrow().CTEs {
+                visible_ctes.insert(cte.Name.L.clone());
+            }
+        }
+        self.pg_require_select_columns_with_ctes(select, &visible_ctes)
+    }
+
+    fn pg_require_select_columns_with_ctes(
+        &self,
+        select: &ast::SelectStmt,
+        visible_ctes: &HashSet<String>,
+    ) -> SessionResult<()> {
         let mut sources = Vec::new();
         if let Some(from) = &select.From {
             if let Some(left) = from.TableRefs.Left.as_deref() {
@@ -1123,24 +1397,257 @@ impl ConcreteSession {
             }
         }
         for source in sources {
+            if source.Source.Schema.O.is_empty() && visible_ctes.contains(&source.Source.Name.L) {
+                continue;
+            }
             let database = if source.Source.Schema.O.is_empty() {
                 self.current_database()
             } else {
                 source.Source.Schema.O.clone()
             };
-            let Some((_, model)) = self.mdl_stats_table(&database, relation_name(&source.Source))
+            let Some(model) = self
+                .local_temporary_table(&database, relation_name(&source.Source))
+                .or_else(|| {
+                    self.mdl_stats_table(&database, relation_name(&source.Source))
+                        .map(|(_, model)| model)
+                })
             else {
                 continue;
             };
-            if model.PostgreSQLAcl.is_none() {
-                continue;
+            if model.PostgreSQLAcl.is_some()
+                && self.pg_table_model_access(&model, 2)? != Some(true)
+            {
+                let columns = self.pg_select_columns_in_scope(select, source, &model);
+                if !self.pg_column_model_access(&model, &columns, 2)? {
+                    return Err(namespace_error(
+                        "42501",
+                        if model.View.is_some() {
+                            "permission denied for view"
+                        } else {
+                            "permission denied for table"
+                        },
+                    ));
+                }
             }
-            if self.pg_table_model_access(&model, 2)? == Some(true) {
-                continue;
+            // For SECURITY DEFINER PG views, also verify the view owner retains
+            // SELECT privilege on the bound underlying relation and columns
+            // before any rows (or CopyOutResponse H) are emitted, even when the
+            // outer query is short-circuited or yields zero rows.
+            if let Some(pg_view) = model.PostgreSQLView.as_ref()
+                && let Some(base_id) = pg_view.RelationID
+            {
+                let base = self
+                    .catalog_schema_snapshot()
+                    .SchemaTableInfos(&astersql_infoschema::CiString::new(&database))
+                    .ok()
+                    .and_then(|tables| {
+                        tables
+                            .into_iter()
+                            .filter_map(|t| t.model_meta.clone())
+                            .find(|t| t.ID == base_id)
+                    });
+                if let Some(base) = base
+                    && base.PostgreSQLAcl.is_some()
+                {
+                    let _owner_guard = self.enter_pg_view_owner(model.PostgreSQLOwner)?;
+                    if self.pg_table_model_access(&base, 2)? != Some(true) {
+                        let dep_cols: Vec<String> = pg_view
+                            .RelationColumns
+                            .iter()
+                            .filter_map(|(col_id, _)| {
+                                base.Columns
+                                    .iter()
+                                    .find(|c| c.ID == *col_id)
+                                    .map(|c| c.Name.O.clone())
+                            })
+                            .collect();
+                        if !self.pg_column_model_access(&base, &dep_cols, 2)? {
+                            return Err(namespace_error("42501", "permission denied for table"));
+                        }
+                    }
+                }
             }
-            let columns = pg_select_columns(select, source, &model);
-            if !self.pg_column_model_access(&model, &columns, 2)? {
-                return Err(namespace_error("42501", "permission denied for table"));
+        }
+        Ok(())
+    }
+
+    /// Recursively enforce PostgreSQL SELECT privileges across an entire query
+    /// tree (CTEs including unused CTEs, UNION/INTERSECT/EXCEPT branches,
+    /// derived tables, JOINs, views, and subqueries in SELECT/WHERE/HAVING/
+    /// ORDER BY/ON/VALUES) before execution or `CopyOutResponse` (`H`).
+    pub(super) fn pg_require_query_select_access(&self, node: &dyn ast::Node) -> SessionResult<()> {
+        if self.sql_dialect() != ast::SqlDialect::PostgreSQL {
+            return Ok(());
+        }
+        let mut visible_ctes = HashSet::new();
+        for scope in self.cte_scopes.borrow().iter() {
+            for name in scope.keys() {
+                visible_ctes.insert(name.clone());
+            }
+        }
+        self.pg_require_query_select_access_with_ctes(node, &visible_ctes)
+    }
+
+    fn pg_check_with_select_access(
+        &self,
+        with: &ast::WithClause,
+        inherited_ctes: &HashSet<String>,
+    ) -> SessionResult<HashSet<String>> {
+        let mut scope_ctes = inherited_ctes.clone();
+        for cte in &with.CTEs {
+            if with.IsRecursive || cte.IsRecursive {
+                scope_ctes.insert(cte.Name.L.clone());
+            }
+            self.pg_require_query_select_access_with_ctes(cte.Query.as_ref(), &scope_ctes)?;
+            scope_ctes.insert(cte.Name.L.clone());
+        }
+        Ok(scope_ctes)
+    }
+
+    fn pg_check_expr_subqueries_select_access(
+        &self,
+        expr: &ast::ExprNode,
+        ctes: &HashSet<String>,
+    ) -> SessionResult<()> {
+        struct SubqueryChecker<'a> {
+            session: &'a ConcreteSession,
+            ctes: &'a HashSet<String>,
+            error: Option<SessionError>,
+        }
+        impl ast::Visitor for SubqueryChecker<'_> {
+            fn enter(&mut self, node: &dyn ast::Node) -> bool {
+                if self.error.is_some() {
+                    return true;
+                }
+                if node.as_any().is::<ast::SelectStmt>()
+                    || node.as_any().is::<ast::SetOprStmt>()
+                    || node.as_any().is::<ast::SetOprSelectList>()
+                {
+                    if let Err(err) = self
+                        .session
+                        .pg_require_query_select_access_with_ctes(node, self.ctes)
+                    {
+                        self.error = Some(err);
+                    }
+                    return true;
+                }
+                false
+            }
+            fn leave(&mut self, _: &dyn ast::Node) -> bool {
+                self.error.is_none()
+            }
+        }
+        let mut checker = SubqueryChecker {
+            session: self,
+            ctes,
+            error: None,
+        };
+        ast::Node::accept(expr, &mut checker);
+        match checker.error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn pg_require_query_select_access_with_ctes(
+        &self,
+        node: &dyn ast::Node,
+        inherited_ctes: &HashSet<String>,
+    ) -> SessionResult<()> {
+        if let Some(set_opr) = node.as_any().downcast_ref::<ast::SetOprStmt>() {
+            let mut ctes = inherited_ctes.clone();
+            if let Some(with) = set_opr.With.as_ref() {
+                ctes = self.pg_check_with_select_access(&with.borrow(), &ctes)?;
+            }
+            if let Some(with) = set_opr.select_list.With.as_ref() {
+                ctes = self.pg_check_with_select_access(&with.borrow(), &ctes)?;
+            }
+            for branch in &set_opr.select_list.selects {
+                self.pg_require_query_select_access_with_ctes(branch.as_ref(), &ctes)?;
+            }
+            for item in set_opr
+                .OrderBy
+                .iter()
+                .chain(set_opr.select_list.OrderBy.iter())
+            {
+                self.pg_check_expr_subqueries_select_access(&item.Expr, &ctes)?;
+            }
+            return Ok(());
+        }
+        if let Some(list) = node.as_any().downcast_ref::<ast::SetOprSelectList>() {
+            let mut ctes = inherited_ctes.clone();
+            if let Some(with) = list.With.as_ref() {
+                ctes = self.pg_check_with_select_access(&with.borrow(), &ctes)?;
+            }
+            for branch in &list.selects {
+                self.pg_require_query_select_access_with_ctes(branch.as_ref(), &ctes)?;
+            }
+            for item in &list.OrderBy {
+                self.pg_check_expr_subqueries_select_access(&item.Expr, &ctes)?;
+            }
+            return Ok(());
+        }
+        if let Some(select) = node.as_any().downcast_ref::<ast::SelectStmt>() {
+            let ctes = if let Some(with) = select.With.as_ref() {
+                self.pg_check_with_select_access(&with.borrow(), inherited_ctes)?
+            } else {
+                inherited_ctes.clone()
+            };
+            self.pg_require_select_columns_with_ctes(select, &ctes)?;
+            if let Some(from) = &select.From {
+                let mut on_exprs = Vec::new();
+                let mut using_cols = Vec::new();
+                let mut function_exprs = Vec::new();
+                let mut lateral_queries = Vec::new();
+                let mut all_derived = Vec::new();
+                collect_from_join(
+                    &from.TableRefs,
+                    &mut on_exprs,
+                    &mut using_cols,
+                    &mut function_exprs,
+                    &mut lateral_queries,
+                    &mut all_derived,
+                );
+                for query in all_derived {
+                    if let Some(res) = query
+                        .with_node(|n| self.pg_require_query_select_access_with_ctes(n, &ctes))
+                    {
+                        res?;
+                    }
+                }
+                for expr in on_exprs.into_iter().chain(function_exprs) {
+                    self.pg_check_expr_subqueries_select_access(expr, &ctes)?;
+                }
+            }
+            for field in &select.Fields.Fields {
+                if let Some(expr) = field.Expr.as_ref() {
+                    self.pg_check_expr_subqueries_select_access(expr, &ctes)?;
+                }
+            }
+            if let Some(where_expr) = select.Where.as_ref() {
+                self.pg_check_expr_subqueries_select_access(where_expr, &ctes)?;
+            }
+            for item in &select.GroupBy {
+                self.pg_check_expr_subqueries_select_access(&item.Expr, &ctes)?;
+            }
+            if let Some(having) = select.Having.as_ref() {
+                self.pg_check_expr_subqueries_select_access(having, &ctes)?;
+            }
+            for item in &select.OrderBy {
+                self.pg_check_expr_subqueries_select_access(&item.Expr, &ctes)?;
+            }
+            for row in &select.Lists {
+                for expr in &row.Values {
+                    self.pg_check_expr_subqueries_select_access(expr, &ctes)?;
+                }
+            }
+            for spec in &select.WindowSpecs {
+                for item in &spec.PartitionBy {
+                    self.pg_check_expr_subqueries_select_access(&item.Expr, &ctes)?;
+                }
+                for item in &spec.OrderBy {
+                    self.pg_check_expr_subqueries_select_access(&item.Expr, &ctes)?;
+                }
             }
         }
         Ok(())

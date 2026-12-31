@@ -3595,9 +3595,31 @@ pub(super) fn sort_relational_rows(
     rows: &mut [RelationalRow],
     order_by: &[ast::ByItem],
 ) -> SessionResult<()> {
+    sort_relational_rows_impl(rows, order_by, None)
+}
+
+/// 按 ORDER BY 与目标表列声明排序，确保字符串列遵循已持久化的 collation。
+pub(super) fn sort_relational_rows_for_table(
+    rows: &mut [RelationalRow],
+    order_by: &[ast::ByItem],
+    table: &astersql_meta_model::TableInfo,
+) -> SessionResult<()> {
+    sort_relational_rows_impl(rows, order_by, Some(table))
+}
+
+fn sort_relational_rows_impl(
+    rows: &mut [RelationalRow],
+    order_by: &[ast::ByItem],
+    table: Option<&astersql_meta_model::TableInfo>,
+) -> SessionResult<()> {
     let expressions = order_by
         .iter()
-        .map(|item| (item.Expr.clone(), item.Desc, item.NullsFirst))
+        .map(|item| {
+            let string_column = table
+                .and_then(|table| relational_expression_column(&item.Expr, table))
+                .filter(|column| astersql_types::field::IsString(column.GetType()));
+            (item.Expr.clone(), item.Desc, item.NullsFirst, string_column)
+        })
         .collect::<Vec<_>>();
     let mut decorated = rows
         .iter()
@@ -3605,16 +3627,52 @@ pub(super) fn sort_relational_rows(
         .map(|row| {
             let keys = expressions
                 .iter()
-                .map(|(expression, _, _)| relational_expression_value(expression, &row.1))
+                .map(|(expression, _, _, _)| relational_expression_value(expression, &row.1))
                 .collect::<SessionResult<Vec<_>>>()?;
             Ok((row, keys))
         })
         .collect::<SessionResult<Vec<_>>>()?;
     decorated.sort_by(|left, right| {
-        for (index, (_, desc, nulls_first)) in expressions.iter().enumerate() {
+        for (index, (_, desc, nulls_first, string_column)) in expressions.iter().enumerate() {
             let left_value = left.1[index].as_deref();
             let right_value = right.1[index].as_deref();
-            let ordering = relational_order_compare(left_value, right_value, *desc, *nulls_first);
+            let ordering = if let Some(column) = string_column {
+                let first = nulls_first.unwrap_or(!desc);
+                match (left_value, right_value) {
+                    (None, None) => std::cmp::Ordering::Equal,
+                    (None, Some(_)) => {
+                        if first {
+                            std::cmp::Ordering::Less
+                        } else {
+                            std::cmp::Ordering::Greater
+                        }
+                    }
+                    (Some(_), None) => {
+                        if first {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            std::cmp::Ordering::Less
+                        }
+                    }
+                    (Some(a), Some(b)) => {
+                        let (a_bytes, b_bytes) =
+                            (binary_runtime_bytes(a), binary_runtime_bytes(b));
+                        let order = if a_bytes.is_some() || b_bytes.is_some() {
+                            a_bytes
+                                .as_deref()
+                                .unwrap_or(a.as_bytes())
+                                .cmp(b_bytes.as_deref().unwrap_or(b.as_bytes()))
+                        } else {
+                            astersql_util_collate::GetCollator(column.GetCollate())
+                                .Compare(a, b)
+                                .cmp(&0)
+                        };
+                        if *desc { order.reverse() } else { order }
+                    }
+                }
+            } else {
+                relational_order_compare(left_value, right_value, *desc, *nulls_first)
+            };
             if !ordering.is_eq() {
                 return ordering;
             }

@@ -343,6 +343,31 @@ impl ConcreteSession {
             })
     }
 
+    /// Seed the persisted PostgreSQL transaction identity counter for boundary testing.
+    /// Accepts 2 (the initial state before normal XID 3) through `u32::MAX`.
+    pub fn pg_seed_xid_counter_for_test(&self, value: u32) -> SessionResult<()> {
+        if value < 2 {
+            return Err(SessionError::new(
+                "invalid PostgreSQL transaction identity counter seed",
+            ));
+        }
+        let ctx = kv::WithInternalSourceType(kv::Context::default(), kv::InternalTxnDDL);
+        self.domain
+            .storage_handle()
+            .with_storage(|store| {
+                kv::RunInNewTxn(&ctx, store, true, |_ctx, txn| {
+                    let key = astersql_meta::transaction_meta_string_key(PG_XID_COUNTER);
+                    if value == 2 {
+                        txn.Delete(key)?;
+                    } else {
+                        txn.Set(key, value.to_string().into_bytes())?;
+                    }
+                    Ok(())
+                })
+            })
+            .map_err(|error| session_error("seed PostgreSQL transaction identity counter", error))
+    }
+
     /// Inspect the current explicit transaction without allocating an identity.
     pub fn pg_current_xid(&self) -> Option<u32> {
         self.state.borrow().pg_xid

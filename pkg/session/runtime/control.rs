@@ -16,6 +16,41 @@
 use super::session::RuntimeTimeZone;
 use super::*;
 
+/// Normalize an explicit MySQL integer `CAST(expr AS SIGNED|UNSIGNED)` projection
+/// into its formal `TypeLonglong` wire `FieldType` (binary charset, `BinaryFlag`,
+/// `decimal = 0`, default display width 21 for signed / 20 for unsigned), matching
+/// Go TiDB's `BuildCastFunction` (`CastAsInt`) and MySQL 8.0 `ColumnDefinition41`.
+pub(super) fn mysql_cast_int_field_type(
+    expression: &ast::ExprNode,
+) -> Option<astersql_parser_types::FieldType> {
+    let mut current = expression;
+    loop {
+        match &current.Kind {
+            ast::ExprKind::Parentheses(inner) | ast::ExprKind::Collate { Expr: inner, .. } => {
+                current = inner;
+            }
+            ast::ExprKind::Cast { Tp, .. }
+                if Tp.GetType() == astersql_parser_mysql::r#type::TypeLonglong =>
+            {
+                let mut tp = Tp.clone();
+                tp.SetCharset("binary".into());
+                tp.SetCollate("binary".into());
+                tp.AddFlag(astersql_parser_mysql::r#type::BinaryFlag);
+                tp.SetDecimal(0);
+                if tp.GetFlen() == astersql_parser_types::UnspecifiedLength {
+                    let unsigned = tp.GetFlag() & astersql_parser_mysql::r#type::UnsignedFlag != 0;
+                    tp.SetFlen(
+                        astersql_parser_mysql::r#const::MaxIntWidth as isize
+                            + isize::from(!unsigned),
+                    );
+                }
+                return Some(tp);
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn default_resource_group_background(
     options: &[ast::ResourceGroupBackgroundOption],
 ) -> Option<astersql_meta_model::group_3::ResourceGroupBackgroundSettings> {
@@ -2336,8 +2371,14 @@ impl ConcreteSession {
             Vec::new()
         };
         if let Some(select) = statement.as_any().downcast_ref::<ast::SelectStmt>() {
+            let preserve_mysql_cast_int = self.sql_dialect() == ast::SqlDialect::MySQL
+                && select.Fields.Fields.len() == fields.len()
+                && select.Fields.Fields.iter().all(|f| f.WildCard.is_none());
             for (field, projection) in fields.iter_mut().zip(&select.Fields.Fields) {
                 if let Some(expr) = projection.Expr.as_ref() {
+                    if preserve_mysql_cast_int && let Some(tp) = mysql_cast_int_field_type(expr) {
+                        field.column.FieldType = tp;
+                    }
                     let mut source = expr;
                     while let ast::ExprKind::Parentheses(inner) = &source.Kind {
                         source = inner;

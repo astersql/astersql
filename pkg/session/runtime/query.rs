@@ -8292,6 +8292,7 @@ impl ConcreteSession {
         &self,
         node: &dyn ast::Node,
     ) -> SessionResult<ConcreteRecordSet> {
+        self.pg_require_query_select_access(node)?;
         if self.sql_dialect() == ast::SqlDialect::PostgreSQL
             && let Some(select) = node.as_any().downcast_ref::<ast::SelectStmt>()
             && select.Kind == ast::SelectStmtKind::Values
@@ -8647,6 +8648,7 @@ impl ConcreteSession {
         statement: &ast::SelectStmt,
         statement_sql: Option<&str>,
     ) -> SessionResult<Option<ConcreteRecordSet>> {
+        self.pg_require_query_select_access(statement)?;
         self.validate_pg_integer_select_inputs(statement)?;
         let _pg_cast_types = if self.sql_dialect() == ast::SqlDialect::PostgreSQL {
             Some(PgCastTable::enter(
@@ -8751,11 +8753,17 @@ impl ConcreteSession {
                     if allowed {
                         continue;
                     }
-                    let model = self
-                        .domain
-                        .table_by_name(table_database, relation_name(&table_source.Source))
-                        .map_err(|e| session_error("resolve column access", e))?;
-                    let names = super::pg_table::pg_select_columns(statement, table_source, &model);
+                    let model = if let Some(local) =
+                        self.local_temporary_table(table_database, relation_name(&table_source.Source))
+                    {
+                        Arc::new(local)
+                    } else {
+                        self.domain
+                            .table_by_name(table_database, relation_name(&table_source.Source))
+                            .map_err(|e| session_error("resolve column access", e))?
+                    };
+                    let names =
+                        self.pg_select_columns_in_scope(statement, table_source, &model);
                     if self.pg_column_model_access(&model, &names, 2)? {
                         continue;
                     }
@@ -9689,7 +9697,7 @@ impl ConcreteSession {
                 .collect::<Vec<_>>();
             let order_by =
                 resolve_select_order_by(&statement.OrderBy, &statement.Fields, &wildcard_columns)?;
-            sort_relational_rows(&mut rows, &order_by)?;
+            sort_relational_rows_for_table(&mut rows, &order_by, &table)?;
         }
         if all_aggregates {
             let mut headers = Vec::new();

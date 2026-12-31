@@ -1698,13 +1698,27 @@ pub(super) fn secondary_index_predicate_bounds(
         return Ok(None);
     };
     let cursor_next = cursor.PrefixNext();
-    let (start, end) = full_range();
+    let (_, end) = full_range();
+    let non_null_start = || -> SessionResult<kv::Key> {
+        let encoded = astersql_tablecodec::codec::NewEncoder(
+            astersql_tablecodec::collate::NewCollationEnabled(),
+        )
+        .EncodeKey(
+            astersql_tablecodec::time::UTC,
+            Vec::new(),
+            vec![astersql_types::datum::MinNotNullDatum()],
+        )
+        .map_err(|error| session_error("encode secondary-index non-null bound", error))?;
+        Ok(kv::Key(
+            astersql_tablecodec::EncodeIndexSeekKey(table.ID, index.ID, Some(encoded)).0,
+        ))
+    };
     Ok(Some(match normalized_op {
         "=" | "==" => (cursor, cursor_next),
         ">" => (cursor_next, end),
         ">=" => (cursor, end),
-        "<" => (start, cursor),
-        "<=" => (start, cursor_next),
+        "<" => (non_null_start()?, cursor),
+        "<=" => (non_null_start()?, cursor_next),
         _ => unreachable!("secondary index comparison normalized above"),
     }))
 }
@@ -2444,14 +2458,30 @@ impl ConcreteSession {
         let order_columns = statement
             .OrderBy
             .iter()
-            .map(|item| {
+            .enumerate()
+            .map(|(position, item)| {
                 if item.Desc != descending {
                     return None;
                 }
-                match &item.Expr.Kind {
-                    ast::ExprKind::Column(column) => Some(column.Name.L.as_str()),
-                    _ => None,
+                let ast::ExprKind::Column(column) = &item.Expr.Kind else {
+                    return None;
+                };
+                if item.NullsFirst.is_some_and(|first| first != !descending) {
+                    let not_null = table
+                        .Columns
+                        .iter()
+                        .find(|candidate| candidate.Name.L == column.Name.L)
+                        .is_some_and(|candidate| {
+                            astersql_parser_mysql::r#type::HasNotNullFlag(candidate.GetFlag())
+                        });
+                    // Leading-column range bounds start at MinNotNull, so NULLs
+                    // cannot enter the scan on that slot; otherwise KV order
+                    // disagrees with the requested NULL placement.
+                    if !(not_null || (position == 0 && predicate.is_some())) {
+                        return None;
+                    }
                 }
+                Some(column.Name.L.as_str())
             })
             .collect::<Option<Vec<_>>>()?;
         let mut candidates =
@@ -3357,7 +3387,7 @@ impl ConcreteSession {
 
     /// Account only successful waits, as RC getStmtTS does in Go. A failed
     /// oracle request must not become a snapshot or contribute wait duration.
-    fn latest_relational_version(&self, store: &dyn kv::Storage) -> SessionResult<kv::Version> {
+    pub(super) fn latest_relational_version(&self, store: &dyn kv::Storage) -> SessionResult<kv::Version> {
         let state = self.state.borrow();
         if state.transaction.is_none()
             || !state
